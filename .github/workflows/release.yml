@@ -1,9 +1,11 @@
 # Builds, signs and publishes the T7 client when a version tag is pushed:
 #
-#   1. bump `version` in Cargo.toml, commit
+#   1. bump `version` in Cargo.toml, add its `## X.Y.Z` entry to CHANGELOG.md, commit
 #   2. git tag vX.Y.Z && git push origin vX.Y.Z
 #
 # Installed clients find the release through latest.json and update themselves.
+# The version's CHANGELOG.md entry becomes the release notes; without one the
+# release fails before anything is published.
 # Needs the T7_SIGNING_KEY secret (see crates/release) and, optionally, the
 # T7_DEFAULT_SERVER variable (address prefilled for first-time users).
 name: Release
@@ -72,6 +74,8 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: Write the release notes
+        run: cargo run --release --locked -p t7-release -- notes "${GITHUB_REF_NAME#v}" > "$RUNNER_TEMP/notes.md"
       - name: Sign and write latest.json
         env:
           T7_SIGNING_KEY: ${{ secrets.T7_SIGNING_KEY }}
@@ -86,4 +90,4 @@ jobs:
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --title "T7 $GITHUB_REF_NAME" --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "T7 $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md"

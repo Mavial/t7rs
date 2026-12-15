@@ -396,14 +396,16 @@ that needs it: **Deploy released server** already waits for the release.
 To publish a release:
 
 ```sh
-# 1. bump `version` in Cargo.toml, commit
+# 1. bump `version` in Cargo.toml, add its `## X.Y.Z` entry to CHANGELOG.md, commit
 git tag vX.Y.Z && git push origin main vX.Y.Z
 ```
 
 GitHub Actions (`.github/workflows/release.yml`) then builds Windows, Linux and
 macOS, signs each build with the `T7_SIGNING_KEY` secret and publishes the
-release with `latest.json`. The optional `T7_DEFAULT_SERVER` repository
-variable sets the address prefilled for first-time users.
+release with `latest.json`. The version's entry in `CHANGELOG.md` becomes the
+release notes, and a tag whose version has no entry fails before anything is
+published. The optional `T7_DEFAULT_SERVER` repository variable sets the
+address prefilled for first-time users.
 
 After the Release workflow succeeds, **Deploy released server** advances
 `deploy/t7-server` to the commit tagged by the latest stable GitHub release.
