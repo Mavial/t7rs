@@ -6,6 +6,7 @@ use t7_proto::{C2S, ChannelId, ChannelInfo, ClientId, ClientInfo, ClientStatus, 
 
 use super::chat::{Backlog, LineKind, TabKind, base_tabs};
 use super::connect::{CertChange, MAX_RECENT};
+use super::outdated::Outdated;
 use super::{App, Conn, Login, Lost};
 use crate::net::{Ended, NetEvent, ServerKey};
 use crate::settings::Recent;
@@ -34,7 +35,7 @@ impl App {
         }
     }
 
-    fn on_closed(&mut self, ended: Ended) {
+    pub(super) fn on_closed(&mut self, ended: Ended) {
         let reason = match ended {
             Ended::ByUser => None,
             Ended::Failed(reason) => Some(reason),
@@ -44,6 +45,14 @@ impl App {
                     self.cert_change = Some(CertChange { address, password, pinned, presented });
                 }
                 Some("The server's certificate has changed".to_owned())
+            }
+            Ended::Outdated { min_protocol } => {
+                if let Conn::Connecting(Login { address, .. }) = &self.conn {
+                    tracing::info!(min_protocol, "{address} needs a newer T7");
+                    self.outdated = Some(Outdated { address: address.clone(), min_protocol });
+                    self.updater.check_now();
+                }
+                Some("The server needs a newer T7".to_owned())
             }
         };
         let kicked = self.kicked.take();
@@ -64,17 +73,13 @@ impl App {
             let lost = reason.is_some() || kicked.is_some();
             self.sound(if lost { Sound::ConnectionLost } else { Sound::Disconnected });
         }
-        // A server newer than us: fetch the update right away.
-        if reason.as_deref().is_some_and(|r| r.contains("please update your T7")) {
-            self.updater.check_now();
-        }
         let why = kicked.or_else(|| reason.clone().map(|detail| Lost { headline: "Disconnected".into(), detail }));
         match (was, why, last) {
             (Conn::Connected { server, login }, Some(why), Some(last)) => {
                 self.conn = Conn::Lost { server, login, why, last: Box::new(last) };
             }
             (Conn::Connecting(login), _, _) => {
-                if reason.is_some() && self.cert_change.is_none() {
+                if reason.is_some() && self.cert_change.is_none() && self.outdated.is_none() {
                     self.reopen_connect_form(login);
                 }
                 self.last_error = reason;
@@ -180,7 +185,7 @@ impl App {
             }
             S2C::SendKeyframe => self.send_keyframe(),
             S2C::Files(event) => self.file_event(event),
-            S2C::Rejected { .. } | S2C::Pong { .. } => {}
+            S2C::Rejected { .. } | S2C::UpdateRequired { .. } | S2C::Pong { .. } => {}
         }
     }
 

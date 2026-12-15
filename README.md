@@ -376,8 +376,19 @@ for the platform, T7 downloads it next to itself and accepts it only if the
 SHA-256 matches and the ed25519 signature verifies against the key built into
 the client. A banner then says so above your name, bottom-left. The new build
 replaces the old one when T7 closes, or right away when you click Restart.
-When a server says the client is too old, T7 checks immediately. Local builds
-(without `T7_RELEASE` set) never update themselves.
+When a server needs a newer protocol, T7 checks right away. If the newest
+release speaks it, T7 downloads it and offers **Restart and connect**, which
+restarts into it and joins that server; a server password has to be entered
+again. If even the newest release is too old for the server, T7 says so. Local
+builds (without `T7_RELEASE` set) never update themselves.
+
+`PROTOCOL_VERSION` changes only when the messages between client and server
+change, so most releases work with every server on the same protocol: 0.8 to
+0.11 all speak protocol 10. When it changes, raise `MIN_PROTOCOL_VERSION` with
+it instead of keeping code for older clients; they update when they next
+connect. `latest.json` lists each release's protocol, which is how T7 knows
+whether an update will satisfy a server. Publish a release before a server
+that needs it: **Deploy released server** already waits for the release.
 
 To publish a release:
 

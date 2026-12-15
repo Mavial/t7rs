@@ -6,7 +6,8 @@
 //! accepted only if its SHA-256 matches and its ed25519 signature verifies
 //! against the key built into T7. The swap happens on exit (or when the
 //! Restart button is clicked): the running executable is renamed aside, which
-//! Windows allows, and the new one takes its name.
+//! Windows allows, and the new one takes its name. A server that needs a newer
+//! protocol starts a check right away.
 //!
 //! Only builds made by the release pipeline (`T7_RELEASE` set at compile time)
 //! update themselves; local development builds never replace themselves.
@@ -36,10 +37,18 @@ pub enum Status {
     Idle,
     Checking,
     UpToDate,
-    Downloading(String),
+    Downloading(Release),
     /// Verified and waiting next to the executable.
-    Ready(String),
+    Ready(Release),
     Failed(String),
+}
+
+/// A newer version, as the manifest lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Release {
+    pub version: String,
+    /// The wire protocol it speaks.
+    pub protocol: u16,
 }
 
 pub struct Updater {
@@ -72,9 +81,10 @@ impl Updater {
         Self { status, wake: spawned.ok().map(|_| wake) }
     }
 
+    /// An updater that shows `status` and never checks, as if in a release build.
     #[cfg(test)]
     pub fn showing(status: Status) -> Self {
-        Self { status: Arc::new(Mutex::new(status)), wake: None }
+        Self { status: Arc::new(Mutex::new(status)), wake: Some(mpsc::channel().0) }
     }
 
     pub fn status(&self) -> Status {
@@ -85,10 +95,17 @@ impl Updater {
         self.wake.is_some()
     }
 
+    /// Checks right away, unless a check is running or an update is waiting.
     pub fn check_now(&self) {
-        if let Some(wake) = &self.wake {
-            let _ = wake.send(());
+        let Some(wake) = &self.wake else { return };
+        {
+            let mut status = self.status.lock().unwrap();
+            if matches!(*status, Status::Checking | Status::Downloading(_) | Status::Ready(_)) {
+                return;
+            }
+            *status = Status::Checking;
         }
+        let _ = wake.send(());
     }
 
     /// Puts a downloaded update in place of the running executable. Returns
@@ -120,10 +137,10 @@ fn check(status: &Mutex<Status>, ctx: &egui::Context) {
     set(status, ctx, Status::Checking);
     let result = match fetch_newer() {
         Ok(None) => Status::UpToDate,
-        Ok(Some((version, url, sha256, signature))) => {
-            set(status, ctx, Status::Downloading(version.clone()));
-            match download(&version, &url, &sha256, &signature) {
-                Ok(()) => Status::Ready(version),
+        Ok(Some((release, url, sha256, signature))) => {
+            set(status, ctx, Status::Downloading(release.clone()));
+            match download(&release.version, &url, &sha256, &signature) {
+                Ok(()) => Status::Ready(release),
                 Err(e) => Status::Failed(e),
             }
         }
@@ -140,7 +157,7 @@ fn agent() -> ureq::Agent {
 }
 
 /// The newer build for this platform, if the manifest lists one.
-fn fetch_newer() -> Result<Option<(String, String, String, String)>, String> {
+fn fetch_newer() -> Result<Option<(Release, String, String, String)>, String> {
     let url = std::env::var("T7_UPDATE_URL").unwrap_or_else(|_| MANIFEST_URL.to_owned());
     let mut response = agent().get(&url).call().map_err(|e| format!("couldn't reach the update server: {e}"))?;
     let body = response
@@ -149,7 +166,11 @@ fn fetch_newer() -> Result<Option<(String, String, String, String)>, String> {
         .limit(MAX_MANIFEST)
         .read_to_string()
         .map_err(|e| format!("couldn't read the update manifest: {e}"))?;
-    let manifest: Manifest = serde_json::from_str(&body).map_err(|e| format!("bad update manifest: {e}"))?;
+    newer_in(&body)
+}
+
+fn newer_in(body: &str) -> Result<Option<(Release, String, String, String)>, String> {
+    let manifest: Manifest = serde_json::from_str(body).map_err(|e| format!("bad update manifest: {e}"))?;
     let (Some(latest), Some(current)) = (parse_version(&manifest.version), parse_version(VERSION)) else {
         return Err(format!("bad version {}", manifest.version));
     };
@@ -162,7 +183,8 @@ fn fetch_newer() -> Result<Option<(String, String, String, String)>, String> {
         .into_iter()
         .find(|a| a.target == target)
         .ok_or_else(|| format!("version {} has no build for {target}", manifest.version))?;
-    Ok(Some((manifest.version, asset.url, asset.sha256, asset.signature)))
+    let release = Release { version: manifest.version, protocol: manifest.protocol };
+    Ok(Some((release, asset.url, asset.sha256, asset.signature)))
 }
 
 fn download(version: &str, url: &str, sha256: &str, signature: &str) -> Result<(), String> {
@@ -252,6 +274,18 @@ mod tests {
         let err = verify("9.9.9", "windows-x86_64", b"tampered", &sha, &sig).unwrap_err();
         assert!(err.contains("corrupt"), "{err}");
         assert!(verify("9.9.9", "windows-x86_64", bytes, &sha, "zz").is_err());
+    }
+
+    #[test]
+    fn a_manifest_says_which_protocol_its_release_speaks() {
+        let target = current_target();
+        let asset = format!(r#"[{{"target":"{target}","url":"u","sha256":"s","signature":"g"}}]"#);
+        let manifest = |protocol: &str| format!(r#"{{"version":"999.0.0",{protocol}"assets":{asset}}}"#);
+        let (release, ..) = newer_in(&manifest(r#""protocol":12,"#)).unwrap().unwrap();
+        assert_eq!(release, Release { version: "999.0.0".into(), protocol: 12 });
+        // Manifests from before releases listed their protocol speak none.
+        let (release, ..) = newer_in(&manifest("")).unwrap().unwrap();
+        assert_eq!(release.protocol, 0);
     }
 
     #[test]

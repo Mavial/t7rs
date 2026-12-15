@@ -3686,6 +3686,7 @@ dependencies = [
  "opus1",
  "png",
  "pulldown-cmark",
+ "rcgen",
  "serde",
  "serde_json",
  "sha2",

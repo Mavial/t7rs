@@ -194,6 +194,23 @@ async fn clients_without_tls_are_told_to_update() {
 }
 
 #[tokio::test]
+async fn hellos_from_other_protocols_are_refused_by_their_protocol() {
+    let addr = start(DEFAULT_CONFIG).await;
+    // Another protocol's Hello: the protocol first, then fields this one lacks.
+    #[derive(serde::Serialize)]
+    enum OtherC2S {
+        Hello { protocol: u16, features: Vec<String> },
+    }
+    for (protocol, says) in [(PROTOCOL_VERSION + 1, "this server needs an update"), (10, "please update your T7")] {
+        let mut client = TestClient::open(addr, HOME).await;
+        client.send_raw(&OtherC2S::Hello { protocol, features: vec!["voice".into()] }).await;
+        let reply = client.recv().await;
+        assert!(matches!(reply, S2C::Rejected { ref reason } if reason.contains(says)), "{reply:?}");
+        client.closed().await;
+    }
+}
+
+#[tokio::test]
 async fn identities_are_proven_on_each_connection() {
     let addr = start(DEFAULT_CONFIG).await;
     let (_, welcome) = TestClient::connect(addr, "alice", None).await;

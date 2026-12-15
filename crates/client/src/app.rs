@@ -10,6 +10,7 @@ mod history;
 mod key_bindings;
 mod markdown;
 mod moderation;
+mod outdated;
 mod posts;
 mod server_settings;
 mod share_picker;
@@ -101,6 +102,7 @@ pub struct App {
     /// Who kicked us off the server and why, for when the connection closes.
     kicked: Option<Lost>,
     cert_change: Option<CertChange>,
+    outdated: Option<outdated::Outdated>,
     /// Ask the window manager to flash the taskbar entry.
     attention: bool,
     updater: crate::update::Updater,
@@ -160,6 +162,7 @@ impl App {
             server_settings: None,
             kicked: None,
             cert_change: None,
+            outdated: None,
             attention: false,
             updater: crate::update::Updater::start(ctx.clone()),
             quit: false,
@@ -360,6 +363,7 @@ impl App {
         self.file_detail(&ctx);
         self.post_dialog(&ctx);
         self.cert_change_dialog(&ctx);
+        self.outdated_dialog(&ctx);
         self.sync_hotkeys(&ctx);
     }
 

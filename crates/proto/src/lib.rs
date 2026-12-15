@@ -24,6 +24,9 @@ pub mod voice;
 pub const PROTOCOL_VERSION: u16 = 11;
 /// Oldest client protocol a server still accepts.
 pub const MIN_PROTOCOL_VERSION: u16 = 11;
+/// Oldest protocol that understands [`S2C::UpdateRequired`]. Older clients
+/// are told to update in words instead.
+pub const UPDATE_REQUIRED_SINCE: u16 = 11;
 /// Default port of a T7 server (TCP for control, UDP for voice).
 pub const DEFAULT_PORT: u16 = 9988;
 /// Upper bound for a single frame. Protects both sides from memory abuse.
@@ -245,7 +248,8 @@ pub enum LeaveReason {
 /// Client → server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum C2S {
-    /// Must be the first message on a new connection.
+    /// Must be the first message on a new connection. `protocol` stays
+    /// first, so a server of any protocol can read it ([`hello_protocol`]).
     Hello {
         protocol: u16,
         nickname: String,
@@ -423,6 +427,11 @@ pub enum S2C {
     Rejected {
         reason: String,
     },
+    /// Handshake refused because the client's protocol is below
+    /// `min_protocol`; the server closes the connection afterwards.
+    UpdateRequired {
+        min_protocol: u16,
+    },
     ClientJoined(ClientInfo),
     ClientLeft {
         id: ClientId,
@@ -551,6 +560,16 @@ pub fn encode_frame<T: Serialize>(msg: &T) -> Vec<u8> {
     let len = (buf.len() - 4) as u32;
     buf[..4].copy_from_slice(&len.to_le_bytes());
     buf
+}
+
+/// The protocol a `Hello` frame announces, or `None` for any other message.
+/// Reads only the protocol, so it works on a Hello from an older or newer
+/// protocol whose other fields this build can't decode.
+pub fn hello_protocol(frame: &[u8]) -> Option<u16> {
+    match postcard::take_from_bytes::<(u32, u16)>(frame) {
+        Ok(((0, protocol), _)) => Some(protocol),
+        _ => None,
+    }
 }
 
 /// Reads one frame and decodes it. `scratch` is reused between calls to

@@ -1,13 +1,16 @@
 //! Postcard sends an enum variant as its index, so a peer on an older
 //! protocol reads a reordered, removed or inserted variant as a different
 //! message. Every enum on the wire may only grow at the end. Clients older
-//! than `MIN_PROTOCOL_VERSION` only need `Hello` and `Rejected` to stay first,
-//! so they can still be told to update.
+//! than `MIN_PROTOCOL_VERSION` only need `Hello`, `Rejected` and
+//! `UpdateRequired` to keep their place and shape, so they can still be told
+//! to update.
 
 use serde::de::{self, Deserialize, Deserializer, Visitor};
+use t7_proto::identity::IdentityKey;
 use t7_proto::perms::Perm;
 use t7_proto::{
-    C2S, ChannelKind, Chat, Content, Edited, LeaveReason, PasswordChange, S2C, Speech, TextTarget, files, perms,
+    C2S, ChannelKind, Chat, Content, Edited, LeaveReason, PasswordChange, S2C, Speech, TextTarget, files,
+    hello_protocol, perms,
 };
 
 #[test]
@@ -49,6 +52,7 @@ fn wire_enums_only_grow_at_the_end() {
     check::<S2C>(&[
         "Welcome",
         "Rejected",
+        "UpdateRequired",
         "ClientJoined",
         "ClientLeft",
         "ClientMoved",
@@ -87,6 +91,19 @@ fn wire_enums_only_grow_at_the_end() {
     check::<files::Request>(&["Upload", "Download"]);
     check::<files::Upload>(&["Chunk", "Finish"]);
     check::<files::Reply>(&["Ready", "Chunk", "Done", "Error", "Finalizing"]);
+}
+
+/// Any server reads the protocol from any client's Hello, and any client
+/// reads its refusal.
+#[test]
+fn refusals_reach_every_protocol() {
+    let identity = IdentityKey::from_seed([1; 32]).prove(&[0; 32]);
+    let hello = C2S::Hello { protocol: 300, nickname: "a".into(), password: None, identity };
+    assert_eq!(hello_protocol(&postcard::to_stdvec(&hello).unwrap()), Some(300));
+    assert_eq!(hello_protocol(&postcard::to_stdvec(&C2S::Ping { nonce: 0 }).unwrap()), None);
+    // Variant index, then the fields: what every released client decodes.
+    assert_eq!(postcard::to_stdvec(&S2C::Rejected { reason: "r".into() }).unwrap(), [1, 1, b'r']);
+    assert_eq!(postcard::to_stdvec(&S2C::UpdateRequired { min_protocol: 300 }).unwrap(), [2, 0xac, 0x02]);
 }
 
 /// Permissions travel as one bit each, numbered by their place in `Perm`.

@@ -480,8 +480,8 @@ fn about_page(ui: &mut egui::Ui, updater: &Updater) {
         let state = match updater.status() {
             Status::Idle | Status::UpToDate => "Up to date".to_owned(),
             Status::Checking => "Checking…".to_owned(),
-            Status::Downloading(v) => format!("Downloading {v}…"),
-            Status::Ready(v) => format!("{v} is ready, restart to update"),
+            Status::Downloading(r) => format!("Downloading {}…", r.version),
+            Status::Ready(r) => format!("{} is ready, restart to update", r.version),
             Status::Failed(e) => e,
         };
         ui.label(RichText::new(state).color(theme::TEXT));

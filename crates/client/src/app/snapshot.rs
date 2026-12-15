@@ -14,10 +14,11 @@ use t7_proto::{ChannelInfo, ChannelKind, Chat, ClientInfo, ClientStatus, Identit
 
 use egui::{Color32, ColorImage, TextureOptions, vec2};
 use t7_proto::tls::Fingerprint;
-use t7_proto::{BanInfo, S2C};
+use t7_proto::{BanInfo, PROTOCOL_VERSION, S2C};
 
 use super::channel_dialog::FormTab;
 use super::chat::{Backlog, Line, LineKind, TabKind};
+use super::outdated::Outdated;
 use super::posts::{Owned, Post, PostDialog};
 use super::server_settings::{Pick, SettingsTab};
 use super::sharing::Watching;
@@ -25,6 +26,7 @@ use super::shelf::Card;
 use super::voice::SettingsPage;
 use super::*;
 use crate::settings::Recent;
+use crate::update::{Release, Status, Updater};
 
 fn channel(id: u32, parent: Option<u32>, name: &str, order: u32) -> ChannelInfo {
     ChannelInfo {
@@ -367,6 +369,19 @@ const SCENES: &[Scene] = &[
         ];
         app
     }),
+    ("71-needs-newer-ready", (1100, 720), |ctx| {
+        let mut app = disconnected(ctx);
+        let release = Release { version: "0.12.0".into(), protocol: PROTOCOL_VERSION + 1 };
+        app.updater = Updater::showing(Status::Ready(release));
+        app.outdated = Some(Outdated { address: "friday.example.com".into(), min_protocol: PROTOCOL_VERSION + 1 });
+        app
+    }),
+    ("72-needs-newer-none", (1100, 720), |ctx| {
+        let mut app = disconnected(ctx);
+        app.updater = Updater::showing(Status::UpToDate);
+        app.outdated = Some(Outdated { address: "friday.example.com".into(), min_protocol: PROTOCOL_VERSION + 1 });
+        app
+    }),
     ("70-settings-set-aside", (1100, 720), |ctx| {
         let settings = Settings { nickname: "Santi".into(), ..Default::default() };
         let mut app = App::new(ctx, settings, None, Arc::new(|| {}));
@@ -666,7 +681,7 @@ const SCENES: &[Scene] = &[
     }),
     ("33-update-ready", (1100, 720), |ctx| {
         let mut app = connected(ctx);
-        app.updater = crate::update::Updater::showing(crate::update::Status::Ready("0.7.0".into()));
+        app.updater = Updater::showing(Status::Ready(Release { version: "0.7.0".into(), protocol: PROTOCOL_VERSION }));
         app
     }),
     ("16-connecting", (1100, 720), |ctx| {

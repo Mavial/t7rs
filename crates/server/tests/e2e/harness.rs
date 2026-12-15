@@ -72,6 +72,10 @@ impl TestClient {
     pub(crate) async fn send(&mut self, m: C2S) {
         write_frame(&mut self.w, &m).await.unwrap();
     }
+    /// Sends a message this protocol may not have, such as another protocol's Hello.
+    pub(crate) async fn send_raw(&mut self, m: &impl serde::Serialize) {
+        write_frame(&mut self.w, m).await.unwrap();
+    }
     pub(crate) async fn recv(&mut self) -> S2C {
         tokio::time::timeout(Duration::from_secs(2), read_frame(&mut self.r, &mut self.buf))
             .await

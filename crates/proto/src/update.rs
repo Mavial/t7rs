@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 pub struct Manifest {
     /// `MAJOR.MINOR.PATCH`, without a leading `v`.
     pub version: String,
+    /// The wire protocol this release speaks. Manifests from before it was
+    /// listed read as 0.
+    #[serde(default)]
+    pub protocol: u16,
     pub assets: Vec<Asset>,
 }
 

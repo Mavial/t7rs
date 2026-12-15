@@ -18,8 +18,8 @@ use t7_proto::voice::{self, ToClient, ToServer};
 use t7_proto::{
     BanId, BanInfo, C2S, ChannelId, ChannelInfo, ChannelKind, ChannelSettings, Chat, ClientId, ClientInfo,
     ClientStatus, Content, Edited, Identity, LeaveReason, MAX_POKE_LEN, MAX_REASON_LEN, MAX_SEALED_LEN, MAX_TEXT_LEN,
-    MAX_WATCHED, MIN_PROTOCOL_VERSION, MessageId, PREVIEW_BURST, PREVIEW_REFILL, PROTOCOL_VERSION, PasswordChange, S2C,
-    ServerInfo, Speech, TextTarget, encode_frame, validate_nickname,
+    MAX_WATCHED, MessageId, PREVIEW_BURST, PREVIEW_REFILL, PasswordChange, S2C, ServerInfo, Speech, TextTarget,
+    encode_frame, validate_nickname,
 };
 use tokio::net::UdpSocket;
 use tokio::sync::{Semaphore, mpsc, oneshot};
@@ -49,7 +49,6 @@ enum Change {
 pub enum Event {
     Join {
         addr: SocketAddr,
-        protocol: u16,
         nickname: String,
         password: Option<String>,
         /// Proven on this connection; `None` if the proof didn't verify.
@@ -277,8 +276,8 @@ impl Server {
 
     fn handle(&mut self, ev: Event) {
         match ev {
-            Event::Join { addr, protocol, nickname, password, identity, outbox, reply } => {
-                let id = self.join(addr, protocol, nickname, password, identity, outbox);
+            Event::Join { addr, nickname, password, identity, outbox, reply } => {
+                let id = self.join(addr, nickname, password, identity, outbox);
                 let _ = reply.send(id);
             }
             Event::Message { id, msg } => self.message(id, msg),
@@ -339,7 +338,6 @@ impl Server {
     fn join(
         &mut self,
         addr: SocketAddr,
-        protocol: u16,
         nickname: String,
         password: Option<String>,
         identity: Option<Identity>,
@@ -350,16 +348,6 @@ impl Server {
             let _ = outbox.try_send(encode(&S2C::Rejected { reason: reason.into() }));
             None
         };
-        if protocol < MIN_PROTOCOL_VERSION {
-            return reject(&format!(
-                "protocol mismatch (server {PROTOCOL_VERSION}, client {protocol}); please update your T7"
-            ));
-        }
-        if protocol > PROTOCOL_VERSION {
-            return reject(&format!(
-                "protocol mismatch (server {PROTOCOL_VERSION}, client {protocol}); this server needs an update"
-            ));
-        }
         let Some(identity) = identity else { return reject("your identity proof is invalid") };
         let now = unix_now();
         if let Some(ban) = self.bans.find(identity, addr.ip(), now) {
