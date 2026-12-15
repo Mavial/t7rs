@@ -641,7 +641,7 @@ impl App {
             let (title, note) = match tab.kind {
                 TabKind::Private(_) => (
                     format!("No messages with {} yet.", tab.title),
-                    format!("Only {} sees what you write here.", tab.title),
+                    "Messages here are sealed before they leave your computer.".to_owned(),
                 ),
                 _ => (
                     format!("No messages in #{} yet.", tab.title),

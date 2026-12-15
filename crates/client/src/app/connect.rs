@@ -158,7 +158,7 @@ impl App {
         self.shelf.folded.clear();
         self.view = None;
         self.ping = None;
-        (self.last_error, self.notice) = (None, None);
+        self.last_error = None;
         self.kicked = None;
         self.form = None;
     }

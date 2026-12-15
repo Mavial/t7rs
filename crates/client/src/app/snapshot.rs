@@ -660,6 +660,11 @@ const SCENES: &[Scene] = &[
         ];
         app
     }),
+    ("73-empty-private-chat", (1100, 720), |ctx| {
+        let mut app = connected(ctx);
+        (app.active_tab, app.tabs[2].unread) = (2, 0);
+        app
+    }),
     ("37-empty-channel", (1100, 720), |ctx| {
         let mut app = connected(ctx);
         app.apply(&S2C::ClientMoved { id: 1, channel: 6 });

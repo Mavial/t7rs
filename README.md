@@ -54,7 +54,7 @@ machine with separate settings, set `T7_PROFILE=<name>`.
 | Kick, ban, mute, move | Right-click a user. The menu shows what your role allows. Drag someone onto a channel to move them |
 | Roles and the ban list | ⋯ next to the server's name → Server settings…, with a Roles tab and a Bans tab |
 | Disconnect, reconnect | ⋯ next to the server's name → Disconnect. If the connection drops or you're kicked, the tree stays dimmed with why, and Reconnect |
-| Private message | Double-click a user, or right-click → Send private message. Only the two of you can read it: see [Security](#security) |
+| Private message | Double-click a user, or right-click → Send private message. It's sealed before it leaves your computer: see [Security](#security) |
 | Read earlier messages | The server keeps chat until someone deletes it. Joining a channel, connecting, or opening a private chat shows its latest messages; **Load earlier messages** at the top goes back further. Server chat sent from a channel that some people can't see is only for those who can, and is deleted with that channel |
 | Format a message | Type Markdown or paste formatted text into chat. By default, **Enter** sends and **Shift+Enter** adds a line. Start a line with three backticks and an optional language such as `python` to write a code block. Inside the block, **Enter** adds a line, **Tab** indents, **Shift+Tab** outdents, and the **↑** send button or **Ctrl+Enter** (**⌘+Enter** on Mac) sends the draft |
 | Share an image | Paste its public HTTP(S) URL into chat, or paste an image into the channel message field. Check the thumbnail, optionally add a caption, then click the **↑** send button. T7 previews PNG, JPEG, GIF and WebP images up to 8 MiB and 4096 pixels per side. Larger images can still be attached as files |
@@ -280,9 +280,11 @@ Set log verbosity with `RUST_LOG=debug`.
   relays private messages without reading them. It does see who writes to
   whom, when, and how long the messages are. The server also vouches for
   whose key is whose, so someone who changes the server's code could hand
-  out their own key and read along. There is no forward secrecy: whoever
-  later gets a person's `identity_key` can read every private message they
-  sent or received.
+  out their own key and read along. Short of that, it can't put words in a
+  private chat or change who said what: T7 shows there only messages sealed
+  by its two people, under the name of whoever sealed each. There is no
+  forward secrecy: whoever later gets a person's `identity_key` can read
+  every private message they sent or received.
 - **Server certificate:** on first start the server makes a self-signed
   certificate, keeps it in `tls_cert.der` and `tls_key.der` next to its
   config, and logs its SHA-256 fingerprint at every start:

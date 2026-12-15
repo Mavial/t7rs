@@ -2,8 +2,7 @@
 //! sealing and opening private messages, which the server keeps but can't read.
 
 use chrono::NaiveDateTime;
-use t7_proto::identity::PairKey;
-use t7_proto::model::ServerView;
+use t7_proto::identity::IdentityKey;
 use t7_proto::{C2S, ChannelId, Chat, ClientId, Content, Identity, Message, MessageId, TextTarget};
 
 use super::App;
@@ -48,7 +47,7 @@ impl App {
 
     pub(super) fn on_history(&mut self, chat: Chat, before: Option<MessageId>, messages: Vec<Message>, more: bool) {
         let Some(index) = self.tab_of(chat) else { return };
-        let lines: Vec<Line> = messages.into_iter().map(|m| self.line(chat, m, None)).collect();
+        let lines: Vec<Line> = messages.into_iter().filter_map(|m| self.line(index, m, None)).collect();
         let tab = &mut self.tabs[index];
         if before.is_some() {
             tab.anchor = tab.oldest_message();
@@ -67,62 +66,57 @@ impl App {
     pub(super) fn on_said(&mut self, from: ClientId, target: TextTarget, channel: ChannelId, message: Message) {
         let Some(view) = &self.view else { return };
         let my_id = view.my_id;
-        let (tab, chat) = match target {
-            TextTarget::Server => (0, Chat::Server),
-            TextTarget::Channel if Some(channel) == view.my_channel() => (1, Chat::Channel(channel)),
+        let tab = match target {
+            TextTarget::Server => 0,
+            TextTarget::Channel if Some(channel) == view.my_channel() => 1,
             TextTarget::Channel => return,
-            TextTarget::Client(to) => {
-                let tab = self.private_tab(if from == my_id { to } else { from });
-                let Some(peer) = self.tabs[tab].peer else { return };
-                (tab, Chat::Private(peer))
-            }
+            TextTarget::Client(to) => self.private_tab(if from == my_id { to } else { from }),
         };
         if self.tabs[tab].lines.iter().any(|line| line.message_id() == Some(message.id)) {
             return;
         }
-        let line = self.line(chat, message, Some(chrono::Local::now().naive_local()));
+        let Some(line) = self.line(tab, message, Some(chrono::Local::now().naive_local())) else { return };
         self.push_line(tab, line);
         if from != my_id && matches!(target, TextTarget::Client(_)) {
             self.sound(Sound::Message);
         }
     }
 
+    /// Edits each line with this id, opened as that line's own chat and author
+    /// allow. A line an honest server couldn't have sent this edit for stays
+    /// as it was.
     pub(super) fn on_text_edited(&mut self, id: MessageId, content: &Content, by: Option<&str>) {
-        let shown = self.tabs.iter().flat_map(|tab| &tab.lines).filter_map(Line::post).find(|post| post.id == id);
-        let Some((chat, author)) = shown.map(|post| (post.chat, post.author)) else { return };
-        let text = self.open(chat, author, content);
+        let key = self.settings.identity_key.as_ref();
         for line in self.tabs.iter_mut().flat_map(|tab| &mut tab.lines) {
-            if line.message_id() == Some(id) {
-                line.edit(text.clone(), by.map(str::to_owned));
+            let Some(post) = line.post().filter(|post| post.id == id) else { continue };
+            if let Some(text) = open(key, post.chat, post.author, content) {
+                line.edit(text, by.map(str::to_owned));
             }
         }
     }
 
-    /// A line for a kept message in `chat`, shown as of `at`, or as of when it
-    /// was sent.
-    fn line(&self, chat: Chat, message: Message, at: Option<NaiveDateTime>) -> Line {
-        let me = self.view.as_ref().and_then(ServerView::me).map(|c| c.identity);
-        let text = self.open(chat, message.author, &message.content);
-        let author = message.author;
-        let post = Post { id: message.id, author, mine: Some(author) == me, chat, text: text.clone() };
+    /// A line for a kept message in `tab`, shown as of `at`, or as of when it
+    /// was sent. `None` if an honest server couldn't have sent it there, or
+    /// if its id is already shown in another chat or by someone else.
+    fn line(&self, tab: usize, message: Message, at: Option<NaiveDateTime>) -> Option<Line> {
+        let chat = self.chat_of(tab)?;
+        let key = self.settings.identity_key.as_ref();
+        let (id, author) = (message.id, message.author);
+        let text = open(key, chat, author, &message.content)?;
+        let shown = self.tabs.iter().flat_map(|tab| &tab.lines).filter_map(Line::post);
+        if shown.filter(|post| post.id == id).any(|post| (post.chat, post.author) != (chat, author)) {
+            tracing::warn!(id, ?chat, "not shown: its id is already shown in another chat or by someone else");
+            return None;
+        }
+        let mine = key.map(IdentityKey::identity) == Some(author);
+        let name = match chat {
+            Chat::Private(_) if mine => self.settings.nickname.clone(),
+            Chat::Private(_) => self.tabs[tab].title.clone(),
+            Chat::Server | Chat::Channel(_) => message.nickname,
+        };
+        let post = Post { id, author, mine, chat, text: text.clone() };
         let at = at.unwrap_or_else(|| sent_at(message.sent_ms));
-        let kind = LineKind::Msg { name: message.nickname, post };
-        Line::new(at, kind, text).edited(message.edited)
-    }
-
-    /// What `content` says, opened if `author` sealed it in this private chat.
-    fn open(&self, chat: Chat, author: Identity, content: &Content) -> String {
-        match (content, chat) {
-            (Content::Text(text), _) => text.clone(),
-            (Content::Sealed(sealed), Chat::Private(peer)) => {
-                self.pair_key(peer).and_then(|key| key.open(author, sealed)).unwrap_or_else(|| UNREADABLE.to_owned())
-            }
-            (Content::Sealed(_), _) => UNREADABLE.to_owned(),
-        }
-    }
-
-    fn pair_key(&self, peer: Identity) -> Option<PairKey> {
-        self.settings.identity_key.as_ref()?.pair_key(peer)
+        Some(Line::new(at, LineKind::Msg { name, post }, text).edited(message.edited))
     }
 
     /// `text` sealed so that only this identity and `peer` can read it.
@@ -132,6 +126,28 @@ impl App {
         getrandom::fill(&mut nonce).ok()?;
         Some(key.pair_key(peer)?.seal(key.identity(), text, nonce))
     }
+}
+
+/// What `content` says as `author` wrote it in `chat`, to the holder of `key`.
+/// `None` if an honest server couldn't have sent it: a private chat holds only
+/// messages sealed by you or the person it is with.
+fn open(key: Option<&IdentityKey>, chat: Chat, author: Identity, content: &Content) -> Option<String> {
+    let Chat::Private(peer) = chat else {
+        return Some(match content {
+            Content::Text(text) => text.clone(),
+            Content::Sealed(_) => UNREADABLE.to_owned(),
+        });
+    };
+    let Content::Sealed(sealed) = content else {
+        tracing::warn!(%peer, "not shown: plain text in a private chat, which an honest server refuses");
+        return None;
+    };
+    if author != peer && key.map(IdentityKey::identity) != Some(author) {
+        tracing::warn!(%peer, %author, "not shown: a private message by neither of its two people");
+        return None;
+    }
+    let opened = key.and_then(|key| key.pair_key(peer)).and_then(|pair| pair.open(author, sealed));
+    Some(opened.unwrap_or_else(|| UNREADABLE.to_owned()))
 }
 
 fn sent_at(ms: u64) -> NaiveDateTime {

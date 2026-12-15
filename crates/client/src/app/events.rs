@@ -233,6 +233,9 @@ impl App {
         self.load_history(0, false);
         self.load_history(1, false);
         self.tabs[0].unread = 0;
+        if let Some(notice) = self.notice.take() {
+            self.push(0, LineKind::Error, notice);
+        }
         self.focus_input = true;
         if self.settings.status != ClientStatus::default() {
             self.net.send(C2S::SetStatus(self.settings.status));

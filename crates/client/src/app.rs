@@ -88,7 +88,8 @@ pub struct App {
     form: Option<ConnectForm>,
     /// Shown on the empty state / connect dialog after a failed attempt.
     last_error: Option<String>,
-    /// Something to know before connecting, shown until you do.
+    /// Something to know about T7 itself: shown on the start screens, and
+    /// once in the Server tab when a server welcomes you.
     notice: Option<String>,
     voice: Voice,
     settings_dialog: Option<SettingsDialog>,
@@ -379,7 +380,8 @@ impl App {
         }
     }
 
-    /// Shows `notice` where the person picks a server, until they connect.
+    /// Shows `notice` on the start screens, then once in the Server tab when
+    /// a server welcomes the person.
     pub fn tell(&mut self, notice: String) {
         self.notice = Some(notice);
     }
