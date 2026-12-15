@@ -4,6 +4,8 @@ mod app;
 mod audio;
 mod bindings;
 mod brand;
+#[cfg(test)]
+mod changelog;
 mod channel_drop;
 mod dsp;
 mod file_dialog;
