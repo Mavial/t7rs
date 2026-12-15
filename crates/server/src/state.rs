@@ -1556,7 +1556,8 @@ impl Server {
         let key = self.channels.file_key(channel).map(str::to_owned);
         let (kept, from_channel, recipients) = match (target, key) {
             (TextTarget::Server, key) => {
-                (Kept::Server, key, everyone_who(&|c| c.last_sent_locations.contains_key(&id)))
+                let public = self.roles.roles().every_member_views(channel, &self.channels);
+                (Kept::Server, key.filter(|_| !public), everyone_who(&|c| c.last_sent_locations.contains_key(&id)))
             }
             (TextTarget::Channel, Some(key)) => {
                 (Kept::Channel(key), None, everyone_who(&|c| c.info.channel == channel))
@@ -1623,13 +1624,18 @@ impl Server {
 
     fn reads(&self, client: &Client, stored: &Stored) -> bool {
         match &stored.kept {
-            Kept::Server => {
-                let from = stored.from_channel.as_deref().and_then(|key| self.channel_by_key(key));
-                from.is_none_or(|channel| client.last_sent_permissions.may_in(channel, Perm::View))
-            }
+            Kept::Server => self.reads_server_chat(client, stored.from_channel.as_deref()),
             Kept::Channel(key) => self.channel_by_key(key) == Some(client.info.channel),
             Kept::Private(a, b) => [a, b].contains(&&client.info.identity),
         }
+    }
+
+    /// Server chat sent from a channel that not every member views is for
+    /// those who may view that channel, while it exists. The rest is for everyone.
+    fn reads_server_chat(&self, client: &Client, from_channel: Option<&str>) -> bool {
+        from_channel.is_none_or(|key| {
+            self.channel_by_key(key).is_some_and(|channel| client.last_sent_permissions.may_in(channel, Perm::View))
+        })
     }
 
     /// Who hears of changes to a kept message: everyone who can read it now.
@@ -1702,10 +1708,7 @@ impl Server {
             Chat::Private(peer) => Kept::private(client.info.identity, peer),
         };
         let client = &self.clients[&id];
-        let page = self.history.page(&kept, before, |from| {
-            let channel = from.and_then(|key| self.channel_by_key(key));
-            channel.is_none_or(|channel| client.last_sent_permissions.may_in(channel, Perm::View))
-        });
+        let page = self.history.page(&kept, before, |from| self.reads_server_chat(client, from));
         match page {
             Ok((messages, more)) => self.send(id, &S2C::History { chat, before, messages, more }),
             Err(e) => {

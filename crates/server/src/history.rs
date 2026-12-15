@@ -57,8 +57,9 @@ impl Kept {
 pub struct Stored {
     pub kept: Kept,
     pub author: Identity,
-    /// For server chat, the key of the channel its author was in: only those
-    /// who can see that channel read it, and everyone once it is gone.
+    /// For server chat sent from a channel that not every member views, that
+    /// channel's key. Only those who may view the channel read the message,
+    /// and it goes when the channel does. Everyone reads server chat without one.
     pub from_channel: Option<String>,
 }
 
@@ -68,7 +69,8 @@ pub struct History {
 
 impl History {
     /// The history in `data_dir`, or in memory without one, less the chat of
-    /// channels that are no longer among `channels`.
+    /// channels that are no longer among `channels`, and the server chat sent
+    /// from them.
     pub fn open(data_dir: Option<&Path>, channels: &HashSet<&str>) -> rusqlite::Result<Self> {
         let db = match data_dir {
             Some(dir) => Connection::open(dir.join("chat.sqlite3"))?,
@@ -90,25 +92,29 @@ impl History {
                  edited INTEGER NOT NULL DEFAULT 0,
                  edited_by TEXT
              ) STRICT;
-             CREATE INDEX IF NOT EXISTS messages_by_chat ON messages (chat, id);",
+             CREATE INDEX IF NOT EXISTS messages_by_chat ON messages (chat, id);
+             CREATE INDEX IF NOT EXISTS messages_by_from_channel ON messages (from_channel)
+                 WHERE from_channel IS NOT NULL;",
         )?;
         let mut history = Self { db };
-        let gone: HashSet<String> = history
-            .chats()?
-            .into_iter()
-            .filter_map(|kept| match kept {
-                Kept::Channel(key) if !channels.contains(key.as_str()) => Some(key),
-                _ => None,
-            })
-            .collect();
+        let gone = history.channel_keys()?.into_iter().filter(|key| !channels.contains(key.as_str())).collect();
         history.drop_channels(&gone)?;
         Ok(history)
     }
 
-    fn chats(&self) -> rusqlite::Result<Vec<Kept>> {
-        let mut query = self.db.prepare("SELECT DISTINCT chat FROM messages")?;
-        let keys = query.query_map([], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(keys.iter().filter_map(|key| Kept::from_key(key)).collect())
+    /// The keys of the channels that messages belong to or were sent from.
+    fn channel_keys(&self) -> rusqlite::Result<HashSet<String>> {
+        let mut query = self.db.prepare("SELECT DISTINCT chat, from_channel FROM messages")?;
+        let rows = query.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))?;
+        let mut keys = HashSet::new();
+        for row in rows {
+            let (chat, from_channel) = row?;
+            if let Some(Kept::Channel(key)) = Kept::from_key(&chat) {
+                keys.insert(key);
+            }
+            keys.extend(from_channel);
+        }
+        Ok(keys)
     }
 
     /// Keeps a new message and returns it with its id.
@@ -169,11 +175,12 @@ impl History {
         self.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
     }
 
-    /// Removes the chat of these channels.
+    /// Removes the chat of these channels, and the server chat sent from them.
     pub fn drop_channels(&mut self, keys: &HashSet<String>) -> rusqlite::Result<()> {
         let tx = self.db.transaction()?;
         for key in keys {
             tx.execute("DELETE FROM messages WHERE chat = ?1", [Kept::Channel(key.clone()).key()])?;
+            tx.execute("DELETE FROM messages WHERE from_channel = ?1", [key])?;
         }
         tx.commit()?;
         self.erase_old_copies()
@@ -302,6 +309,8 @@ mod tests {
         let secret = history.add(&private, None, alice, "alice", Content::Sealed(vec![1, 2, 3])).unwrap();
         let hi = history.add(&Kept::Channel("lobby".into()), None, alice, "alice", text("hi")).unwrap();
         let gg = history.add(&Kept::Channel("games".into()), None, bob, "bob", text("gg")).unwrap();
+        let from_lobby = history.add(&Kept::Server, Some("lobby"), alice, "alice", text("staff only")).unwrap();
+        let for_all = history.add(&Kept::Server, None, alice, "alice", text("hi all")).unwrap();
         history.edit(hi.id, &text("hello"), &Edited::By("mod".into())).unwrap();
         history.delete(gg.id).unwrap();
         let (lobby, _) = history.page(&Kept::Channel("lobby".into()), None, |_| true).unwrap();
@@ -314,9 +323,11 @@ mod tests {
 
         let history = History::open(Some(dir.path()), &HashSet::from(["games"])).unwrap();
         assert_eq!(history.get(hi.id).unwrap(), None, "the lobby is gone, and its chat with it");
+        assert_eq!(history.get(from_lobby.id).unwrap(), None, "and the server chat sent from it");
         assert_eq!(history.get(gg.id).unwrap(), None);
         let (with_bob, _) = history.page(&Kept::private(alice, bob), None, |_| true).unwrap();
         assert_eq!(with_bob, [secret]);
+        assert_eq!(history.page(&Kept::Server, None, |_| true).unwrap().0, [for_all]);
     }
 
     #[test]

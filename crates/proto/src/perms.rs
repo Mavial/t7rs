@@ -543,6 +543,34 @@ impl Roles {
         self.grant(&[RoleId::EVERYONE], &self_then_ancestors(Scope::Channel(channel), tree))
     }
 
+    /// Whether every member, whatever roles they hold, may view `channel` and
+    /// each channel above it. The owner may view every channel. For the
+    /// rest, this checks Everyone alone, and Everyone with each other role.
+    /// Moderator is one of those roles. Channel moderators and room owners
+    /// hold it without being given it.
+    ///
+    /// Checking one role at a time covers every combination of roles. View
+    /// in a channel is decided at the closest channel, on the way up, that
+    /// sets it for any role held, and there an allow beats a deny. So when
+    /// some combination lacks View in a channel, one of two things is true.
+    /// Either no channel sets View for its roles and none of them grants it,
+    /// and then Everyone alone lacks View too. Or the deciding channel denies
+    /// View to each of its roles that it sets View for. Then any one of those
+    /// roles, held with Everyone, lacks View too, because no closer channel
+    /// sets View for either of them.
+    ///
+    /// Seeing a channel by managing it, without View, doesn't count here,
+    /// because it doesn't combine that way. One role can be denied View in a
+    /// channel and still manage it, and another can view it but be denied
+    /// Manage channels there. Someone holding both doesn't see it.
+    pub fn every_member_views(&self, channel: ChannelId, tree: &impl ChannelTree) -> bool {
+        let path = self_then_ancestors(Scope::Channel(channel), tree);
+        let mut combinations =
+            std::iter::once(vec![RoleId::EVERYONE]).chain(self.ranked.iter().map(|r| vec![RoleId::EVERYONE, r.id]));
+        !path.is_empty()
+            && combinations.all(|held| (0..path.len()).all(|i| self.grant(&held, &path[i..]).has(Perm::View)))
+    }
+
     /// What someone holding just `role` would get in `channel`, as given, if
     /// it set nothing for that role: what an Inherit there stands for.
     pub fn inherited(&self, role: RoleId, channel: &ChannelInfo, tree: &impl ChannelTree) -> Perms {
@@ -609,7 +637,7 @@ impl Permissions {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     use super::*;
     use crate::ChannelKind;
@@ -878,6 +906,59 @@ mod tests {
         let p = roles.permissions(who(NOBODY), &t);
         assert!(!p.edits_permissions() && roles.permissions(who(ADMIN), &t).edits_permissions());
         assert!(p.may_in(LOBBY, Perm::Join) && !p.may_in(GAMING, Perm::Join) && !p.sees(99));
+    }
+
+    #[test]
+    fn every_member_views_a_channel_unless_some_role_they_may_hold_is_denied_it() {
+        let (roles, mut t) = (roles(), tree());
+        let view = Perms::of(&[Perm::View]);
+        assert!([LOBBY, DEEP, RAID].into_iter().all(|c| roles.every_member_views(c, &t)));
+        assert!(!roles.every_member_views(99, &t), "a channel that doesn't exist");
+
+        t.set(GAMING, vec![Override::denying(RoleId::EVERYONE, view), Override::allowing(RoleId::MODERATOR, view)]);
+        assert!(!roles.every_member_views(GAMING, &t) && !roles.every_member_views(DEEP, &t), "nor what is below it");
+        t.set(GAMING, Vec::new());
+        t.set(SQUAD, vec![Override::denying(RoleId::MODERATOR, view)]);
+        assert!(!roles.every_member_views(DEEP, &t), "moderators are members too");
+        assert!(roles.every_member_views(GAMING, &t), "above Squad they view");
+        t.set(SQUAD, vec![Override::allowing(RoleId::EVERYONE, view), Override::denying(RoleId::MODERATOR, view)]);
+        assert!(roles.every_member_views(DEEP, &t), "Everyone's allow beats the moderators' deny");
+    }
+
+    #[test]
+    fn checking_one_role_at_a_time_covers_every_combination_of_roles() {
+        let dj = RoleId(7);
+        let mut roles = roles();
+        roles.ranked.push(Role { id: dj, name: "DJ".into(), perms: Perms::NONE });
+        let others = [RoleId::ADMIN, RoleId::MODERATOR, dj];
+        let combinations: Vec<Vec<RoleId>> = (0..1 << others.len())
+            .map(|mask| others.into_iter().enumerate().filter(|(i, _)| mask >> i & 1 == 1).map(|(_, r)| r).collect())
+            .collect();
+        let member = Identity([0xe; 32]);
+        let mut t = tree();
+        let mut outcomes = HashSet::new();
+        // Every way Gaming and Squad can set View for Everyone, Moderator and DJ.
+        for n in 0..3_usize.pow(6) {
+            let mut settings =
+                (0..6).map(|i| [Setting::Inherit, Setting::Allow, Setting::Deny][n / 3_usize.pow(i) % 3]);
+            for channel in [GAMING, SQUAD] {
+                let overrides = [RoleId::EVERYONE, RoleId::MODERATOR, dj].map(|role| {
+                    let mut o = Override::inheriting(role);
+                    o.set(Perm::View, settings.next().expect("six settings"));
+                    o
+                });
+                t.set(channel, overrides.into_iter().filter(|o| !o.is_empty()).collect());
+            }
+            let every_combination_views = combinations.iter().all(|held| {
+                roles.members.insert(member, Member { nickname: "x".into(), roles: held.clone() });
+                [SQUAD, GAMING].into_iter().all(|c| perms(&roles, &t, member, Scope::Channel(c)).has(Perm::View))
+            });
+            let checked = roles.every_member_views(SQUAD, &t);
+            let set = [GAMING, SQUAD].map(|c| t.channel(c).expect("exists").overrides.clone());
+            assert_eq!(checked, every_combination_views, "{set:?}");
+            outcomes.insert(checked);
+        }
+        assert_eq!(outcomes.len(), 2, "some settings hide Squad and some don't");
     }
 
     #[test]
