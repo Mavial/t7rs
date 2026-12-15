@@ -5,6 +5,7 @@ mod channels;
 mod files;
 mod harness;
 mod moderation;
+mod moving;
 mod ownership;
 mod permissions;
 mod rooms;
