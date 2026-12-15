@@ -27,6 +27,7 @@ const NO_VOICE: &str = "Voice packets aren't getting through. The server's UDP p
 pub(super) enum Banner {
     UpdateReady(String),
     Lost(Lost),
+    WhatsNew,
 }
 
 #[derive(Clone, Copy)]
@@ -145,10 +146,10 @@ impl App {
         if let Conn::Lost { why, .. } = &self.conn {
             return Some(Banner::Lost(why.clone()));
         }
-        match self.updater.status() {
-            crate::update::Status::Ready(release) => Some(Banner::UpdateReady(release.version)),
-            _ => None,
+        if let crate::update::Status::Ready(release) = self.updater.status() {
+            return Some(Banner::UpdateReady(release.version));
         }
+        (!self.unseen_notes().is_empty()).then_some(Banner::WhatsNew)
     }
 
     fn address(&self) -> Option<&str> {
@@ -243,23 +244,31 @@ impl App {
 
     fn banner_slot(&mut self, ui: &mut egui::Ui) {
         let Some(banner) = self.banner() else { return };
-        let (fill, icon, icon_color, (headline, detail), button) = match &banner {
+        let (fill, icon, icon_color, (headline, detail), (label, primary)) = match &banner {
             Banner::UpdateReady(version) => (
                 theme::ACCENT_BG,
                 Icon::Update,
                 theme::ACCENT_TEXT,
                 (format!("T7 {version} is ready"), None),
-                Btn::primary("Restart").small(),
+                ("Restart", true),
             ),
             Banner::Lost(why) => (
                 theme::RED.gamma_multiply(0.12),
                 Icon::Warning,
                 theme::RED,
                 (why.headline.clone(), Some(why.detail.clone())),
-                Btn::secondary("Reconnect").small(),
+                ("Reconnect", false),
+            ),
+            Banner::WhatsNew => (
+                theme::ACCENT_BG,
+                Icon::Star,
+                theme::ACCENT_TEXT,
+                (format!("Updated to T7\u{a0}{}", self.version), None),
+                ("What's new", true),
             ),
         };
-        let mut clicked = false;
+        let close_w = if matches!(banner, Banner::WhatsNew) { 22.0 } else { 0.0 };
+        let (mut clicked, mut closed) = (false, false);
         let outer = egui::Frame::new().inner_margin(Margin { left: 8, right: 8, top: 2, bottom: 8 });
         egui::Panel::bottom("banner").frame(outer).show_separator_line(false).show(ui, |ui| {
             let frame = egui::Frame::new()
@@ -268,10 +277,11 @@ impl App {
                 .inner_margin(Margin::symmetric(10, 8));
             frame.show(ui, |ui| {
                 let width = ui.available_width();
-                let button_w =
-                    ui.painter().layout_no_wrap("Reconnect".to_owned(), FontId::proportional(12.5), theme::TEXT);
-                let button_w = button_w.size().x + 20.0;
-                let text_w = width - 14.0 - 8.0 - 8.0 - button_w;
+                let label_w = |text: &str| {
+                    ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(12.5), theme::TEXT).size().x
+                };
+                let button_w = label_w("Reconnect").max(label_w(label)) + 20.0;
+                let text_w = width - 14.0 - 8.0 - 8.0 - button_w - close_w;
                 let p = ui.painter();
                 let headline = p.layout(headline, FontId::proportional(12.5), theme::TEXT, text_w);
                 let detail = detail.map(|d| p.layout(d, FontId::proportional(11.5), theme::TEXT_DIM, text_w));
@@ -287,22 +297,36 @@ impl App {
                     text_pos.y += headline_h + 1.0;
                     ui.painter().galley(text_pos, detail, theme::TEXT_DIM);
                 }
-                let slot =
-                    egui::Rect::from_min_max(egui::pos2(rect.right() - button_w, rect.top()), rect.right_bottom());
+                let right = rect.right() - close_w;
+                let slot = egui::Rect::from_min_max(
+                    egui::pos2(right - button_w, rect.top()),
+                    egui::pos2(right, rect.bottom()),
+                );
+                let button = if primary { Btn::primary(label) } else { Btn::secondary(label) };
                 clicked = ui
-                    .put(slot, button)
+                    .put(slot, button.small())
                     .on_hover_text(match &banner {
                         Banner::UpdateReady(_) => "T7 restarts with the update and reconnects.",
                         Banner::Lost(_) => "Connect to this server again",
+                        Banner::WhatsNew => "What changed in this version",
                     })
                     .clicked();
+                if close_w > 0.0 {
+                    let close =
+                        egui::Rect::from_center_size(egui::pos2(rect.right() - 7.0, rect.center().y), vec2(18.0, 18.0));
+                    let resp = ui.interact(close, ui.scope_id().with("close"), Sense::click());
+                    let color = if resp.hovered() { theme::TEXT } else { theme::TEXT_DIM };
+                    icons::paint(ui.painter(), close.shrink(4.0), Icon::Cross, color);
+                    closed = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Close").clicked();
+                }
             });
         });
-        if clicked {
-            match banner {
-                Banner::UpdateReady(_) => self.restart_to_update(None),
-                Banner::Lost(_) => self.reconnect(),
-            }
+        match banner {
+            Banner::UpdateReady(_) if clicked => self.restart_to_update(None),
+            Banner::Lost(_) if clicked => self.reconnect(),
+            Banner::WhatsNew if clicked => self.open_whats_new(),
+            Banner::WhatsNew if closed => self.saw_notes(),
+            _ => {}
         }
     }
 

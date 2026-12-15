@@ -21,6 +21,7 @@ mod sidebar;
 mod snapshot;
 mod tree;
 mod voice;
+mod whats_new;
 mod widgets;
 
 use std::collections::BTreeSet;
@@ -104,6 +105,9 @@ pub struct App {
     kicked: Option<Lost>,
     cert_change: Option<CertChange>,
     outdated: Option<outdated::Outdated>,
+    whats_new: Option<whats_new::Dialog>,
+    /// This build's version, as far as What's new is concerned.
+    version: &'static str,
     /// Ask the window manager to flash the taskbar entry.
     attention: bool,
     updater: crate::update::Updater,
@@ -164,6 +168,8 @@ impl App {
             kicked: None,
             cert_change: None,
             outdated: None,
+            whats_new: None,
+            version: crate::update::VERSION,
             attention: false,
             updater: crate::update::Updater::start(ctx.clone()),
             quit: false,
@@ -365,6 +371,7 @@ impl App {
         self.post_dialog(&ctx);
         self.cert_change_dialog(&ctx);
         self.outdated_dialog(&ctx);
+        self.whats_new_dialog(&ctx);
         self.sync_hotkeys(&ctx);
     }
 

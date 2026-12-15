@@ -24,6 +24,7 @@ use super::posts::{Owned, Post, PostDialog};
 use super::server_settings::{Pick, SettingsTab};
 use super::sharing::Watching;
 use super::shelf::Card;
+use super::sidebar::Banner;
 use super::voice::SettingsPage;
 use super::*;
 use crate::settings::Recent;
@@ -205,8 +206,20 @@ fn share_picker(ctx: &egui::Context) -> App {
     app
 }
 
+/// Santi's settings, with this version's notes seen.
+fn santi() -> Settings {
+    Settings { nickname: "Santi".into(), notes_seen: Some(crate::update::VERSION.into()), ..Default::default() }
+}
+
+/// Just updated from 0.11 to 0.12, whose notes are in `CHANGELOG.md`.
+fn updated(mut app: App) -> App {
+    app.version = "0.12.0";
+    app.settings.notes_seen = None;
+    app
+}
+
 fn connected(ctx: &egui::Context) -> App {
-    let mut settings = Settings { nickname: "Santi".into(), recent: recents(), ..Default::default() };
+    let mut settings = Settings { recent: recents(), ..santi() };
     settings.user_volumes.insert("Marta".into(), 0.6);
     let mut app = App::new(ctx, settings, None, Arc::new(|| {}));
     app.view = Some(view());
@@ -289,7 +302,7 @@ fn watching(sharers: &[u32]) -> Vec<Watching> {
 }
 
 fn disconnected(ctx: &egui::Context) -> App {
-    let settings = Settings { nickname: "Santi".into(), recent: recents(), ..Default::default() };
+    let settings = Settings { recent: recents(), ..santi() };
     App::new(ctx, settings, None, Arc::new(|| {}))
 }
 
@@ -383,9 +396,20 @@ const SCENES: &[Scene] = &[
         app.outdated = Some(Outdated { address: "friday.example.com".into(), min_protocol: PROTOCOL_VERSION + 1 });
         app
     }),
+    ("74-whats-new-banner", (1100, 720), |ctx| updated(disconnected(ctx))),
+    ("75-whats-new-banner-small", (760, 480), |ctx| updated(connected(ctx))),
+    ("76-whats-new", (1100, 720), |ctx| {
+        let mut app = updated(connected(ctx));
+        app.open_whats_new();
+        app
+    }),
+    ("77-whats-new-small", (760, 480), |ctx| {
+        let mut app = updated(connected(ctx));
+        app.open_whats_new();
+        app
+    }),
     ("70-settings-set-aside", (1100, 720), |ctx| {
-        let settings = Settings { nickname: "Santi".into(), ..Default::default() };
-        let mut app = App::new(ctx, settings, None, Arc::new(|| {}));
+        let mut app = App::new(ctx, santi(), None, Arc::new(|| {}));
         let notice = "T7 couldn't read its settings and started fresh. The old file is settings.toml.broken. \
                       Your identity was kept.";
         app.tell(notice.into());
@@ -681,10 +705,7 @@ const SCENES: &[Scene] = &[
         app.conn = Conn::Lost { server, login, why, last: Box::new(app.view.take().unwrap()) };
         app
     }),
-    ("39-first-run", (1100, 720), |ctx| {
-        let settings = Settings { nickname: "Santi".into(), ..Default::default() };
-        App::new(ctx, settings, None, Arc::new(|| {}))
-    }),
+    ("39-first-run", (1100, 720), |ctx| App::new(ctx, santi(), None, Arc::new(|| {}))),
     ("33-update-ready", (1100, 720), |ctx| {
         let mut app = connected(ctx);
         app.updater = Updater::showing(Status::Ready(Release { version: "0.7.0".into(), protocol: PROTOCOL_VERSION }));
@@ -968,6 +989,44 @@ fn frame_time() {
     );
 }
 
+fn tick(canvas: &mut Canvas, frame: &mut usize, event: Option<egui::Event>) {
+    let mut raw = canvas.input(*frame);
+    *frame += 1;
+    raw.events.extend(event);
+    canvas.draw(raw);
+}
+
+/// Clicks the topmost control that shows `text`.
+fn click(canvas: &mut Canvas, frame: &mut usize, text: &str) {
+    let mut pos = None;
+    canvas.draw_observing(canvas.input(*frame), |shapes| {
+        for shape in shapes {
+            if let egui::Shape::Text(t) = &shape.shape
+                && t.galley.text() == text
+            {
+                pos = Some(t.pos + t.galley.size() / 2.0);
+            }
+        }
+    });
+    click_at(canvas, frame, pos.unwrap_or_else(|| panic!("missing visible control: {text}")));
+}
+
+fn click_at(canvas: &mut Canvas, frame: &mut usize, pos: egui::Pos2) {
+    tick(canvas, frame, Some(egui::Event::PointerMoved(pos)));
+    for pressed in [true, false] {
+        tick(
+            canvas,
+            frame,
+            Some(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            }),
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "drives two native clients and a local server through clipboard sharing"]
 async fn clipboard_to_chat_and_files() {
@@ -994,40 +1053,6 @@ async fn clipboard_to_chat_and_files() {
     let mut sender = client("Mira", (1100, 720));
     let mut viewer = client("Jules", (760, 480));
     let mut frame = 0;
-    fn tick(canvas: &mut Canvas, frame: &mut usize, event: Option<egui::Event>) {
-        let mut raw = canvas.input(*frame);
-        *frame += 1;
-        raw.events.extend(event);
-        canvas.draw(raw);
-    }
-    fn click(canvas: &mut Canvas, frame: &mut usize, text: &str) {
-        let mut pos = None;
-        canvas.draw_observing(canvas.input(*frame), |shapes| {
-            for shape in shapes {
-                if let egui::Shape::Text(t) = &shape.shape
-                    && t.galley.text() == text
-                {
-                    pos = Some(t.pos + t.galley.size() / 2.0);
-                }
-            }
-        });
-        click_at(canvas, frame, pos.unwrap_or_else(|| panic!("missing visible control: {text}")));
-    }
-    fn click_at(canvas: &mut Canvas, frame: &mut usize, pos: egui::Pos2) {
-        tick(canvas, frame, Some(egui::Event::PointerMoved(pos)));
-        for pressed in [true, false] {
-            tick(
-                canvas,
-                frame,
-                Some(egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::default(),
-                }),
-            );
-        }
-    }
     async fn until(canvas: &mut Canvas, frame: &mut usize, condition: impl Fn(&Canvas) -> bool) {
         tokio::time::timeout(Duration::from_secs(15), async {
             while !condition(canvas) {
@@ -1733,4 +1758,62 @@ fn background_shortcuts_toggle_without_a_frame_and_follow_the_settings() {
     canvas.app.settings.background.set(Action::ToggleMic, false);
     draw(&mut canvas);
     assert_eq!(canvas.app.hotkeys.state(Action::ToggleMic), &State::Off);
+}
+
+#[test]
+fn whats_new_opens_from_the_banner_and_from_about() {
+    let mut frame = 0;
+    let mut canvas = Canvas::new((1100, 720), |ctx| updated(connected(ctx)), 1.0);
+    tick(&mut canvas, &mut frame, None);
+    click(&mut canvas, &mut frame, "What's new");
+    assert!(canvas.app.whats_new.is_some(), "the banner opens it");
+    assert_eq!(canvas.app.settings.notes_seen.as_deref(), Some("0.12.0"));
+    assert!(canvas.app.banner().is_none());
+    tick(&mut canvas, &mut frame, None);
+    click(&mut canvas, &mut frame, "Close");
+    assert!(canvas.app.whats_new.is_none());
+
+    let mut canvas = Canvas::new((1100, 720), |ctx| updated(settings_on(ctx, SettingsPage::About)), 1.0);
+    tick(&mut canvas, &mut frame, None);
+    click(&mut canvas, &mut frame, "What's new");
+    assert!(canvas.app.whats_new.is_some(), "Settings → About opens it");
+    assert_eq!(canvas.app.settings.notes_seen.as_deref(), Some("0.12.0"));
+    tick(&mut canvas, &mut frame, None);
+    click(&mut canvas, &mut frame, "Close");
+    assert!(canvas.app.whats_new.is_none() && canvas.app.settings_dialog.is_some(), "back in Settings");
+}
+
+#[test]
+fn ignoring_the_banner_keeps_the_offer_and_closing_it_ends_it() {
+    let mut canvas = Canvas::new((1100, 720), |ctx| updated(connected(ctx)), 1.0);
+    let mut frame = 0;
+    tick(&mut canvas, &mut frame, None);
+    let (mut button, mut close) = (None, None);
+    canvas.draw_observing(canvas.input(frame), |shapes| {
+        button = shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) if t.galley.text() == "What's new" => Some(t.pos + t.galley.size() / 2.0),
+            _ => None,
+        });
+        let row = button.expect("the banner");
+        // The ✕ is the strokes right of the button, on its line.
+        close = shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Path(p) if p.points.len() == 2 && p.points[0].x > row.x + 30.0 => {
+                let center = egui::Rect::from_two_pos(p.points[0], p.points[1]).center();
+                ((center.y - row.y).abs() < 4.0).then_some(center)
+            }
+            _ => None,
+        });
+    });
+    frame += 1;
+    tick(&mut canvas, &mut frame, Some(egui::Event::PointerMoved(button.unwrap())));
+    tick(&mut canvas, &mut frame, None);
+    let saved = canvas.app.settings().clone();
+    assert_eq!(saved.notes_seen, None, "showing the offer records nothing");
+    let mut next_launch = App::new(&canvas.ctx, saved, None, Arc::new(|| {}));
+    next_launch.version = "0.12.0";
+    assert!(matches!(next_launch.banner(), Some(Banner::WhatsNew)), "so the next launch offers it again");
+
+    click_at(&mut canvas, &mut frame, close.expect("a close button"));
+    assert_eq!(canvas.app.settings.notes_seen.as_deref(), Some("0.12.0"));
+    assert!(canvas.app.banner().is_none() && canvas.app.whats_new.is_none());
 }
