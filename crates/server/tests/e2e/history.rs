@@ -5,10 +5,12 @@ use std::path::Path;
 use t7_proto::perms::{Perm, RoleId};
 use t7_proto::*;
 use t7_server::config::DEFAULT_CONFIG;
+use tokio::task::JoinHandle;
 
 use crate::editing::{nonce, said, text};
 use crate::harness::{
-    HOME, TestClient, data_dir, data_path, error, id_of, key, new_channel, set, start_in, start_owned, welcomed_id,
+    HOME, TestClient, assign, claim, data_dir, data_path, error, id_of, key, new_channel, set, settings, start_in,
+    start_owned, welcomed_id,
 };
 
 async fn history(c: &mut TestClient, chat: Chat, before: Option<MessageId>) -> (Vec<Message>, bool) {
@@ -105,6 +107,115 @@ async fn history_is_only_for_those_who_could_hear_it() {
     owner.send(C2S::EditText { id: hidden, content: text("staff, only") }).await;
     owner.until(|m| matches!(m, S2C::TextEdited { .. })).await;
     assert!(!crate::editing::heard_of_changes(&alice.sync().await));
+
+    owner.send(C2S::DeleteChannel { id: staff }).await;
+    owner.until(|m| *m == S2C::ClientMoved { id: owner_id, channel: lobby }).await;
+    assert_eq!(texts(&history(&mut alice, Chat::Server, None).await.0), ["hello all"], "nor once Staff is gone");
+}
+
+/// A Lobby, and a Staff category that only moderators see.
+const STAFF_CATEGORY: &str = r#"
+[[channels]]
+name = "Lobby"
+default = true
+
+[[channels]]
+name = "Staff"
+kind = "category"
+
+  [[channels.overrides]]
+  role = 0
+  deny = ["view"]
+
+  [[channels.overrides]]
+  role = 2
+  allow = ["view"]
+"#;
+
+/// Starts a server with the Staff category in `dir`. Mia, a moderator, opens
+/// a room in it and says `secret` in server chat. Eve, who isn't staff, can't
+/// read it. Returns the server, mia, eve, and the Lobby.
+async fn secret_in_a_staff_room(dir: &Path, secret: &str) -> (JoinHandle<()>, TestClient, TestClient, ChannelId) {
+    let (addr, server) = start_in(STAFF_CATEGORY, Some(dir.to_path_buf())).await;
+    let (mut owner, _, _) = claim(addr, dir, HOME).await;
+    let (mut mia, welcome) = TestClient::connect(addr, "mia", None).await;
+    let (mia_id, lobby) = (welcomed_id(&welcome), lobby_of(&welcome));
+    let (mut eve, _) = TestClient::connect(addr, "eve", None).await;
+    owner.change_roles(assign("mia", RoleId::MODERATOR, true)).await;
+    let staff = |m: &S2C| matches!(m, S2C::Channels(l) if l.iter().any(|c| c.name == "Staff"));
+    let S2C::Channels(list) = mia.until(staff).await else { unreachable!() };
+    mia.send(C2S::CreateChannel {
+        parent: Some(id_of(&list, "Staff")),
+        settings: settings("Huddle"),
+        temporary: true,
+        kind: ChannelKind::Voice,
+    })
+    .await;
+    mia.until(|m| matches!(m, S2C::ClientMoved { id, .. } if *id == mia_id)).await;
+
+    mia.send(C2S::SendText { target: TextTarget::Server, text: secret.into() }).await;
+    said(&mut mia, secret).await;
+    assert!(!hears(&eve.sync().await, secret), "eve can't see the room, so she doesn't hear it");
+    assert_eq!(texts(&history(&mut mia, Chat::Server, None).await.0), [secret]);
+    assert_eq!(history(&mut eve, Chat::Server, None).await.0, [], "nor read it");
+    (server, mia, eve, lobby)
+}
+
+fn hears(messages: &[S2C], want: &str) -> bool {
+    messages.iter().any(|m| matches!(m, S2C::Said { message, .. } if message.content == text(want)))
+}
+
+#[tokio::test]
+async fn server_chat_from_a_hidden_room_stays_hidden_once_the_room_is_gone() {
+    let dir = data_dir("history-hidden-room");
+    let (server, mut mia, mut eve, lobby) = secret_in_a_staff_room(&dir, "staff-secret").await;
+    mia.send(C2S::JoinChannel { channel: lobby, password: None }).await;
+    mia.until(|m| matches!(m, S2C::Channels(l) if l.iter().all(|c| c.name != "Huddle"))).await;
+    assert_eq!(history(&mut eve, Chat::Server, None).await.0, [], "the room is gone, and eve still can't read it");
+    assert_eq!(history(&mut mia, Chat::Server, None).await.0, [], "nobody can");
+    assert!(!contains(&on_disk(&dir), "staff-secret"), "it went with the room");
+
+    server.abort();
+    let (addr, _) = start_in(STAFF_CATEGORY, Some(dir.to_path_buf())).await;
+    let (mut eve, _) = TestClient::connect(addr, "eve", None).await;
+    assert_eq!(history(&mut eve, Chat::Server, None).await.0, [], "nor after a restart");
+}
+
+#[tokio::test]
+async fn server_chat_from_a_hidden_room_stays_hidden_after_a_restart() {
+    let dir = data_dir("history-hidden-room-restart");
+    // Mia stays connected, so the old server never deletes the room itself.
+    let (server, _mia_in_the_room, _, _) = secret_in_a_staff_room(&dir, "staff-secret").await;
+    server.abort();
+    let (addr, _) = start_in(STAFF_CATEGORY, Some(dir.to_path_buf())).await;
+    for nick in ["eve", "mia"] {
+        let (mut c, _) = TestClient::connect(addr, nick, None).await;
+        assert_eq!(history(&mut c, Chat::Server, None).await.0, [], "{nick}: rooms don't outlive a restart");
+    }
+    assert!(!contains(&on_disk(&dir), "staff-secret"), "nor does what was said in them");
+}
+
+#[tokio::test]
+async fn server_chat_from_a_public_room_outlives_the_room_and_a_restart() {
+    let dir = data_dir("history-public-room");
+    let (addr, server) = start_in(DEFAULT_CONFIG, Some(dir.to_path_buf())).await;
+    let (mut ana, welcome) = TestClient::connect(addr, "ana", None).await;
+    let ana_id = welcomed_id(&welcome);
+    let S2C::Welcome { channels, .. } = &welcome else { unreachable!() };
+    let [lobby, rooms] = ["Lobby", "Create a room"].map(|name| id_of(channels, name));
+    ana.send(C2S::JoinChannel { channel: rooms, password: None }).await;
+    ana.until(|m| matches!(m, S2C::ClientMoved { id, .. } if *id == ana_id)).await;
+    ana.send(C2S::SendText { target: TextTarget::Server, text: "hi all".into() }).await;
+    said(&mut ana, "hi all").await;
+    ana.send(C2S::JoinChannel { channel: lobby, password: None }).await;
+    ana.until(|m| matches!(m, S2C::Channels(l) if l.iter().all(|c| c.name != "ana's room"))).await;
+
+    let (mut bob, _) = TestClient::connect(addr, "bob", None).await;
+    assert_eq!(texts(&history(&mut bob, Chat::Server, None).await.0), ["hi all"], "the room is gone");
+    server.abort();
+    let (addr, _) = start_in(DEFAULT_CONFIG, Some(dir.to_path_buf())).await;
+    let (mut cid, _) = TestClient::connect(addr, "cid", None).await;
+    assert_eq!(texts(&history(&mut cid, Chat::Server, None).await.0), ["hi all"], "after a restart");
 }
 
 #[tokio::test]
