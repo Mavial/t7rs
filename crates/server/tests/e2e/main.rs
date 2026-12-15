@@ -2,6 +2,7 @@
 
 mod basics;
 mod channels;
+mod editing;
 mod files;
 mod harness;
 mod moderation;

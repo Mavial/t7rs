@@ -35,10 +35,12 @@ pub enum Perm {
     Ban,
     /// Create, edit and hand out roles.
     ManageRoles,
+    /// Edit and delete other people's messages and files.
+    ManageMessages,
 }
 
 impl Perm {
-    pub const ALL: [Perm; 13] = [
+    pub const ALL: [Perm; 14] = [
         Perm::View,
         Perm::Join,
         Perm::Speak,
@@ -52,6 +54,7 @@ impl Perm {
         Perm::Kick,
         Perm::Ban,
         Perm::ManageRoles,
+        Perm::ManageMessages,
     ];
 
     /// Its name in `roles.toml`.
@@ -70,11 +73,13 @@ impl Perm {
             Perm::Kick => "kick",
             Perm::Ban => "ban",
             Perm::ManageRoles => "manage_roles",
+            Perm::ManageMessages => "manage_messages",
         }
     }
 
     const fn bit(self) -> u16 {
-        1 << self as u16
+        let index = self as u16;
+        1 << if index < RENAME_INDEX { index } else { index + 1 }
     }
 }
 
@@ -240,8 +245,13 @@ const EVERYONE_PERMS: Perms =
     Perms::of(&[Perm::View, Perm::Join, Perm::Speak, Perm::SendMessages, Perm::CreateTemporary]);
 const MODERATOR_PERMS: Perms =
     EVERYONE_PERMS.union(Perms::of(&[Perm::Bypass, Perm::MoveMembers, Perm::MuteMembers, Perm::Kick]));
-const ADMIN_PERMS: Perms =
-    MODERATOR_PERMS.union(Perms::of(&[Perm::ManageChannels, Perm::ManagePermissions, Perm::Ban, Perm::ManageRoles]));
+const ADMIN_PERMS: Perms = MODERATOR_PERMS.union(Perms::of(&[
+    Perm::ManageChannels,
+    Perm::ManagePermissions,
+    Perm::Ban,
+    Perm::ManageRoles,
+    Perm::ManageMessages,
+]));
 const ROOM_OWNER_PERMS: Perms = Perms::of(&[Perm::ManageChannels]);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -578,7 +588,9 @@ pub struct ChannelPerms {
     pub rename: bool,
 }
 
-const RENAME_BIT: u16 = 1 << Perm::ALL.len();
+/// Where protocol 10 clients read [`ChannelPerms::rename`]: permissions added since skip it.
+const RENAME_INDEX: u16 = 13;
+const RENAME_BIT: u16 = 1 << RENAME_INDEX;
 
 impl From<ChannelPerms> for u16 {
     fn from(c: ChannelPerms) -> u16 {

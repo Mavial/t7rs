@@ -9,6 +9,7 @@ mod files;
 mod key_bindings;
 mod markdown;
 mod moderation;
+mod posts;
 mod server_settings;
 mod share_picker;
 mod sharing;
@@ -37,6 +38,7 @@ use channel_dialog::ChannelDialog;
 use chat::{Tab, base_tabs};
 use connect::{CertChange, ConnectForm};
 use moderation::{Moderation, PokeAlert, PokeForm};
+use posts::PostDialog;
 use server_settings::ServerSettings;
 use voice::{SettingsDialog, Voice};
 
@@ -91,6 +93,7 @@ pub struct App {
     sound_pack: Pack,
     channel_dialog: Option<ChannelDialog>,
     moderation: Option<Moderation>,
+    post_dialog: Option<PostDialog>,
     server_settings: Option<ServerSettings>,
     /// Who kicked us off the server and why, for when the connection closes.
     kicked: Option<Lost>,
@@ -149,6 +152,7 @@ impl App {
             sound_pack: Pack::BuiltIn,
             channel_dialog: None,
             moderation: None,
+            post_dialog: None,
             server_settings: None,
             kicked: None,
             cert_change: None,
@@ -350,6 +354,7 @@ impl App {
         self.poke_card(&ctx);
         self.channel_dialog(&ctx);
         self.file_detail(&ctx);
+        self.post_dialog(&ctx);
         self.cert_change_dialog(&ctx);
         self.sync_hotkeys(&ctx);
     }

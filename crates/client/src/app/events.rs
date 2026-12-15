@@ -1,13 +1,15 @@
 //! What the network thread reports, applied to the app state and the chat.
 
 use t7_proto::model::ServerView;
-use t7_proto::perms::Permissions;
+use t7_proto::perms::{Permissions, Scope};
 use t7_proto::{
-    C2S, ChannelId, ChannelInfo, ClientId, ClientInfo, ClientStatus, LeaveReason, S2C, ServerInfo, Speech, TextTarget,
+    C2S, ChannelId, ChannelInfo, ClientId, ClientInfo, ClientStatus, LeaveReason, MessageId, S2C, ServerInfo, Speech,
+    TextTarget,
 };
 
 use super::chat::{LineKind, Speaker, TabKind, base_tabs};
 use super::connect::{CertChange, MAX_RECENT};
+use super::posts::Post;
 use super::{App, Conn, Login, Lost};
 use crate::net::{Ended, NetEvent, ServerKey};
 use crate::settings::Recent;
@@ -54,6 +56,7 @@ impl App {
         self.ping = None;
         self.voice.disconnected();
         self.files = super::files::Files::default();
+        self.post_dialog = None;
         self.tabs[1].lines.retain(|line| !matches!(line.kind, LineKind::File(_)));
         let was_connected = matches!(was, Conn::Connected { .. });
         match (&reason, was_connected) {
@@ -84,7 +87,7 @@ impl App {
         }
     }
 
-    fn on_message(&mut self, msg: S2C) {
+    pub(super) fn on_message(&mut self, msg: S2C) {
         match msg {
             S2C::Welcome { your_id, server, channels, clients, permissions, .. } => {
                 self.on_welcome(your_id, server, channels, clients, permissions);
@@ -157,20 +160,21 @@ impl App {
                     self.push(0, LineKind::System, line);
                 }
             }
-            S2C::Text { from, target, channel, text } => {
-                let Some(view) = &self.view else { return };
-                let name = view.nickname(from).unwrap_or("unknown").to_owned();
-                let speaker = view.clients.get(&from).map_or(Speaker::Client(from), |c| Speaker::Author(c.identity));
-                let my_id = view.my_id;
-                let tab = match target {
-                    TextTarget::Server => 0,
-                    TextTarget::Channel if Some(channel) == view.my_channel() => 1,
-                    TextTarget::Channel => return,
-                    TextTarget::Client(to) => self.private_tab(if from == my_id { to } else { from }),
-                };
-                self.push(tab, LineKind::Msg { from: speaker, name }, text);
-                if from != my_id && matches!(target, TextTarget::Client(_)) {
-                    self.sound(Sound::Message);
+            S2C::Text { from, target, channel, text } => self.on_text(None, from, target, channel, text),
+            S2C::Said { id, from, target, channel, text } => self.on_text(Some(id), from, target, channel, text),
+            S2C::TextEdited { id, text, by } => {
+                for line in self.tabs.iter_mut().flat_map(|tab| &mut tab.lines) {
+                    if line.message_id() == Some(id) {
+                        line.edit(text.clone(), by.clone());
+                    }
+                }
+            }
+            S2C::TextDeleted { id } => {
+                for tab in &mut self.tabs {
+                    tab.lines.retain(|line| line.message_id() != Some(id));
+                }
+                if self.post_dialog.as_ref().is_some_and(|dialog| dialog.is_about_message(id)) {
+                    self.post_dialog = None;
                 }
             }
             S2C::ClientKicked { id, by, from_server, reason } => self.on_kicked(id, by, from_server, &reason),
@@ -187,6 +191,26 @@ impl App {
             S2C::SendKeyframe => self.send_keyframe(),
             S2C::Files(event) => self.file_event(event),
             S2C::Rejected { .. } | S2C::Pong { .. } => {}
+        }
+    }
+
+    fn on_text(&mut self, id: Option<MessageId>, from: ClientId, target: TextTarget, channel: ChannelId, text: String) {
+        let Some(view) = &self.view else { return };
+        let name = view.nickname(from).unwrap_or("unknown").to_owned();
+        let author = view.clients.get(&from).map(|c| c.identity);
+        let speaker = author.map_or(Speaker::Client(from), Speaker::Author);
+        let my_id = view.my_id;
+        let mine = from == my_id || author.is_some() && author == view.me().map(|me| me.identity);
+        let (tab, scope) = match target {
+            TextTarget::Server => (0, Some(Scope::Server)),
+            TextTarget::Channel if Some(channel) == view.my_channel() => (1, Some(Scope::Channel(channel))),
+            TextTarget::Channel => return,
+            TextTarget::Client(to) => (self.private_tab(if from == my_id { to } else { from }), None),
+        };
+        let post = id.map(|id| Post { id, mine, scope, text: text.clone() });
+        self.push(tab, LineKind::Msg { from: speaker, name, post }, text);
+        if from != my_id && matches!(target, TextTarget::Client(_)) {
+            self.sound(Sound::Message);
         }
     }
 
@@ -217,6 +241,7 @@ impl App {
         self.conn = Conn::Connected { server: server_key, login };
         self.voice.connected();
         self.tabs = base_tabs();
+        self.post_dialog = None;
         self.active_tab = 1;
         self.sync_channel_tab_title();
         if let Some(channel) = self.view.as_ref().and_then(ServerView::my_channel) {

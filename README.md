@@ -59,6 +59,7 @@ machine with separate settings, set `T7_PROFILE=<name>`.
 | Share an image | Paste its public HTTP(S) URL into chat, or paste an image into the channel message field. Check the thumbnail, optionally add a caption, then click the **↑** send button. T7 previews PNG, JPEG, GIF and WebP images up to 8 MiB and 4096 pixels per side. Larger images can still be attached as files |
 | View shared media | Click an attached image to enlarge it. Click a video's play button to download the clip and open it in your system player. On Windows, clips up to 8 MiB can show a poster frame. Click the video's filename for save options |
 | Upload or save a file | In channel chat, choose **+**, select files, optionally enter a caption and click the **↑** send button. Select a posted file and choose **Save file**. Linux uses Zenity for file dialogs |
+| Edit or delete a message or file | Right-click a message or file in the chat, or hover it and click ⋯, then choose **Edit** or **Delete**. In the file list, open a file and choose **Edit…** or **Delete…**. Editing a file renames it or changes its message. You can change your own messages and files. With **Manage messages** you can also change those of people whose role is below yours, except private messages. Everyone who got a message sees the change, and edited messages say so |
 | Find a file | **Files** opens the current channel's drawer beside chat. **All files** searches accessible channels by filename, uploader or channel name. Select a file to save it or show its post in chat |
 | Set the upload limit | A server admin with the server-wide **Manage roles** permission can open **Server settings → Files** and set the maximum GB per file. The default is 4 GB (4,000,000,000 bytes) |
 | Close a PM tab | Its ×, a middle-click, or right-click → Close |
@@ -116,7 +117,7 @@ permissions of the roles below it.
 | Role | Who | Adds |
 | --- | --- | --- |
 | Owner | Whoever claimed the server | Everything |
-| Admin | People the owner or an admin gave it | Manage channels, Manage channel permissions, Ban, Manage roles |
+| Admin | People the owner or an admin gave it | Manage channels, Manage channel permissions, Ban, Manage roles, Manage messages |
 | Moderator | People given it, and a channel's listed moderators in that channel | Join full or locked channels, Move members, Mute members, Kick |
 | Everyone | Every connection | View, Join, Speak, Send messages, Create temporary channels |
 

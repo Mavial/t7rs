@@ -12,14 +12,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
-use t7_proto::files::{self as wire_files, Attachment, ChannelFile, Cursor};
+use t7_proto::files::{self as wire_files, Attachment, ChannelFile, Cursor, FileId};
 use t7_proto::perms::{Override, Perm, Permissions, Rank, RoleChange, RoleId, Roles, Scope, Standing, Subject};
 use t7_proto::voice::{self, ToClient, ToServer};
 use t7_proto::{
     BanId, BanInfo, C2S, ChannelId, ChannelInfo, ChannelKind, ChannelSettings, ClientId, ClientInfo, ClientStatus,
-    Identity, LeaveReason, MAX_POKE_LEN, MAX_REASON_LEN, MAX_TEXT_LEN, MAX_WATCHED, MIN_PROTOCOL_VERSION,
-    PREVIEW_BURST, PREVIEW_REFILL, PROTOCOL_VERSION, PasswordChange, S2C, ServerInfo, Speech, TextTarget, encode_frame,
-    validate_nickname,
+    EDITS_VERSION, Identity, LeaveReason, MAX_POKE_LEN, MAX_REASON_LEN, MAX_TEXT_LEN, MAX_WATCHED,
+    MIN_PROTOCOL_VERSION, MessageId, PREVIEW_BURST, PREVIEW_REFILL, PROTOCOL_VERSION, PasswordChange, S2C, ServerInfo,
+    Speech, TextTarget, encode_frame, validate_nickname,
 };
 use tokio::net::UdpSocket;
 use tokio::sync::{Semaphore, mpsc, oneshot};
@@ -27,6 +27,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use crate::bans::{self, Bans, NewBan, describe_duration};
 use crate::channels::{ChannelError, Channels};
 use crate::files;
+use crate::messages::{Messages, Sent};
 use crate::roles::RoleStore;
 
 /// A complete, ready-to-write frame shared between all recipients.
@@ -34,6 +35,15 @@ pub type Frame = Arc<[u8]>;
 
 /// Outgoing frames buffered per client before we consider it too slow.
 pub const OUTBOX_CAPACITY: usize = 1024;
+/// Stands in for whoever posted a file: client ids start at 1.
+const NO_CONNECTION: ClientId = 0;
+const MESSAGE_GONE: &str = "that message can no longer be changed";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Change {
+    Edit,
+    Delete,
+}
 
 pub enum Event {
     Join {
@@ -219,6 +229,7 @@ pub struct Server {
     udp: Arc<UdpSocket>,
     datagram: Vec<u8>,
     mutes: HashSet<Identity>,
+    messages: Messages,
 }
 
 impl Server {
@@ -245,6 +256,7 @@ impl Server {
             udp,
             datagram: Vec::with_capacity(voice::MAX_DATAGRAM),
             mutes: HashSet::new(),
+            messages: Messages::default(),
         }
     }
 
@@ -476,6 +488,8 @@ impl Server {
             C2S::Files(_) => self.error(id, "update T7 to use channel files"),
             C2S::JoinChannel { channel, password } => self.join_channel(id, channel, password.as_deref()),
             C2S::SendText { target, text } => self.text(id, target, text),
+            C2S::EditText { id: message, text } => self.edit_text(id, message, text),
+            C2S::DeleteText { id: message } => self.delete_text(id, message),
             C2S::SetStatus(status) => {
                 let client = self.clients.get_mut(&id).expect("checked above");
                 if client.info.status != status {
@@ -614,6 +628,8 @@ impl Server {
                     Event::Page { request, files, next }
                 }
             }
+            Command::Edit { id: file, name, caption } => return self.edit_file(id, file, name, caption),
+            Command::Delete { id: file } => return self.delete_file(id, file),
             Command::SetLimit(bytes) => {
                 if !self.may(id, Perm::ManageRoles, Scope::Server) {
                     Event::Error { request: None, message: "You can't change the upload limit".into() }
@@ -670,8 +686,14 @@ impl Server {
             files::Core::Start { client, key, identity, request, reply } => {
                 let _ = reply.send(self.start_file(client, key, identity, request));
             }
-            files::Core::Check { client, channel, posting, reply } => {
-                let _ = reply.send(self.file_access(client, channel, posting));
+            files::Core::Check { client, channel, access, reply } => {
+                let allowed = match access {
+                    files::Access::Post => self.file_access(client, channel, true),
+                    files::Access::Read(file) => {
+                        self.file_access(client, channel, false) && self.files.get(file).is_some()
+                    }
+                };
+                let _ = reply.send(allowed);
             }
             files::Core::Publish { client, channel, record, staged, reply } => {
                 let result = if reply.is_closed()
@@ -724,12 +746,7 @@ impl Server {
                 if size > limit {
                     return Err(format!("The file exceeds this server's {limit}-byte per-file limit"));
                 }
-                if caption.chars().count() > MAX_TEXT_LEN
-                    || caption.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
-                {
-                    return Err("The attachment message is too long or contains control characters".into());
-                }
-                let caption = if caption.trim().is_empty() { String::new() } else { caption };
+                let caption = files::caption(caption)?;
                 let channel_key = self.channels.file_key(channel).expect("checked").to_owned();
                 let key = Cursor { posted_ms: 0, id: files::new_id().map_err(files::storage_error)? };
                 let attachment = Attachment { key, author, nickname, name, size, caption };
@@ -738,18 +755,66 @@ impl Server {
                 (channel, files::Operation::Upload { root: self.files.root().to_owned(), record })
             }
             Request::Download { id: file } => {
-                let record = self.files.get(file).ok_or_else(files::unavailable)?;
-                let channel = self
-                    .channels
-                    .file_channels()
-                    .find(|(key, _)| *key == record.channel_key)
-                    .map(|(_, ch)| ch)
-                    .filter(|&ch| self.file_access(id, ch, false))
-                    .ok_or_else(files::unavailable)?;
-                (channel, files::Operation::Download { path: self.files.content(file), size: record.attachment.size })
+                let (channel, record) = self.readable_file(id, file).ok_or_else(files::unavailable)?;
+                let size = record.attachment.size;
+                (channel, files::Operation::Download { id: file, path: self.files.content(file), size })
             }
         };
         Ok(files::Job { client: id, channel, operation, permit })
+    }
+
+    /// A file `id` may see, and the channel it is in.
+    fn readable_file(&self, id: ClientId, file: FileId) -> Option<(ChannelId, &files::Record)> {
+        let record = self.files.get(file)?;
+        let (_, channel) = self.channels.file_channels().find(|(key, _)| *key == record.channel_key)?;
+        self.file_access(id, channel, false).then_some((channel, record))
+    }
+
+    fn edit_file(&mut self, id: ClientId, file: FileId, name: String, caption: String) {
+        let Some((channel, record)) = self.readable_file(id, file) else {
+            return self.error(id, &files::unavailable());
+        };
+        let author = Subject { client: NO_CONNECTION, identity: record.attachment.author };
+        if let Some(why) = self.post_refusal(id, author, Some(Scope::Channel(channel)), Change::Edit) {
+            return self.error(id, &why);
+        }
+        if !wire_files::valid_name(&name) {
+            return self.error(id, "That file name is not supported");
+        }
+        let caption = match files::caption(caption) {
+            Ok(caption) => caption,
+            Err(why) => return self.error(id, &why),
+        };
+        if !self.takes_text(id) {
+            return;
+        }
+        match self.files.edit(file, name, caption) {
+            Ok(record) => {
+                let edited = ChannelFile { channel, attachment: record.attachment.clone() };
+                self.broadcast(&S2C::Files(wire_files::Event::Edited(edited)), |c| hears_of_file_changes(c, channel));
+            }
+            Err(e) => self.error(id, &files::storage_error(e)),
+        }
+    }
+
+    fn delete_file(&mut self, id: ClientId, file: FileId) {
+        let Some((channel, record)) = self.readable_file(id, file) else {
+            return self.error(id, &files::unavailable());
+        };
+        let author = Subject { client: NO_CONNECTION, identity: record.attachment.author };
+        if let Some(why) = self.post_refusal(id, author, Some(Scope::Channel(channel)), Change::Delete) {
+            return self.error(id, &why);
+        }
+        if !self.takes_text(id) {
+            return;
+        }
+        match self.files.remove(file) {
+            Ok(()) => {
+                let deleted = wire_files::Event::Deleted { channel, id: file };
+                self.broadcast(&S2C::Files(deleted), |c| hears_of_file_changes(c, channel));
+            }
+            Err(e) => self.error(id, &files::storage_error(e)),
+        }
     }
 
     fn set_sharing(&mut self, id: ClientId, sharing: bool) {
@@ -1482,18 +1547,99 @@ impl Server {
         if !self.clients.get_mut(&id).expect("exists").text_bucket.take() {
             return self.error(id, "you are sending messages too fast");
         }
-        let msg = S2C::Text { from: id, target, channel, text };
-        match target {
-            TextTarget::Server => self.broadcast(&msg, |c| c.last_sent_locations.contains_key(&id)),
-            TextTarget::Channel => self.broadcast(&msg, |c| c.info.channel == channel),
+        let everyone_who = |get: &dyn Fn(&Client) -> bool| {
+            self.clients.values().filter(|c| get(c)).map(|c| c.info.id).collect::<Vec<_>>()
+        };
+        let (recipients, scope) = match target {
+            TextTarget::Server => (everyone_who(&|c| c.last_sent_locations.contains_key(&id)), Some(Scope::Server)),
+            TextTarget::Channel => (everyone_who(&|c| c.info.channel == channel), Some(Scope::Channel(channel))),
             TextTarget::Client(to) => {
                 if let Some(why) = self.unreachable(id, to) {
                     return self.error(id, &why);
                 }
                 // Recipient and sender (echo, so the sender sees it confirmed).
-                self.broadcast(&msg, |c| c.info.id == to || c.info.id == id);
+                (vec![to, id], None)
             }
+        };
+        let author = self.clients[&id].subject();
+        let with_ids = recipients.iter().copied().filter(|r| self.clients[r].protocol >= EDITS_VERSION).collect();
+        let message = self.messages.remember(Sent { author, scope, recipients: with_ids });
+        let said = encode(&S2C::Said { id: message, from: id, target, channel, text: text.clone() });
+        let mut plain = None;
+        for client in recipients.iter().map(|r| &self.clients[r]) {
+            let frame = if client.protocol >= EDITS_VERSION {
+                said.clone()
+            } else {
+                plain
+                    .get_or_insert_with(|| encode(&S2C::Text { from: id, target, channel, text: text.clone() }))
+                    .clone()
+            };
+            deliver(&mut self.dead, client, frame);
         }
+    }
+
+    fn edit_text(&mut self, id: ClientId, message: MessageId, text: String) {
+        if text.trim().is_empty() {
+            return self.error(id, "a message can't be empty: delete it instead");
+        }
+        if text.chars().count() > MAX_TEXT_LEN {
+            return self.error(id, "message is too long");
+        }
+        let Some(sent) = self.messages.get(message, id) else { return self.error(id, MESSAGE_GONE) };
+        let (author, scope, recipients) = (sent.author, sent.scope, sent.recipients.clone());
+        if let Some(why) = self.post_refusal(id, author, scope, Change::Edit) {
+            return self.error(id, &why);
+        }
+        if !self.takes_text(id) {
+            return;
+        }
+        let me = &self.clients[&id].info;
+        let by = (me.identity != author.identity).then(|| me.nickname.clone());
+        self.broadcast(&S2C::TextEdited { id: message, text, by }, |c| recipients.contains(&c.info.id));
+    }
+
+    fn delete_text(&mut self, id: ClientId, message: MessageId) {
+        let Some(sent) = self.messages.get(message, id) else { return self.error(id, MESSAGE_GONE) };
+        let (author, scope, recipients) = (sent.author, sent.scope, sent.recipients.clone());
+        if let Some(why) = self.post_refusal(id, author, scope, Change::Delete) {
+            return self.error(id, &why);
+        }
+        if !self.takes_text(id) {
+            return;
+        }
+        self.messages.forget(message);
+        self.broadcast(&S2C::TextDeleted { id: message }, |c| recipients.contains(&c.info.id));
+    }
+
+    /// Why `id` may not change what `author` posted in `scope`, or privately
+    /// with `None`, if they may not.
+    fn post_refusal(&self, id: ClientId, author: Subject, scope: Option<Scope>, change: Change) -> Option<String> {
+        let verb = match change {
+            Change::Edit => "edit",
+            Change::Delete => "delete",
+        };
+        if self.clients[&id].info.identity == author.identity {
+            let sends = self.may(id, Perm::SendMessages, scope.unwrap_or(Scope::Server));
+            return (change == Change::Edit && !sends).then(|| "you can't send messages here".to_owned());
+        }
+        let Some(scope) = scope else { return Some(format!("you can only {verb} your own private messages")) };
+        let mine = self.standing(id, scope);
+        if !mine.perms.has(Perm::ManageMessages) {
+            Some(format!("you can only {verb} your own messages here"))
+        } else if mine.rank <= self.roles.roles().resolve(author, scope, &self.channels).rank {
+            Some(format!("you can't {verb} that: its author's role isn't below yours"))
+        } else {
+            None
+        }
+    }
+
+    /// Whether `id` may change a message or file now; tells them to slow down if not.
+    fn takes_text(&mut self, id: ClientId) -> bool {
+        let took = self.clients.get_mut(&id).expect("exists").text_bucket.take();
+        if !took {
+            self.error(id, "you are changing messages too fast");
+        }
+        took
     }
 
     fn knows(&self, id: ClientId, other: ClientId) -> bool {
@@ -1571,6 +1717,11 @@ fn deliver(dead: &mut Vec<ClientId>, client: &Client, frame: Frame) {
     if client.outbox.try_send(frame).is_err() && !dead.contains(&client.info.id) {
         dead.push(client.info.id);
     }
+}
+
+fn hears_of_file_changes(client: &Client, channel: ChannelId) -> bool {
+    client.protocol >= EDITS_VERSION
+        && client.file_session.as_ref().is_some_and(|s| s.access.0.binary_search(&channel).is_ok())
 }
 
 fn channels_named(msg: &C2S) -> impl Iterator<Item = ChannelId> {

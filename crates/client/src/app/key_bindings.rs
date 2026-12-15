@@ -108,6 +108,8 @@ impl App {
                 self.moderation.as_ref().map(super::Moderation::submit_action)
             } else if is("channel-dialog") {
                 self.channel_dialog.as_ref().and_then(super::ChannelDialog::submit_action)
+            } else if is("post-dialog") {
+                self.post_dialog.as_ref().and_then(super::PostDialog::submit_action)
             } else if is("server-settings") {
                 self.server_settings.as_ref().and_then(|s| s.role_submit_action(ctx))
             } else {
@@ -200,8 +202,10 @@ impl App {
                             }
                         };
                     }
-                    // egui also sends a click to a focused button on Enter.
-                    if chord.key == Key::Enter && (context.form.is_some() || context.composer || context.send_button) {
+                    // egui also sends a click to a focused button on Enter. A focused
+                    // field in a form that doesn't submit on it types it instead.
+                    let form_button = context.form.is_some() && !editing_text;
+                    if chord.key == Key::Enter && (form_button || context.composer || context.send_button) {
                         return None;
                     }
                 }

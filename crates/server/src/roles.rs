@@ -38,9 +38,17 @@ struct RolesFile {
     owner: Option<Identity>,
     next_id: u32,
     everyone: Perms,
+    /// Every permission there was when it was saved. Admin gets those added
+    /// since, as on a new server.
+    #[serde(default = "before_manage_messages")]
+    known_permissions: Perms,
     roles: Vec<Role>,
     #[serde(default)]
     members: BTreeMap<Identity, Member>,
+}
+
+fn before_manage_messages() -> Perms {
+    Perms::ALL.without(Perms::of(&[Perm::ManageMessages]))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,7 +98,13 @@ impl RoleStore {
             member.roles.sort_unstable();
             member.roles.dedup();
         }
-        let mut roles = Roles { owner: file.owner, ranked: file.roles, everyone: file.everyone, members };
+        let mut ranked = file.roles;
+        let added = Perms::ALL.without(file.known_permissions);
+        let admin_default = Roles::default().role(RoleId::ADMIN).map_or(Perms::NONE, |r| r.perms);
+        if let Some(admin) = ranked.iter_mut().find(|r| r.id == RoleId::ADMIN) {
+            admin.perms |= added & admin_default;
+        }
+        let mut roles = Roles { owner: file.owner, ranked, everyone: file.everyone, members };
         prune_members(&mut roles);
         Ok(Self { roles, claim_token: file.claim_token, next_id: file.next_id.max(highest + 1) })
     }
@@ -103,6 +117,7 @@ impl RoleStore {
             owner: self.roles.owner,
             next_id: self.next_id,
             everyone: self.roles.everyone,
+            known_permissions: Perms::ALL,
             roles: self.roles.ranked.clone(),
             members: self.roles.members.clone(),
         };
@@ -386,5 +401,30 @@ mod tests {
         assert!(file(dup).is_err());
         let text = "next_id = 3\neveryone = []\nroles = []\n";
         assert!(RoleStore::from_file(toml::from_str(text).unwrap()).is_err(), "the Moderator role must stay");
+    }
+
+    #[test]
+    fn admins_get_permissions_added_since_the_file_was_saved_once() {
+        let file = temp_file("added-permissions");
+        let mut store = RoleStore::default();
+        let older = before_manage_messages();
+        store.set_perms(RoleId::ADMIN, Perms::of(&[Perm::Ban])).unwrap();
+        store.set_perms(RoleId::MODERATOR, older).unwrap();
+        store.save(&file).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        let (before, after) = text.split_once("known_permissions").unwrap();
+        let (_, after) = after.split_once('\n').unwrap();
+        std::fs::write(&file, format!("{before}{after}")).unwrap();
+
+        let upgraded = RoleStore::load(&file).unwrap();
+        let perms = |store: &RoleStore, role| store.roles().role(role).unwrap().perms;
+        assert_eq!(perms(&upgraded, RoleId::ADMIN), Perms::of(&[Perm::Ban, Perm::ManageMessages]));
+        assert_eq!(perms(&upgraded, RoleId::MODERATOR), older, "only Admin has it on a new server");
+
+        let mut store = upgraded;
+        store.set_perms(RoleId::ADMIN, Perms::of(&[Perm::Ban])).unwrap();
+        store.save(&file).unwrap();
+        assert_eq!(perms(&RoleStore::load(&file).unwrap(), RoleId::ADMIN), Perms::of(&[Perm::Ban]), "taken away");
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
     }
 }

@@ -21,9 +21,12 @@ pub mod update;
 pub mod voice;
 
 /// This build's protocol.
-pub const PROTOCOL_VERSION: u16 = 10;
+pub const PROTOCOL_VERSION: u16 = 11;
 /// Oldest client protocol a server still accepts.
 pub const MIN_PROTOCOL_VERSION: u16 = 7;
+/// The first protocol whose messages have ids, and whose messages and files
+/// can be edited and deleted.
+pub const EDITS_VERSION: u16 = 11;
 /// Default port of a T7 server (TCP for control, UDP for voice).
 pub const DEFAULT_PORT: u16 = 9988;
 /// Upper bound for a single frame. Protects both sides from memory abuse.
@@ -57,6 +60,8 @@ pub const IDLE_TIMEOUT_SECS: u64 = 30;
 pub type ClientId = u32;
 pub type ChannelId = u32;
 pub type BanId = u32;
+/// Numbers a server's messages from its start.
+pub type MessageId = u64;
 
 pub use identity::{Identity, IdentityProof};
 
@@ -336,6 +341,19 @@ pub enum C2S {
         identity: IdentityProof,
         request: files::Request,
     },
+    /// Changes a message you got, for everyone who got it. You may change
+    /// yours where you may send messages. Where you may manage messages, you
+    /// may also change those of people whose role is below yours, except
+    /// private ones.
+    EditText {
+        id: MessageId,
+        text: String,
+    },
+    /// Removes a message you got, for everyone who got it. You may always
+    /// remove yours; others' as for [`C2S::EditText`].
+    DeleteText {
+        id: MessageId,
+    },
 }
 
 /// Server → client.
@@ -431,6 +449,24 @@ pub enum S2C {
     /// watching or lost frames.
     SendKeyframe,
     Files(files::Event),
+    /// [`S2C::Text`] for clients from [`EDITS_VERSION`], with the id that
+    /// edits and deletes name.
+    Said {
+        id: MessageId,
+        from: ClientId,
+        target: TextTarget,
+        channel: ChannelId,
+        text: String,
+    },
+    TextEdited {
+        id: MessageId,
+        text: String,
+        /// Who changed it, unless its author did.
+        by: Option<String>,
+    },
+    TextDeleted {
+        id: MessageId,
+    },
 }
 
 #[derive(Debug)]

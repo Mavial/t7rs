@@ -33,7 +33,7 @@ pub fn new_key() -> io::Result<String> {
     new_id().map(|id| t7_proto::update::to_hex(&id))
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Record {
     pub channel_key: String,
     #[serde(default)]
@@ -86,7 +86,9 @@ impl Store {
             }
             let name = entry.file_name();
             let path = entry.path();
-            if name.to_str().is_some_and(|name| name.starts_with(".upload-")) {
+            if name.to_str().is_some_and(|name| name.starts_with(".upload-"))
+                || matches!(path.join(RECORD).try_exists(), Ok(false))
+            {
                 remove_dir(&path);
                 continue;
             }
@@ -139,6 +141,33 @@ impl Store {
         }
         fs::rename(staged.path(), dest)?;
         self.insert(record);
+        Ok(())
+    }
+
+    pub fn edit(&mut self, id: FileId, name: String, caption: String) -> io::Result<&Record> {
+        let path = self.directory(id).join(RECORD);
+        let key = self.by_id.get(&id).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        let stored = self.records.get_mut(key).expect("indexed");
+        let mut edited = stored.clone();
+        edited.attachment.name = name;
+        edited.attachment.caption = caption;
+        let text = toml::to_string(&edited).map_err(io::Error::other)?;
+        crate::write_atomic(&path, |tmp| fs::write(tmp, text))?;
+        *stored = edited;
+        Ok(stored)
+    }
+
+    /// Its record goes first, so a file still being downloaded is gone after a restart.
+    pub fn remove(&mut self, id: FileId) -> io::Result<()> {
+        let dir = self.directory(id);
+        match fs::remove_file(dir.join(RECORD)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        if let Some(key) = self.by_id.remove(&id) {
+            self.records.remove(&key);
+        }
+        tokio::task::spawn_blocking(move || remove_dir(&dir));
         Ok(())
     }
 
@@ -211,7 +240,7 @@ fn remove_dir(path: &Path) {
 
 pub enum Operation {
     Upload { root: PathBuf, record: Record },
-    Download { path: PathBuf, size: u64 },
+    Download { id: FileId, path: PathBuf, size: u64 },
 }
 
 pub struct Job {
@@ -219,6 +248,12 @@ pub struct Job {
     pub channel: ChannelId,
     pub operation: Operation,
     pub permit: OwnedSemaphorePermit,
+}
+
+#[derive(Clone, Copy)]
+pub enum Access {
+    Post,
+    Read(FileId),
 }
 
 pub enum Core {
@@ -232,7 +267,7 @@ pub enum Core {
     Check {
         client: ClientId,
         channel: ChannelId,
-        posting: bool,
+        access: Access,
         reply: oneshot::Sender<bool>,
     },
     Publish {
@@ -277,7 +312,7 @@ async fn run(
     let Job { client, channel, operation, permit: _permit } = job;
     match operation {
         Operation::Upload { root, record } => receive(stream, core, client, channel, root, record).await,
-        Operation::Download { path, size } => send(stream, core, client, channel, path, size).await,
+        Operation::Download { id, path, size } => send(stream, core, client, channel, id, path, size).await,
     }
 }
 
@@ -308,7 +343,7 @@ async fn receive(
                 if bytes.is_empty() || bytes.len() > CHUNK_BYTES || bytes.len() as u64 > size - received {
                     return Err("Upload exceeded its declared size or chunk size".into());
                 }
-                check(core, client, channel, true).await?;
+                check(core, client, channel, Access::Post).await?;
                 output.write_all(&bytes).await.map_err(storage_error)?;
                 received += bytes.len() as u64;
             }
@@ -343,21 +378,23 @@ async fn send(
     core: &mpsc::Sender<state::Event>,
     client: ClientId,
     channel: ChannelId,
+    id: FileId,
     path: PathBuf,
     size: u64,
 ) -> Result<(), String> {
+    let access = Access::Read(id);
     let mut input = tokio::fs::File::open(path).await.map_err(storage_error)?;
-    check(core, client, channel, false).await?;
+    check(core, client, channel, access).await?;
     respond(stream, &Reply::Ready { size }).await?;
     let mut remaining = size;
     while remaining > 0 {
         let mut bytes = vec![0; remaining.min(CHUNK_BYTES as u64) as usize];
         input.read_exact(&mut bytes).await.map_err(storage_error)?;
-        check(core, client, channel, false).await?;
+        check(core, client, channel, access).await?;
         remaining -= bytes.len() as u64;
         respond(stream, &Reply::Chunk(bytes)).await?;
     }
-    check(core, client, channel, false).await
+    check(core, client, channel, access).await
 }
 
 async fn respond(stream: &mut (impl AsyncWrite + Unpin), reply: &Reply) -> Result<(), String> {
@@ -380,9 +417,9 @@ async fn check(
     core: &mpsc::Sender<state::Event>,
     client: ClientId,
     channel: ChannelId,
-    posting: bool,
+    access: Access,
 ) -> Result<(), String> {
-    if ask(core, |reply| Core::Check { client, channel, posting, reply }).await? {
+    if ask(core, |reply| Core::Check { client, channel, access, reply }).await? {
         Ok(())
     } else {
         Err(UNAVAILABLE.into())
@@ -391,6 +428,16 @@ async fn check(
 
 pub fn unavailable() -> String {
     UNAVAILABLE.into()
+}
+
+/// The message posted with a file: none if it is only whitespace.
+pub fn caption(raw: String) -> Result<String, String> {
+    if raw.chars().count() > t7_proto::MAX_TEXT_LEN
+        || raw.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
+    {
+        return Err("The attachment message is too long or contains control characters".into());
+    }
+    Ok(if raw.trim().is_empty() { String::new() } else { raw })
 }
 
 pub fn storage_error(error: impl std::fmt::Display) -> String {

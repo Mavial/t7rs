@@ -56,6 +56,7 @@ fn default_roles() {
         ("Manage channel permissions", Perm::ManagePermissions),
         ("Ban", Perm::Ban),
         ("Manage roles", Perm::ManageRoles),
+        ("Manage messages", Perm::ManageMessages),
     ];
     let listed = |role: &str| {
         let row = README.lines().find(|l| l.starts_with(&format!("| {role} |"))).expect("the role has a row");

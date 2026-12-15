@@ -42,8 +42,23 @@ pub struct ChannelFile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
     Subscribe,
-    List { request: u64, channel: Option<ChannelId>, before: Option<Cursor>, query: String },
+    List {
+        request: u64,
+        channel: Option<ChannelId>,
+        before: Option<Cursor>,
+        query: String,
+    },
     SetLimit(u64),
+    /// Renames a file and replaces its message. Who may: as for [`crate::C2S::EditText`].
+    Edit {
+        id: FileId,
+        name: String,
+        caption: String,
+    },
+    /// Removes a file from the server. Who may: as for [`crate::C2S::DeleteText`].
+    Delete {
+        id: FileId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +69,8 @@ pub enum Event {
     Page { request: u64, files: Vec<ChannelFile>, next: Option<Cursor> },
     Posted(ChannelFile),
     Error { request: Option<u64>, message: String },
+    Edited(ChannelFile),
+    Deleted { channel: ChannelId, id: FileId },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

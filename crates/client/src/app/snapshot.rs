@@ -18,6 +18,7 @@ use t7_proto::{BanInfo, S2C};
 
 use super::channel_dialog::FormTab;
 use super::chat::{Line, LineKind, Speaker, TabKind};
+use super::posts::{Owned, Post, PostDialog};
 use super::server_settings::{Pick, SettingsTab};
 use super::sharing::Watching;
 use super::shelf::Card;
@@ -135,7 +136,13 @@ fn poke(from: u32, name: &str, message: &str, time: &str) -> PokeAlert {
 }
 
 fn msg(from: u32, name: &str) -> LineKind {
-    LineKind::Msg { from: Speaker::Client(from), name: name.into() }
+    LineKind::Msg { from: Speaker::Client(from), name: name.into(), post: None }
+}
+
+/// A message in Games, which the server numbered `id`.
+fn said(time: &str, id: u64, from: u32, name: &str, text: &str) -> Line {
+    let post = Post { id, mine: from == 1, scope: Some(Scope::Channel(2)), text: text.into() };
+    line(time, LineKind::Msg { from: Speaker::Client(from), name: name.into(), post: Some(post) }, text)
 }
 
 fn recents() -> Vec<Recent> {
@@ -202,20 +209,34 @@ fn connected(ctx: &egui::Context) -> App {
     app.tabs.push(Tab { kind: TabKind::Private(2), title: "Marta".into(), lines: Vec::new(), unread: 1 });
     app.tabs[1].lines = vec![
         line("20:14", LineKind::System, "You joined Games"),
-        line("20:14", msg(2, "Marta"), "hey! ready for ranked?"),
-        line("20:15", msg(1, "Santi"), "two minutes, grabbing a drink"),
-        line("20:15", msg(3, "Kenji"), "my mic is acting up again, I'll type for now"),
-        line("20:15", msg(3, "Kenji"), "can someone check if Ola is still around?"),
+        said("20:14", 1, 2, "Marta", "hey! ready for ranked?"),
+        said("20:15", 2, 1, "Santi", "two minutes, grabbing a drink"),
+        said("20:15", 3, 3, "Kenji", "my mic is acting up again, I'll type for now"),
+        said("20:15", 4, 3, "Kenji", "can someone check if Ola is still around?"),
         line("20:16", LineKind::System, "Ola joined Ranked"),
         line("20:17", LineKind::Error, "Couldn't open the microphone: device in use"),
-        line(
+        said(
             "20:18",
-            msg(2, "Marta"),
+            5,
+            2,
+            "Marta",
             "long message to check wrapping: we should probably set up a channel for the tournament next \
              week and get everyone's availability sorted before Thursday",
         ),
     ];
+    app.tabs[1].lines[2].edit("two minutes, grabbing a drink".into(), None);
     app
+}
+
+fn shared_file(app: &App) -> t7_proto::files::ChannelFile {
+    app.tabs[1]
+        .lines
+        .iter()
+        .find_map(|line| match &line.kind {
+            LineKind::File(file) => Some(file.clone()),
+            _ => None,
+        })
+        .expect("a file in the thread")
 }
 
 fn fake_still(ctx: &egui::Context, sharer: u32, tint: [u8; 3]) -> egui::TextureHandle {
@@ -323,6 +344,31 @@ fn attachment_thread(ctx: &egui::Context) -> App {
 
 const SCENES: &[Scene] = &[
     ("chat-attachments", (1100, 820), attachment_thread),
+    ("61-edit-message", (1100, 720), |ctx| {
+        let mut app = connected(ctx);
+        let text = "two minutes, grabbing a drink".into();
+        app.post_dialog = Some(PostDialog::EditMessage { id: 2, text, focused: false });
+        app
+    }),
+    ("62-edit-file", (1100, 820), |ctx| {
+        let mut app = attachment_thread(ctx);
+        let file = shared_file(&app);
+        let (name, caption) = (file.attachment.name.clone(), file.attachment.caption.clone());
+        app.post_dialog = Some(PostDialog::EditFile { file, name, caption, focused: false });
+        app
+    }),
+    ("63-delete-file", (1100, 820), |ctx| {
+        let mut app = attachment_thread(ctx);
+        app.post_dialog = Some(PostDialog::Delete(Owned::File(shared_file(&app))));
+        app
+    }),
+    ("64-file-detail", (1100, 820), |ctx| {
+        let mut app = attachment_thread(ctx);
+        let mut file = shared_file(&app);
+        file.attachment.name = "notes.pdf".into();
+        app.files.open_detail(file);
+        app
+    }),
     ("01-empty", (1100, 720), disconnected),
     ("02-connected", (1100, 720), connected),
     ("03-connected-small", (760, 480), connected),
@@ -711,6 +757,19 @@ const MENUS: &[Menu] = &[
         ],
     },
     Menu { name: "34-hover-channel", size: (1100, 720), make: connected, steps: &[hover(120.0, 529.0)] },
+    Menu { name: "65-hover-message", size: (1100, 720), make: connected, steps: &[hover(600.0, 312.0)] },
+    Menu {
+        name: "66-message-menu",
+        size: (1100, 720),
+        make: connected,
+        steps: &[press(437.0, 312.0, RIGHT), release(437.0, 312.0, RIGHT), hover(470.0, 330.0)],
+    },
+    Menu {
+        name: "67-message-more",
+        size: (1100, 720),
+        make: connected,
+        steps: &[hover(600.0, 470.0), press(1066.0, 466.0, LEFT), release(1066.0, 466.0, LEFT), hover(990.0, 500.0)],
+    },
     Menu {
         name: "35-drag-member",
         size: (1100, 720),
@@ -1232,6 +1291,95 @@ fn capture_consumes_shortcuts_and_saves_the_new_key() {
     assert!(!canvas.app.settings.status.away);
     press_key(&mut canvas, &mut frame, Key::F6, ctrl);
     assert!(canvas.app.settings.status.away);
+}
+
+#[test]
+fn edits_and_deletes_reach_every_copy_of_a_post() {
+    use t7_proto::TextTarget;
+    use t7_proto::files::Event;
+    let ctx = egui::Context::default();
+    let mut app = connected(&ctx);
+    let said = |id, from, target, text: &str| S2C::Said { id, from, target, channel: 2, text: text.into() };
+    app.on_message(said(90, 2, TextTarget::Channel, "frist"));
+    app.on_message(said(91, 1, TextTarget::Channel, "mine"));
+    app.on_message(said(92, 2, TextTarget::Client(1), "psst"));
+    let find = |app: &App, id| {
+        let line = app.tabs.iter().flat_map(|tab| &tab.lines).find(|line| line.message_id() == Some(id))?;
+        let (text, edited) = line.shown();
+        Some((text.to_owned(), edited.map(str::to_owned)))
+    };
+    let post = |app: &App, id| {
+        app.tabs.iter().flat_map(|tab| &tab.lines).find_map(|line| match &line.kind {
+            LineKind::Msg { post: Some(post), .. } if post.id == id => Some((post.mine, post.scope, post.text.clone())),
+            _ => None,
+        })
+    };
+    assert_eq!(post(&app, 90), Some((false, Some(Scope::Channel(2)), "frist".into())));
+    assert_eq!(post(&app, 91).map(|p| p.0), Some(true));
+    assert_eq!(post(&app, 92).map(|p| p.1), Some(None), "private messages have no scope");
+
+    app.on_message(S2C::TextEdited { id: 90, text: "**first**".into(), by: Some("Santi".into()) });
+    assert_eq!(find(&app, 90), Some(("**first**".into(), Some("edited by Santi".into()))));
+    assert_eq!(post(&app, 90).map(|p| p.2), Some("**first**".into()), "editing starts from what was written");
+    app.on_message(S2C::TextEdited { id: 92, text: "psst!".into(), by: None });
+    assert_eq!(find(&app, 92), Some(("psst!".into(), Some("edited".into()))));
+
+    app.act_on_post(posts::PostAction::Edit(Owned::Message(post_of(&app, 92))));
+    app.on_message(S2C::TextDeleted { id: 92 });
+    assert_eq!(find(&app, 92), None);
+    assert!(app.post_dialog.is_none(), "a dialog about a deleted message closes");
+    assert!(find(&app, 90).is_some() && find(&app, 91).is_some());
+
+    let mut app = attachment_thread(&ctx);
+    let mut file = shared_file(&app);
+    file.attachment.name = "layout.png".into();
+    file.attachment.caption = "The new layout.".into();
+    app.file_event(Event::Edited(file.clone()));
+    let files = |app: &App| -> Vec<(String, String)> {
+        let lines = app.tabs[1].lines.iter();
+        lines
+            .filter_map(|line| match &line.kind {
+                LineKind::File(f) => Some((f.attachment.name.clone(), line.shown().0.to_owned())),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(files(&app)[0], ("layout.png".into(), "The new layout.".into()));
+    app.post_dialog = Some(PostDialog::Delete(Owned::File(file.clone())));
+    app.file_event(Event::Deleted { channel: file.channel, id: file.attachment.key.id });
+    assert_eq!(files(&app).len(), 2);
+    assert!(app.post_dialog.is_none(), "a dialog about a deleted file closes");
+}
+
+#[test]
+fn command_enter_saves_an_edit_without_adding_a_line() {
+    use egui::{Key, Modifiers};
+    let mut canvas = Canvas::new((760, 480), connected, 1.0);
+    canvas.app.post_dialog = Some(PostDialog::EditMessage { id: 2, text: "draft".into(), focused: false });
+    for frame in 0..3 {
+        canvas.draw(canvas.input(frame));
+    }
+    let mut frame = 3;
+    let mut raw = canvas.input(frame);
+    frame += 1;
+    raw.events.push(egui::Event::Text("!".into()));
+    canvas.draw(raw);
+    press_key(&mut canvas, &mut frame, Key::Enter, Modifiers::NONE);
+    let Some(PostDialog::EditMessage { text, .. }) = &canvas.app.post_dialog else { panic!("the dialog stays open") };
+    assert_eq!(text, "draft!\n", "Enter adds a line");
+    press_key(&mut canvas, &mut frame, Key::Enter, Modifiers::COMMAND);
+    assert!(canvas.app.post_dialog.is_none(), "Command-Enter saves");
+}
+
+fn post_of(app: &App, id: u64) -> Post {
+    app.tabs
+        .iter()
+        .flat_map(|tab| &tab.lines)
+        .find_map(|line| match &line.kind {
+            LineKind::Msg { post: Some(post), .. } if post.id == id => Some(post.clone()),
+            _ => None,
+        })
+        .expect("a message with that id")
 }
 
 #[test]

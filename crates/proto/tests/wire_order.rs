@@ -3,6 +3,7 @@
 //! message. Every enum on the wire may only grow at the end.
 
 use serde::de::{self, Deserialize, Deserializer, Visitor};
+use t7_proto::perms::{ChannelPerms, Perm, Perms};
 use t7_proto::{C2S, ChannelKind, LeaveReason, PasswordChange, S2C, Speech, TextTarget, files, perms};
 
 #[test]
@@ -37,6 +38,8 @@ fn wire_enums_only_grow_at_the_end() {
         "Preview",
         "Files",
         "FileHello",
+        "EditText",
+        "DeleteText",
     ]);
     check::<S2C>(&[
         "Welcome",
@@ -61,6 +64,9 @@ fn wire_enums_only_grow_at_the_end() {
         "ClientSharing",
         "SendKeyframe",
         "Files",
+        "Said",
+        "TextEdited",
+        "TextDeleted",
     ]);
     check::<ChannelKind>(&["voice", "category", "lobby"]);
     check::<PasswordChange>(&["Keep", "Remove", "Set"]);
@@ -68,11 +74,26 @@ fn wire_enums_only_grow_at_the_end() {
     check::<TextTarget>(&["Server", "Channel", "Client"]);
     check::<LeaveReason>(&["Disconnected", "TimedOut", "Kicked"]);
     check::<perms::RoleChange>(&["Create", "Rename", "SetPermissions", "Move", "Delete", "Assign"]);
-    check::<files::Command>(&["Subscribe", "List", "SetLimit"]);
-    check::<files::Event>(&["Ready", "Limit", "Access", "Page", "Posted", "Error"]);
+    check::<files::Command>(&["Subscribe", "List", "SetLimit", "Edit", "Delete"]);
+    check::<files::Event>(&["Ready", "Limit", "Access", "Page", "Posted", "Error", "Edited", "Deleted"]);
     check::<files::Request>(&["Upload", "Download"]);
     check::<files::Upload>(&["Chunk", "Finish"]);
     check::<files::Reply>(&["Ready", "Chunk", "Done", "Error", "Finalizing"]);
+}
+
+/// Permissions travel as bits, and a channel's rename right as the bit after
+/// the last permission protocol 10 knew. Older peers read new bits as nothing.
+#[test]
+fn permission_bits_keep_their_place() {
+    let bits = |value: u16| postcard::to_allocvec(&value).unwrap();
+    for (index, perm) in Perm::ALL.into_iter().take(13).enumerate() {
+        assert_eq!(postcard::to_allocvec(&Perms::of(&[perm])).unwrap(), bits(1 << index), "{perm:?} moved");
+    }
+    let rename = ChannelPerms { perms: Perms::NONE, rename: true };
+    assert_eq!(postcard::to_allocvec(&rename).unwrap(), bits(1 << 13), "the rename bit moved");
+    let everything = ChannelPerms { perms: Perms::ALL, rename: false };
+    let read: ChannelPerms = postcard::from_bytes(&postcard::to_allocvec(&everything).unwrap()).unwrap();
+    assert_eq!(read, everything, "a permission took the rename bit");
 }
 
 fn check<T: for<'de> Deserialize<'de>>(released: &[&str]) {

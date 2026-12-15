@@ -7,11 +7,12 @@ use egui::text::{LayoutJob, TextFormat};
 use egui::{Align2, CornerRadius, FontId, Margin, Rect, RichText, Sense, Stroke, vec2};
 use t7_proto::files::ChannelFile;
 use t7_proto::model::ServerView;
-use t7_proto::{C2S, ChannelKind, ClientId, TextTarget};
+use t7_proto::{C2S, ChannelKind, ClientId, MessageId, TextTarget};
 
 use super::files::Files;
 use super::key_bindings::{COMPOSER, SEND_BUTTON};
 use super::markdown::Body;
+use super::posts::{Picked, Post, PostAction, Rights, changeable};
 use super::sidebar::HEADER_H;
 use super::widgets::{paint_avatar, truncated};
 use super::{App, Conn};
@@ -26,7 +27,12 @@ const TEXT_X: f32 = 44.0;
 pub(super) enum LineKind {
     System,
     Error,
-    Msg { from: Speaker, name: String },
+    /// `post` is `None` from servers older than message ids.
+    Msg {
+        from: Speaker,
+        name: String,
+        post: Option<Post>,
+    },
     File(ChannelFile),
 }
 
@@ -35,6 +41,8 @@ pub(super) struct Line {
     pub(super) time: String,
     pub(super) kind: LineKind,
     body: Body,
+    /// "edited", or who edited it if not its author.
+    edited: Option<String>,
 }
 
 impl Line {
@@ -44,7 +52,36 @@ impl Line {
             LineKind::File(file) => Body::parse(file.attachment.caption.clone()),
             _ => Body::plain(text),
         };
-        Self { at, time: at.format("%H:%M").to_string(), kind, body }
+        Self { at, time: at.format("%H:%M").to_string(), kind, body, edited: None }
+    }
+
+    #[cfg(test)]
+    pub(super) fn shown(&self) -> (&str, Option<&str>) {
+        (&self.body.text, self.edited.as_deref())
+    }
+
+    pub(super) fn message_id(&self) -> Option<MessageId> {
+        match &self.kind {
+            LineKind::Msg { post: Some(post), .. } => Some(post.id),
+            _ => None,
+        }
+    }
+
+    pub(super) fn edit(&mut self, text: String, by: Option<String>) {
+        self.body = Body::parse(text.clone());
+        if let LineKind::Msg { post: Some(post), .. } = &mut self.kind {
+            post.text = text;
+        }
+        self.edited = Some(by.map_or_else(|| "edited".to_owned(), |by| format!("edited by {by}")));
+    }
+
+    fn changeable(&self, view: &ServerView, files: &Files) -> Option<(Rights, Picked<'_>)> {
+        let (rights, picked) = match &self.kind {
+            LineKind::Msg { post: Some(post), .. } => (Rights::of(view, post.mine, post.scope), Picked::Message(post)),
+            LineKind::File(file) if files.reads(file.channel) => (Rights::of_file(view, file), Picked::File(file)),
+            _ => return None,
+        };
+        rights.any().then_some((rights, picked))
     }
 }
 
@@ -94,7 +131,7 @@ pub(super) enum Speaker {
 impl LineKind {
     fn speaker(&self) -> Option<(Speaker, &str)> {
         match self {
-            Self::Msg { from, name } => Some((*from, name)),
+            Self::Msg { from, name, .. } => Some((*from, name)),
             Self::File(file) => Some((Speaker::Author(file.attachment.author), &file.attachment.nickname)),
             Self::System | Self::Error => None,
         }
@@ -573,20 +610,29 @@ impl App {
         }
         let today = chrono::Local::now().date_naive();
         let scroll = egui::ScrollArea::vertical().id_salt(tab.kind).auto_shrink(false).stick_to_bottom(true);
+        let mut action = None;
         scroll.show(ui, |ui| {
             egui::Frame::new().inner_margin(Margin { left: 20, right: 20, top: 8, bottom: 8 }).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
+                let mut chat = Said {
+                    files: &mut self.files,
+                    cache: &mut self.markdown_cache,
+                    net: &self.net,
+                    view: self.view.as_ref(),
+                    action: &mut action,
+                };
                 for entry in entries(&tab.lines) {
                     match entry {
                         Entry::Day(day) => day_separator(ui, &day_label(day, today)),
-                        Entry::Said { name, lines } => {
-                            said(ui, name, lines, &mut self.files, &mut self.markdown_cache, &self.net);
-                        }
+                        Entry::Said { name, lines } => chat.show(ui, name, lines),
                         Entry::Note(line) => note(ui, line),
                     }
                 }
             });
         });
+        if let Some(action) = action {
+            self.act_on_post(action);
+        }
     }
 }
 
@@ -618,14 +664,60 @@ fn day_separator(ui: &mut egui::Ui, label: &str) {
     p.hline(text.right() + 10.0..=rect.right(), rect.center().y, stroke);
 }
 
-fn said(
+/// What a run of one person's lines needs to draw them.
+struct Said<'a> {
+    files: &'a mut Files,
+    cache: &'a mut egui_commonmark::CommonMarkCache,
+    net: &'a crate::net::Net,
+    view: Option<&'a ServerView>,
+    action: &'a mut Option<PostAction>,
+}
+
+impl Said<'_> {
+    fn show(&mut self, ui: &mut egui::Ui, name: &str, lines: &[Line]) {
+        said_header(ui, name, lines);
+        egui::Frame::new().inner_margin(Margin { left: TEXT_X as i8, ..Margin::ZERO }).show(ui, |ui| {
+            for line in lines {
+                match self.view.and_then(|view| line.changeable(view, self.files)) {
+                    Some((rights, picked)) => changeable(ui, rights, picked, self.action, |ui| {
+                        show_line(ui, line, self.files, self.cache, self.net);
+                    }),
+                    None => show_line(ui, line, self.files, self.cache, self.net),
+                }
+                ui.add_space(2.0);
+            }
+        });
+        ui.add_space(6.0);
+    }
+}
+
+fn show_line(
     ui: &mut egui::Ui,
-    name: &str,
-    lines: &[Line],
+    line: &Line,
     files: &mut Files,
     cache: &mut egui_commonmark::CommonMarkCache,
     net: &crate::net::Net,
 ) {
+    if let LineKind::File(file) = &line.kind {
+        if files.reads(file.channel) {
+            if !line.body.text.is_empty() {
+                line.body.show(ui, cache);
+                ui.add_space(4.0);
+            }
+            files.chat_attachment(ui, net, file);
+        }
+    } else {
+        line.body.show(ui, cache);
+        if let Some(url) = &line.body.link {
+            files.linked_image(ui, url);
+        }
+    }
+    if let Some(edited) = &line.edited {
+        ui.label(RichText::new(edited).size(11.0).color(theme::TEXT_FAINT));
+    }
+}
+
+fn said_header(ui: &mut egui::Ui, name: &str, lines: &[Line]) {
     let width = ui.available_width();
     let color = theme::avatar_color(name);
     let p = ui.painter();
@@ -643,26 +735,6 @@ fn said(
         p.galley(egui::pos2(x, top), header, color);
         p.galley(time_pos, time, theme::TEXT_FAINT);
     }
-    egui::Frame::new().inner_margin(Margin { left: TEXT_X as i8, ..Margin::ZERO }).show(ui, |ui| {
-        for line in lines {
-            if let LineKind::File(file) = &line.kind {
-                if files.reads(file.channel) {
-                    if !line.body.text.is_empty() {
-                        line.body.show(ui, cache);
-                        ui.add_space(4.0);
-                    }
-                    files.chat_attachment(ui, net, file);
-                }
-            } else {
-                line.body.show(ui, cache);
-                if let Some(url) = &line.body.link {
-                    files.linked_image(ui, url);
-                }
-            }
-            ui.add_space(2.0);
-        }
-    });
-    ui.add_space(6.0);
 }
 
 fn note(ui: &mut egui::Ui, line: &Line) {
@@ -698,7 +770,7 @@ mod tests {
     }
 
     fn msg(from: ClientId, name: &str) -> LineKind {
-        LineKind::Msg { from: Speaker::Client(from), name: name.into() }
+        LineKind::Msg { from: Speaker::Client(from), name: name.into(), post: None }
     }
 
     fn shape(lines: &[Line]) -> Vec<(&'static str, usize)> {
@@ -746,7 +818,7 @@ mod tests {
             )
         };
         let author = t7_proto::Identity([7; 32]);
-        let text = LineKind::Msg { from: Speaker::Author(author), name: "Marta".into() };
+        let text = LineKind::Msg { from: Speaker::Author(author), name: "Marta".into(), post: None };
         let lines = [Line::new(at, text, "Here it is".into()), file(author), file(t7_proto::Identity([8; 32]))];
         assert_eq!(shape(&lines), [("day", 0), ("said", 2), ("said", 1)]);
     }

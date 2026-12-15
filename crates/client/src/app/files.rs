@@ -13,6 +13,7 @@ use ureq::http::Uri;
 use super::App;
 use super::chat::{Line, LineKind};
 use super::key_bindings::modal_closed;
+use super::posts::{Owned, PostAction, Rights};
 use crate::bindings::Action;
 use crate::file_transfer::{self, Cancel, Download, Operation, Outcome, Source, Task, Update};
 use crate::icons::{self, Icon};
@@ -154,6 +155,11 @@ impl Files {
             PreviewKey::File(file.channel, file.attachment.key.id, ImageSize::Thumbnail),
             Preview::Ready(texture),
         );
+    }
+
+    #[cfg(test)]
+    pub(super) fn open_detail(&mut self, file: ChannelFile) {
+        self.detail = Some(file);
     }
 
     #[cfg(test)]
@@ -306,9 +312,37 @@ impl Files {
                 self.limit_error = Some(message.clone());
                 self.error(message);
             }
+            Event::Edited(file) => {
+                let key = file.attachment.key;
+                for row in self.recent.iter_mut().chain(&mut self.library.rows).chain(&mut self.detail) {
+                    if row.attachment.key == key {
+                        row.clone_from(&file);
+                    }
+                }
+                self.forget_previews(key.id);
+            }
+            Event::Deleted { id, .. } => {
+                self.recent.retain(|f| f.attachment.key.id != id);
+                self.library.rows.retain(|f| f.attachment.key.id != id);
+                for kept in [&mut self.detail, &mut self.jump] {
+                    if kept.as_ref().is_some_and(|f| f.attachment.key.id == id) {
+                        *kept = None;
+                    }
+                }
+                self.forget_previews(id);
+            }
             _ => {}
         }
         Vec::new()
+    }
+
+    fn forget_previews(&mut self, file: FileId) {
+        self.previews.retain(|key, _| !matches!(key, PreviewKey::File(_, id, _) if *id == file));
+        if let Some((_, PreviewKey::File(_, id, _), cancel)) = &self.previewing
+            && *id == file
+        {
+            cancel.request();
+        }
     }
 
     fn remember_recent(&mut self, file: &ChannelFile) {
@@ -919,6 +953,26 @@ impl Files {
 
 impl App {
     pub(super) fn file_event(&mut self, event: Event) {
+        match &event {
+            Event::Edited(file) => {
+                for line in &mut self.tabs[1].lines {
+                    if let LineKind::File(shown) = &line.kind
+                        && shown.attachment.key == file.attachment.key
+                    {
+                        *line = Line::new(line.at, LineKind::File(file.clone()), String::new());
+                    }
+                }
+            }
+            Event::Deleted { id, .. } => {
+                self.tabs[1]
+                    .lines
+                    .retain(|line| !matches!(&line.kind, LineKind::File(f) if f.attachment.key.id == *id));
+                if self.post_dialog.as_ref().is_some_and(|dialog| dialog.is_about_file(*id)) {
+                    self.post_dialog = None;
+                }
+            }
+            _ => {}
+        }
         for file in self.files.receive(event, &self.net, self.view.as_ref()) {
             self.insert_file_post(file);
         }
@@ -964,9 +1018,11 @@ impl App {
         let Some(view) = &self.view else { return };
         let here = view.my_channel() == Some(file.channel);
         let channel = view.channels.get(&file.channel).map_or("Channel", |ch| ch.name.as_str());
+        let rights = Rights::of_file(view, &file);
         let mut save = false;
         let mut jump = false;
         let mut close = false;
+        let mut change = None;
         let modal = theme::modal("file-detail").show(ctx, |ui| {
             let width: f32 = if image_preview::is_image_name(&file.attachment.name) { 960.0 } else { 392.0 };
             ui.set_width(width.min(ctx.content_rect().width() - 48.0).max(1.0));
@@ -992,9 +1048,19 @@ impl App {
                     .add_enabled(!self.files.dialog && self.files.downloading.is_none(), Btn::primary("Save file…"))
                     .clicked();
                 jump = ui.add(Btn::secondary(if here { "Show in chat" } else { "Join and show in chat" })).clicked();
+                if rights.edit && ui.add(Btn::secondary("Edit…")).clicked() {
+                    change = Some(PostAction::Edit(Owned::File(file.clone())));
+                }
+                if rights.delete && ui.add(Btn::danger("Delete…")).clicked() {
+                    change = Some(PostAction::Delete(Owned::File(file.clone())));
+                }
                 close = ui.add(Btn::ghost("Close")).clicked();
             });
         });
+        let changing = change.is_some();
+        if let Some(change) = change {
+            self.act_on_post(change);
+        }
         if save {
             self.files.saving(ctx, file.clone());
         }
@@ -1011,7 +1077,7 @@ impl App {
                 self.join_channel(channel);
             }
         }
-        if save || jump || close || modal_closed(&modal, self.pressed.contains(&Action::DismissDialog)) {
+        if save || jump || close || changing || modal_closed(&modal, self.pressed.contains(&Action::DismissDialog)) {
             self.files.previews.remove(&PreviewKey::File(file.channel, file.attachment.key.id, ImageSize::Expanded));
             self.files.detail = None;
         }

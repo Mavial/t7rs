@@ -27,7 +27,7 @@ async fn join_move_chat_leave() {
     // Channel chat reaches both (same default channel).
     a.send(C2S::SendText { target: TextTarget::Channel, text: "hi".into() }).await;
     for c in [&mut a, &mut b] {
-        assert!(matches!(c.recv().await, S2C::Text { from, ref text, .. } if from == a_id && text == "hi"));
+        assert!(matches!(c.recv().await, S2C::Said { from, ref text, .. } if from == a_id && text == "hi"));
     }
 
     // b moves away; channel chat no longer reaches b, but server chat does.
@@ -36,9 +36,9 @@ async fn join_move_chat_leave() {
         assert_eq!(c.recv().await, S2C::ClientMoved { id: b_id, channel: 4 });
     }
     a.send(C2S::SendText { target: TextTarget::Channel, text: "only me".into() }).await;
-    assert!(matches!(a.recv().await, S2C::Text { .. }));
+    assert!(matches!(a.recv().await, S2C::Said { .. }));
     a.send(C2S::SendText { target: TextTarget::Server, text: "all".into() }).await;
-    assert!(matches!(b.recv().await, S2C::Text { target: TextTarget::Server, ref text, .. } if text == "all"));
+    assert!(matches!(b.recv().await, S2C::Said { target: TextTarget::Server, ref text, .. } if text == "all"));
 
     // Ping/pong.
     b.send(C2S::Ping { nonce: 42 }).await;
@@ -46,7 +46,7 @@ async fn join_move_chat_leave() {
 
     // Leaving is broadcast.
     drop(b);
-    assert!(matches!(a.recv().await, S2C::Text { .. })); // own server message echo
+    assert!(matches!(a.recv().await, S2C::Said { .. })); // own server message echo
     assert!(matches!(a.recv().await, S2C::ClientLeft { id, .. } if id == b_id));
 }
 
