@@ -377,6 +377,16 @@ which runs the tests of every crate at once instead of one crate after another.
 `cargo test --workspace` works too, just slower. nextest skips doctests; run
 `cargo test --workspace --doc` for those.
 
+On macOS, four end-to-end ban tests are skipped. They connect from 127.0.0.2
+to 127.0.0.4, and macOS sets up only 127.0.0.1 on its loopback interface. CI
+runs them on Linux. To run them on a Mac, add the addresses (they last until
+the next restart), then run the skipped tests:
+
+```sh
+for i in 2 3 4; do sudo ifconfig lo0 alias 127.0.0.$i up; done
+cargo nextest run -p t7-server --run-ignored only
+```
+
 ## Updates and releases
 
 Release builds update themselves. Shortly after start and every 6 hours T7

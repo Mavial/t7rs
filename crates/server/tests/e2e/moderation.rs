@@ -87,6 +87,7 @@ async fn kicked_people_land_where_a_joining_client_would() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "needs loopback aliases 127.0.0.2-4, see README")]
 async fn bans_keep_identities_and_addresses_out() {
     let (addr, mut admin, admin_id, _) = start_owned("bans", ADMIN_IP).await;
     let (mut mallory, wm) = TestClient::connect(addr, "mallory", None).await;
@@ -150,6 +151,7 @@ async fn bans_keep_identities_and_addresses_out() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "needs loopback aliases 127.0.0.2-4, see README")]
 async fn ip_bans_eject_everyone_at_that_address() {
     let (addr, mut admin, admin_id, _) = start_owned("ip-bans", ADMIN_IP).await;
     let (mut eve, we) = TestClient::connect_from(addr, ELSEWHERE, "eve", &key("eve")).await;
@@ -190,6 +192,7 @@ async fn moderators_dont_rearrange_channels() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "needs loopback aliases 127.0.0.2-4, see README")]
 async fn temporary_bans_end() {
     let (addr, mut admin, _, _) = start_owned("temp-bans", ADMIN_IP).await;
     let (mut mallory, wm) = TestClient::connect(addr, "mallory", None).await;
@@ -218,6 +221,7 @@ async fn temporary_bans_end() {
 }
 
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "needs loopback aliases 127.0.0.2-4, see README")]
 async fn moderators_and_bans_survive_a_restart() {
     let dir = data_dir("moderation");
     let (addr, task) = start_in(DEFAULT_CONFIG, Some(dir.to_path_buf())).await;
