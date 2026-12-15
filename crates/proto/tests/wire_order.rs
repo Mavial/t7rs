@@ -1,10 +1,14 @@
 //! Postcard sends an enum variant as its index, so a peer on an older
 //! protocol reads a reordered, removed or inserted variant as a different
-//! message. Every enum on the wire may only grow at the end.
+//! message. Every enum on the wire may only grow at the end. Clients older
+//! than `MIN_PROTOCOL_VERSION` only need `Hello` and `Rejected` to stay first,
+//! so they can still be told to update.
 
 use serde::de::{self, Deserialize, Deserializer, Visitor};
-use t7_proto::perms::{ChannelPerms, Perm, Perms};
-use t7_proto::{C2S, ChannelKind, LeaveReason, PasswordChange, S2C, Speech, TextTarget, files, perms};
+use t7_proto::perms::Perm;
+use t7_proto::{
+    C2S, ChannelKind, Chat, Content, Edited, LeaveReason, PasswordChange, S2C, Speech, TextTarget, files, perms,
+};
 
 #[test]
 fn wire_enums_only_grow_at_the_end() {
@@ -32,7 +36,6 @@ fn wire_enums_only_grow_at_the_end() {
         "ServerMute",
         "MoveMember",
         "SetSharing",
-        "WatchOnly",
         "NeedKeyframe",
         "Watch",
         "Preview",
@@ -40,6 +43,8 @@ fn wire_enums_only_grow_at_the_end() {
         "FileHello",
         "EditText",
         "DeleteText",
+        "SendSealed",
+        "History",
     ]);
     check::<S2C>(&[
         "Welcome",
@@ -48,7 +53,6 @@ fn wire_enums_only_grow_at_the_end() {
         "ClientLeft",
         "ClientMoved",
         "ClientStatus",
-        "Text",
         "Error",
         "Pong",
         "Poked",
@@ -67,11 +71,15 @@ fn wire_enums_only_grow_at_the_end() {
         "Said",
         "TextEdited",
         "TextDeleted",
+        "History",
     ]);
     check::<ChannelKind>(&["voice", "category", "lobby"]);
     check::<PasswordChange>(&["Keep", "Remove", "Set"]);
     check::<Speech>(&["Allowed", "NotHere", "ServerMuted"]);
     check::<TextTarget>(&["Server", "Channel", "Client"]);
+    check::<Content>(&["Text", "Sealed"]);
+    check::<Chat>(&["Server", "Channel", "Private"]);
+    check::<Edited>(&["Never", "ByAuthor", "By"]);
     check::<LeaveReason>(&["Disconnected", "TimedOut", "Kicked"]);
     check::<perms::RoleChange>(&["Create", "Rename", "SetPermissions", "Move", "Delete", "Assign"]);
     check::<files::Command>(&["Subscribe", "List", "SetLimit", "Edit", "Delete"]);
@@ -81,19 +89,27 @@ fn wire_enums_only_grow_at_the_end() {
     check::<files::Reply>(&["Ready", "Chunk", "Done", "Error", "Finalizing"]);
 }
 
-/// Permissions travel as bits, and a channel's rename right as the bit after
-/// the last permission protocol 10 knew. Older peers read new bits as nothing.
+/// Permissions travel as one bit each, numbered by their place in `Perm`.
 #[test]
-fn permission_bits_keep_their_place() {
-    let bits = |value: u16| postcard::to_allocvec(&value).unwrap();
-    for (index, perm) in Perm::ALL.into_iter().take(13).enumerate() {
-        assert_eq!(postcard::to_allocvec(&Perms::of(&[perm])).unwrap(), bits(1 << index), "{perm:?} moved");
-    }
-    let rename = ChannelPerms { perms: Perms::NONE, rename: true };
-    assert_eq!(postcard::to_allocvec(&rename).unwrap(), bits(1 << 13), "the rename bit moved");
-    let everything = ChannelPerms { perms: Perms::ALL, rename: false };
-    let read: ChannelPerms = postcard::from_bytes(&postcard::to_allocvec(&everything).unwrap()).unwrap();
-    assert_eq!(read, everything, "a permission took the rename bit");
+fn permissions_only_grow_at_the_end() {
+    let keys: Vec<_> = Perm::ALL.into_iter().map(Perm::key).collect();
+    let released = [
+        "view",
+        "join",
+        "speak",
+        "send_messages",
+        "bypass",
+        "create_temporary",
+        "manage_channels",
+        "manage_permissions",
+        "move_members",
+        "mute_members",
+        "kick",
+        "ban",
+        "manage_roles",
+        "manage_messages",
+    ];
+    assert!(keys.starts_with(&released), "a released permission moved: {keys:?}");
 }
 
 fn check<T: for<'de> Deserialize<'de>>(released: &[&str]) {

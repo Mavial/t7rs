@@ -10,14 +10,14 @@ use std::time::Instant;
 
 use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
 use t7_proto::perms::{ChannelPerms, Member, Override, Perm, Permissions, Perms, RoleId, Roles, Setting};
-use t7_proto::{ChannelInfo, ChannelKind, ClientInfo, ClientStatus, Identity, ServerInfo, Speech};
+use t7_proto::{ChannelInfo, ChannelKind, Chat, ClientInfo, ClientStatus, Identity, ServerInfo, Speech};
 
 use egui::{Color32, ColorImage, TextureOptions, vec2};
 use t7_proto::tls::Fingerprint;
 use t7_proto::{BanInfo, S2C};
 
 use super::channel_dialog::FormTab;
-use super::chat::{Line, LineKind, Speaker, TabKind};
+use super::chat::{Backlog, Line, LineKind, TabKind};
 use super::posts::{Owned, Post, PostDialog};
 use super::server_settings::{Pick, SettingsTab};
 use super::sharing::Watching;
@@ -135,14 +135,21 @@ fn poke(from: u32, name: &str, message: &str, time: &str) -> PokeAlert {
     PokeAlert { from, name: name.into(), message: message.into(), time: time.into() }
 }
 
-fn msg(from: u32, name: &str) -> LineKind {
-    LineKind::Msg { from: Speaker::Client(from), name: name.into(), post: None }
+/// A message in `chat`, which the server numbered `id`.
+fn kept(chat: Chat, time: &str, id: u64, from: u32, name: &str, text: &str) -> Line {
+    let author = Identity([from as u8; 32]);
+    let post = Post { id, author, mine: from == 1, chat, text: text.into() };
+    line(time, LineKind::Msg { name: name.into(), post }, text)
 }
 
-/// A message in Games, which the server numbered `id`.
+/// A message in Games.
 fn said(time: &str, id: u64, from: u32, name: &str, text: &str) -> Line {
-    let post = Post { id, mine: from == 1, scope: Some(Scope::Channel(2)), text: text.into() };
-    line(time, LineKind::Msg { from: Speaker::Client(from), name: name.into(), post: Some(post) }, text)
+    kept(Chat::Channel(2), time, id, from, name, text)
+}
+
+/// A private message between Santi and Marta.
+fn private(time: &str, id: u64, from: u32, name: &str, text: &str) -> Line {
+    kept(Chat::Private(Identity([2; 32])), time, id, from, name, text)
 }
 
 fn recents() -> Vec<Recent> {
@@ -206,7 +213,7 @@ fn connected(ctx: &egui::Context) -> App {
     app.tabs[1].title = "Games".into();
     app.active_tab = 1;
     app.tabs[0].unread = 3;
-    app.tabs.push(Tab { kind: TabKind::Private(2), title: "Marta".into(), lines: Vec::new(), unread: 1 });
+    app.tabs.push(Tab { unread: 1, ..Tab::new(TabKind::Private(2), "Marta", Some(Identity([2; 32]))) });
     app.tabs[1].lines = vec![
         line("20:14", LineKind::System, "You joined Games"),
         said("20:14", 1, 2, "Marta", "hey! ready for ranked?"),
@@ -344,10 +351,26 @@ fn attachment_thread(ctx: &egui::Context) -> App {
 
 const SCENES: &[Scene] = &[
     ("chat-attachments", (1100, 820), attachment_thread),
+    ("68-earlier-messages", (1100, 720), |ctx| {
+        let mut app = connected(ctx);
+        app.tabs[1].backlog = Backlog::Partial;
+        app
+    }),
+    ("69-private-chat", (1100, 720), |ctx| {
+        let mut app = connected(ctx);
+        app.active_tab = 2;
+        app.tabs[2].backlog = Backlog::Loading;
+        let unreadable = "This message can't be read: it was sealed for another identity.";
+        app.tabs[2].lines = vec![
+            private("20:02", 40, 2, "Marta", unreadable),
+            private("20:21", 41, 2, "Marta", "come help in Ranked?"),
+        ];
+        app
+    }),
     ("61-edit-message", (1100, 720), |ctx| {
         let mut app = connected(ctx);
         let text = "two minutes, grabbing a drink".into();
-        app.post_dialog = Some(PostDialog::EditMessage { id: 2, text, focused: false });
+        app.post_dialog = Some(PostDialog::EditMessage { post: post_of(&app, 2), text, focused: false });
         app
     }),
     ("62-edit-file", (1100, 820), |ctx| {
@@ -607,9 +630,9 @@ const SCENES: &[Scene] = &[
         app.active_tab = 2;
         app.tabs[2].unread = 0;
         app.tabs[2].lines = vec![
-            line("20:12", msg(2, "Marta"), "can you bring the spare headset tomorrow?"),
-            line("20:13", msg(1, "Santi"), "yep"),
-            line("20:19", msg(2, "Marta"), "thanks!"),
+            private("20:12", 30, 2, "Marta", "can you bring the spare headset tomorrow?"),
+            private("20:13", 31, 1, "Santi", "yep"),
+            private("20:19", 32, 2, "Marta", "thanks!"),
         ];
         app
     }),
@@ -1294,36 +1317,81 @@ fn capture_consumes_shortcuts_and_saves_the_new_key() {
 }
 
 #[test]
-fn edits_and_deletes_reach_every_copy_of_a_post() {
-    use t7_proto::TextTarget;
+fn kept_messages_arrive_merge_change_and_go_in_every_tab() {
     use t7_proto::files::Event;
+    use t7_proto::identity::IdentityKey;
+    use t7_proto::{C2S, Chat, Content, Edited, Message, TextTarget};
     let ctx = egui::Context::default();
     let mut app = connected(&ctx);
-    let said = |id, from, target, text: &str| S2C::Said { id, from, target, channel: 2, text: text.into() };
-    app.on_message(said(90, 2, TextTarget::Channel, "frist"));
-    app.on_message(said(91, 1, TextTarget::Channel, "mine"));
-    app.on_message(said(92, 2, TextTarget::Client(1), "psst"));
+    let (me, marta) = (IdentityKey::from_seed([1; 32]), IdentityKey::from_seed([2; 32]));
+    app.settings.identity_key = Some(me.clone());
+    let view = app.view.as_mut().unwrap();
+    view.clients.get_mut(&1).unwrap().identity = me.identity();
+    view.clients.get_mut(&2).unwrap().identity = marta.identity();
+    app.tabs[2].peer = Some(marta.identity());
+    let message = |id, author: &IdentityKey, sent_ms, content| Message {
+        id,
+        author: author.identity(),
+        nickname: "Marta".into(),
+        sent_ms,
+        content,
+        edited: Edited::Never,
+    };
+    let text = |t: &str| Content::Text(t.into());
+    let said = |from, target, message| S2C::Said { from, target, channel: 2, message };
+    let seal =
+        |t: &str, nonce| Content::Sealed(marta.pair_key(me.identity()).unwrap().seal(marta.identity(), t, nonce));
+    app.on_message(said(2, TextTarget::Channel, message(90, &marta, 0, text("frist"))));
+    app.on_message(said(1, TextTarget::Channel, message(91, &me, 0, text("mine"))));
+    app.on_message(said(2, TextTarget::Client(1), message(92, &marta, 0, seal("psst", [3; 24]))));
     let find = |app: &App, id| {
         let line = app.tabs.iter().flat_map(|tab| &tab.lines).find(|line| line.message_id() == Some(id))?;
         let (text, edited) = line.shown();
         Some((text.to_owned(), edited.map(str::to_owned)))
     };
     let post = |app: &App, id| {
-        app.tabs.iter().flat_map(|tab| &tab.lines).find_map(|line| match &line.kind {
-            LineKind::Msg { post: Some(post), .. } if post.id == id => Some((post.mine, post.scope, post.text.clone())),
-            _ => None,
-        })
+        let post = app.tabs.iter().flat_map(|tab| &tab.lines).filter_map(Line::post).find(|post| post.id == id)?;
+        Some((post.mine, post.chat, post.text.clone()))
     };
-    assert_eq!(post(&app, 90), Some((false, Some(Scope::Channel(2)), "frist".into())));
+    assert_eq!(post(&app, 90), Some((false, Chat::Channel(2), "frist".into())));
     assert_eq!(post(&app, 91).map(|p| p.0), Some(true));
-    assert_eq!(post(&app, 92).map(|p| p.1), Some(None), "private messages have no scope");
+    assert_eq!(post(&app, 92), Some((false, Chat::Private(marta.identity()), "psst".into())), "opened");
 
-    app.on_message(S2C::TextEdited { id: 90, text: "**first**".into(), by: Some("Santi".into()) });
+    app.on_message(S2C::TextEdited { id: 90, content: text("**first**"), by: Some("Santi".into()) });
     assert_eq!(find(&app, 90), Some(("**first**".into(), Some("edited by Santi".into()))));
     assert_eq!(post(&app, 90).map(|p| p.2), Some("**first**".into()), "editing starts from what was written");
-    app.on_message(S2C::TextEdited { id: 92, text: "psst!".into(), by: None });
+    app.on_message(S2C::TextEdited { id: 92, content: seal("psst!", [4; 24]), by: None });
     assert_eq!(find(&app, 92), Some(("psst!".into(), Some("edited".into()))));
 
+    let stranger = IdentityKey::from_seed([9; 32]);
+    let elsewhere = stranger.pair_key(marta.identity()).unwrap().seal(marta.identity(), "not for you", [5; 24]);
+    let page = vec![
+        Message { edited: Edited::By("Kenji".into()), ..message(80, &marta, 1_000, text("earlier")) },
+        message(81, &marta, 2_000, Content::Sealed(elsewhere)),
+        message(90, &marta, 0, text("frist")),
+    ];
+    app.on_message(S2C::History { chat: Chat::Channel(2), before: None, messages: page, more: true });
+    let ids: Vec<_> = app.tabs[1].lines.iter().filter_map(Line::message_id).collect();
+    assert_eq!(ids[..2], [80, 81], "older messages go above, once each");
+    assert_eq!(ids.iter().filter(|&&id| id == 90).count(), 1);
+    assert_eq!(find(&app, 80), Some(("earlier".into(), Some("edited by Kenji".into()))));
+    assert!(find(&app, 81).unwrap().0.contains("can't be read"), "sealed for another pair");
+    assert_eq!(app.tabs[1].backlog, Backlog::Partial);
+    app.on_message(S2C::History {
+        chat: Chat::Channel(7),
+        before: None,
+        messages: vec![message(70, &marta, 0, text("x"))],
+        more: false,
+    });
+    assert_eq!(find(&app, 70), None, "a page for a channel you've left goes nowhere");
+
+    app.net.said.lock().unwrap().clear();
+    (app.active_tab, app.input) = (2, "see you at nine".into());
+    app.send_chat();
+    let sent = std::mem::take(&mut *app.net.said.lock().unwrap());
+    let [C2S::SendSealed { to: 2, sealed }] = &sent[..] else { panic!("not sealed: {sent:?}") };
+    let opened = marta.pair_key(me.identity()).unwrap().open(me.identity(), sealed);
+    assert_eq!(opened.as_deref(), Some("see you at nine"), "only the pair reads it");
     app.act_on_post(posts::PostAction::Edit(Owned::Message(post_of(&app, 92))));
     app.on_message(S2C::TextDeleted { id: 92 });
     assert_eq!(find(&app, 92), None);
@@ -1355,7 +1423,8 @@ fn edits_and_deletes_reach_every_copy_of_a_post() {
 fn command_enter_saves_an_edit_without_adding_a_line() {
     use egui::{Key, Modifiers};
     let mut canvas = Canvas::new((760, 480), connected, 1.0);
-    canvas.app.post_dialog = Some(PostDialog::EditMessage { id: 2, text: "draft".into(), focused: false });
+    let post = post_of(&canvas.app, 2);
+    canvas.app.post_dialog = Some(PostDialog::EditMessage { post, text: "draft".into(), focused: false });
     for frame in 0..3 {
         canvas.draw(canvas.input(frame));
     }
@@ -1376,7 +1445,7 @@ fn post_of(app: &App, id: u64) -> Post {
         .iter()
         .flat_map(|tab| &tab.lines)
         .find_map(|line| match &line.kind {
-            LineKind::Msg { post: Some(post), .. } if post.id == id => Some(post.clone()),
+            LineKind::Msg { post, .. } if post.id == id => Some(post.clone()),
             _ => None,
         })
         .expect("a message with that id")

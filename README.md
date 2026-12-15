@@ -54,12 +54,13 @@ machine with separate settings, set `T7_PROFILE=<name>`.
 | Kick, ban, mute, move | Right-click a user. The menu shows what your role allows. Drag someone onto a channel to move them |
 | Roles and the ban list | ⋯ next to the server's name → Server settings…, with a Roles tab and a Bans tab |
 | Disconnect, reconnect | ⋯ next to the server's name → Disconnect. If the connection drops or you're kicked, the tree stays dimmed with why, and Reconnect |
-| Private message | Double-click a user, or right-click → Send private message |
+| Private message | Double-click a user, or right-click → Send private message. Only the two of you can read it: see [Security](#security) |
+| Read earlier messages | The server keeps chat until someone deletes it. Joining a channel, connecting, or opening a private chat shows its latest messages; **Load earlier messages** at the top goes back further. Server chat from people in channels you can't see stays hidden |
 | Format a message | Type Markdown or paste formatted text into chat. By default, **Enter** sends and **Shift+Enter** adds a line. Start a line with three backticks and an optional language such as `python` to write a code block. Inside the block, **Enter** adds a line, **Tab** indents, **Shift+Tab** outdents, and the **↑** send button or **Ctrl+Enter** (**⌘+Enter** on Mac) sends the draft |
 | Share an image | Paste its public HTTP(S) URL into chat, or paste an image into the channel message field. Check the thumbnail, optionally add a caption, then click the **↑** send button. T7 previews PNG, JPEG, GIF and WebP images up to 8 MiB and 4096 pixels per side. Larger images can still be attached as files |
 | View shared media | Click an attached image to enlarge it. Click a video's play button to download the clip and open it in your system player. On Windows, clips up to 8 MiB can show a poster frame. Click the video's filename for save options |
 | Upload or save a file | In channel chat, choose **+**, select files, optionally enter a caption and click the **↑** send button. Select a posted file and choose **Save file**. Linux uses Zenity for file dialogs |
-| Edit or delete a message or file | Right-click a message or file in the chat, or hover it and click ⋯, then choose **Edit** or **Delete**. In the file list, open a file and choose **Edit…** or **Delete…**. Editing a file renames it or changes its message. You can change your own messages and files. With **Manage messages** you can also change those of people whose role is below yours, except private messages. Everyone who got a message sees the change, and edited messages say so |
+| Edit or delete a message or file | Right-click a message or file in the chat, or hover it and click ⋯, then choose **Edit** or **Delete**. In the file list, open a file and choose **Edit…** or **Delete…**. Editing a file renames it or changes its message. You can change your own messages and files. With **Manage messages** you can also change those of people whose role is below yours, except private messages. Everyone who can read a message sees the change, and edited messages say so |
 | Find a file | **Files** opens the current channel's drawer beside chat. **All files** searches accessible channels by filename, uploader or channel name. Select a file to save it or show its post in chat |
 | Set the upload limit | A server admin with the server-wide **Manage roles** permission can open **Server settings → Files** and set the maximum GB per file. The default is 4 GB (4,000,000,000 bytes) |
 | Close a PM tab | Its ×, a middle-click, or right-click → Close |
@@ -187,7 +188,8 @@ permissions of the roles below it.
   a signature over that connection's TLS exporter value, so the proof can't
   be replayed on another connection or server. Roles, bans, mutes and
   moderator rights follow the key, not the nickname. Copy `identity_key` to be
-  the same person on another computer. Without it, you are someone new.
+  the same person on another computer. Without it, you are someone new, and
+  you can't read your old private messages.
 
 ## Server configuration
 
@@ -230,6 +232,11 @@ The server keeps more files next to its config:
   generated `file_key` that keeps its uploads attached across renames, moves
   and restarts. Deleting a channel removes its uploads. Linked images stay
   on their original host.
+- `chat.sqlite3` holds the chat, kept until someone deletes a message or its
+  channel goes. Private messages are kept sealed, so the server can't read
+  them. A deleted or edited message leaves the file at once. While the
+  server runs, SQLite also keeps `chat.sqlite3-wal` and `chat.sqlite3-shm`
+  beside it; back up the three together while the server is stopped.
 - `max_file_size_bytes` in the server config sets the initial per-file limit.
   Saving a limit in Server settings writes `file-settings.toml`, which takes
   precedence on restart. Users can upload where they can post in their current
@@ -265,6 +272,15 @@ Set log verbosity with `RUST_LOG=debug`.
   shared screens on the network, not from the server: whoever runs the
   server can hear and see them. The network still sees who talks to the
   server, when and how much.
+- **Private messages:** sealed on the sender's computer with XChaCha20-Poly1305
+  under a key the two people share: X25519 between their identity keys, as
+  age does for SSH keys. Nobody else derives it, so the server stores and
+  relays private messages without reading them. It does see who writes to
+  whom, when, and how long the messages are. The server also vouches for
+  whose key is whose, so someone who changes the server's code could hand
+  out their own key and read along. There is no forward secrecy: whoever
+  later gets a person's `identity_key` can read every private message they
+  sent or received.
 - **Server certificate:** on first start the server makes a self-signed
   certificate, keeps it in `tls_cert.der` and `tls_key.der` next to its
   config, and logs its SHA-256 fingerprint at every start:
@@ -284,7 +300,7 @@ Set log verbosity with `RUST_LOG=debug`.
   connect". The very first connection is only as trustworthy as the network
   it runs over; compare the fingerprint with the admin if that matters to you,
   and before you enter a claim token.
-- Clients from before screen sharing (protocol 6 and older) can't connect.
+- Clients from before kept chat (protocol 10 and older) can't connect.
   The server tells them to update.
 
 ## Architecture

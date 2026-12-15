@@ -6,6 +6,7 @@ mod chat;
 mod connect;
 mod events;
 mod files;
+mod history;
 mod key_bindings;
 mod markdown;
 mod moderation;

@@ -1,0 +1,156 @@
+//! Kept chat: pages of history, who may read them, and what is left on disk.
+
+use std::path::Path;
+
+use t7_proto::perms::{Perm, RoleId};
+use t7_proto::*;
+use t7_server::config::DEFAULT_CONFIG;
+
+use crate::editing::{nonce, said, text};
+use crate::harness::{
+    HOME, TestClient, data_dir, data_path, error, id_of, key, new_channel, set, start_in, start_owned, welcomed_id,
+};
+
+async fn history(c: &mut TestClient, chat: Chat, before: Option<MessageId>) -> (Vec<Message>, bool) {
+    c.send(C2S::History { chat, before }).await;
+    match c.until(|m| matches!(m, S2C::History { .. })).await {
+        S2C::History { chat: got, before: asked, messages, more } => {
+            assert_eq!((got, asked), (chat, before), "answers what was asked");
+            (messages, more)
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn texts(messages: &[Message]) -> Vec<&str> {
+    messages.iter().map(shown).collect()
+}
+
+fn shown(message: &Message) -> &str {
+    match &message.content {
+        Content::Text(t) => t,
+        Content::Sealed(_) => "<sealed>",
+    }
+}
+
+fn lobby_of(welcome: &S2C) -> ChannelId {
+    let S2C::Welcome { channels, .. } = welcome else { panic!("not welcomed: {welcome:?}") };
+    id_of(channels, "Lobby")
+}
+
+#[tokio::test]
+async fn channel_chat_outlives_a_restart_for_whoever_joins() {
+    let dir = data_dir("history-restart");
+    let (addr, task) = start_in(DEFAULT_CONFIG, Some(dir.to_path_buf())).await;
+    let (mut alice, welcome) = TestClient::connect(addr, "alice", None).await;
+    let lobby = lobby_of(&welcome);
+    let mut ids = Vec::new();
+    for t in ["one", "two", "three"] {
+        alice.send(C2S::SendText { target: TextTarget::Channel, text: t.into() }).await;
+        ids.push(said(&mut alice, t).await.id);
+    }
+    alice.send(C2S::EditText { id: ids[1], content: text("2") }).await;
+    alice.until(|m| matches!(m, S2C::TextEdited { .. })).await;
+    alice.send(C2S::DeleteText { id: ids[2] }).await;
+    alice.until(|m| matches!(m, S2C::TextDeleted { .. })).await;
+
+    let (page, more) = history(&mut alice, Chat::Channel(lobby), None).await;
+    assert_eq!((texts(&page), more), (vec!["one", "2"], false));
+    assert_eq!((&page[0].edited, &page[1].edited), (&Edited::Never, &Edited::ByAuthor));
+    let (before, more) = history(&mut alice, Chat::Channel(lobby), Some(ids[1])).await;
+    assert_eq!((texts(&before), more), (vec!["one"], false));
+
+    task.abort();
+    let (addr, _) = start_in(DEFAULT_CONFIG, Some(dir.to_path_buf())).await;
+    let (mut bob, welcome) = TestClient::connect(addr, "bob", None).await;
+    let (again, _) = history(&mut bob, Chat::Channel(lobby_of(&welcome)), None).await;
+    assert_eq!(again, page, "the same messages, ids and all, though channel ids may change");
+    bob.send(C2S::SendText { target: TextTarget::Channel, text: "four".into() }).await;
+    assert!(said(&mut bob, "four").await.id > ids[2], "ids are never reused");
+}
+
+#[tokio::test]
+async fn history_is_only_for_those_who_could_hear_it() {
+    let (addr, mut owner, owner_id, channels) = start_owned("history-readers", HOME).await;
+    let lobby = id_of(&channels, "Lobby");
+    let (mut alice, welcome) = TestClient::connect(addr, "alice", None).await;
+    let alice_id = welcomed_id(&welcome);
+    let (mut eve, _) = TestClient::connect(addr, "eve", None).await;
+    alice.send(C2S::SendText { target: TextTarget::Channel, text: "lobby talk".into() }).await;
+    said(&mut owner, "lobby talk").await;
+
+    let alice_key = key("alice");
+    let sealed = alice_key.pair_key(key("admin").identity()).unwrap().seal(alice_key.identity(), "psst", nonce("psst"));
+    alice.send(C2S::SendSealed { to: owner_id, sealed }).await;
+    owner.until(|m| matches!(m, S2C::Said { from, .. } if *from == alice_id)).await;
+    let with_alice = Chat::Private(alice_key.identity());
+    assert_eq!(texts(&history(&mut owner, with_alice, None).await.0), ["<sealed>"]);
+    assert_eq!(texts(&history(&mut alice, Chat::Private(key("admin").identity()), None).await.0), ["<sealed>"]);
+    assert_eq!(history(&mut eve, with_alice, None).await.0, [], "eve gets only her own talk with alice");
+
+    owner.send(new_channel("Staff", None, ChannelKind::Voice)).await;
+    let staff = id_of(&owner.channels().await, "Staff");
+    owner.send(set(staff, RoleId::EVERYONE, &[], &[Perm::View])).await;
+    owner.send(C2S::JoinChannel { channel: staff, password: None }).await;
+    owner.until(|m| *m == S2C::ClientMoved { id: owner_id, channel: staff }).await;
+    owner.send(C2S::History { chat: Chat::Channel(lobby), before: None }).await;
+    assert_eq!(error(&mut owner).await, "you can only read the chat of the channel you are in");
+
+    owner.send(C2S::SendText { target: TextTarget::Server, text: "staff only".into() }).await;
+    let hidden = said(&mut owner, "staff only").await.id;
+    alice.send(C2S::SendText { target: TextTarget::Server, text: "hello all".into() }).await;
+    said(&mut owner, "hello all").await;
+    assert_eq!(texts(&history(&mut owner, Chat::Server, None).await.0), ["staff only", "hello all"]);
+    assert_eq!(texts(&history(&mut alice, Chat::Server, None).await.0), ["hello all"], "she can't see Staff");
+    owner.send(C2S::EditText { id: hidden, content: text("staff, only") }).await;
+    owner.until(|m| matches!(m, S2C::TextEdited { .. })).await;
+    assert!(!crate::editing::heard_of_changes(&alice.sync().await));
+}
+
+#[tokio::test]
+async fn deleted_edited_and_private_text_never_stays_on_disk() {
+    let test = "history-disk";
+    let (addr, mut owner, owner_id, _) = start_owned(test, HOME).await;
+    let (mut alice, _) = TestClient::connect(addr, "alice", None).await;
+    for t in ["oops-a-typo", "draft-wording"] {
+        alice.send(C2S::SendText { target: TextTarget::Channel, text: t.into() }).await;
+    }
+    let oops = said(&mut alice, "oops-a-typo").await.id;
+    let draft = said(&mut alice, "draft-wording").await.id;
+    alice.send(C2S::DeleteText { id: oops }).await;
+    alice.send(C2S::EditText { id: draft, content: text("final") }).await;
+    alice.until(|m| matches!(m, S2C::TextEdited { .. })).await;
+
+    owner.send(new_channel("Temp", None, ChannelKind::Voice)).await;
+    let temp = id_of(&owner.channels().await, "Temp");
+    owner.send(C2S::JoinChannel { channel: temp, password: None }).await;
+    owner.until(|m| *m == S2C::ClientMoved { id: owner_id, channel: temp }).await;
+    owner.send(C2S::SendText { target: TextTarget::Channel, text: "goes-with-temp".into() }).await;
+    said(&mut owner, "goes-with-temp").await;
+    owner.send(C2S::DeleteChannel { id: temp }).await;
+    let after = owner.channels().await;
+    assert!(after.iter().all(|c| c.id != temp));
+
+    let alice_key = key("alice");
+    let pair = alice_key.pair_key(key("admin").identity()).unwrap();
+    let sealed = pair.seal(alice_key.identity(), "secret-plans", nonce("secret-plans"));
+    alice.send(C2S::SendSealed { to: owner_id, sealed }).await;
+    owner.until(|m| matches!(m, S2C::Said { target: TextTarget::Client(_), .. })).await;
+    owner.send(C2S::SendText { target: TextTarget::Server, text: "still-here".into() }).await;
+    said(&mut owner, "still-here").await;
+
+    let disk = on_disk(&data_path(test));
+    assert!(contains(&disk, "still-here"), "the check can find kept text");
+    for gone in ["oops-a-typo", "draft-wording", "goes-with-temp", "secret-plans"] {
+        assert!(!contains(&disk, gone), "{gone:?} is on disk");
+    }
+}
+
+/// Everything in the chat history's files.
+fn on_disk(dir: &Path) -> Vec<u8> {
+    ["chat.sqlite3", "chat.sqlite3-wal"].iter().flat_map(|f| std::fs::read(dir.join(f)).unwrap_or_default()).collect()
+}
+
+fn contains(haystack: &[u8], needle: &str) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle.as_bytes())
+}

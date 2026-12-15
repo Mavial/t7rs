@@ -91,8 +91,6 @@ async fn round_trip_password_and_restart_after_channel_reorder() {
     assert_eq!(limit, files::DEFAULT_LIMIT);
     join(&mut sender, sender_id, studio, Some("open")).await;
 
-    let (mut legacy, hello) = TestClient::connect_as(addr, "older", None, 9).await;
-    join(&mut legacy, welcomed_id(&hello), studio, Some("open")).await;
     let bytes: Vec<_> = (0..CHUNK_BYTES + 17).map(|i| (i % 251) as u8).collect();
     let mut stream = open(addr, "sender", sender_id, ticket, upload(studio, "Replay.bin", bytes.len() as u64)).await;
     assert!(matches!(reply(&mut stream).await, Reply::Ready { size } if size == bytes.len() as u64));
@@ -101,7 +99,6 @@ async fn round_trip_password_and_restart_after_channel_reorder() {
     write_frame(&mut stream, &Upload::Chunk(bytes[CHUNK_BYTES..].to_vec())).await.unwrap();
     write_frame(&mut stream, &Upload::Finish).await.unwrap();
     assert!(matches!(reply(&mut stream).await, Reply::Done));
-    assert!(!legacy.sync().await.iter().any(|m| matches!(m, S2C::Files(_))));
     let posted = list(&mut sender, "rEPlAy").await.pop().unwrap();
     assert_eq!(posted.attachment.caption, "A file in chat");
     assert_eq!(posted.attachment.author, key("sender").identity());
@@ -216,9 +213,6 @@ async fn rejects_overruns_and_revokes_access_during_upload() {
     assert!(matches!(reply(&mut revoked).await, Reply::Error(_)));
     no_partial(&dir).await;
     assert_eq!(list(&mut guest, "").await, []);
-
-    let (mut legacy, _) = TestClient::connect_as(addr, "legacy", None, 9).await;
-    assert!(!legacy.sync().await.iter().any(|m| matches!(m, S2C::Files(_))));
 }
 
 #[tokio::test]
@@ -232,8 +226,6 @@ async fn uploaders_and_admins_edit_and_delete_files() {
     let (_, ticket) = subscribe(&mut sender).await;
     let (mut other, _) = TestClient::connect(addr, "other", None).await;
     subscribe(&mut other).await;
-    let (mut legacy, _) = TestClient::connect_as(addr, "legacy", None, EDITS_VERSION - 1).await;
-    subscribe(&mut legacy).await;
     let mut stream = open(addr, "sender", sender_id, ticket, upload(lobby, "draft.txt", 1)).await;
     assert!(matches!(reply(&mut stream).await, Reply::Ready { size: 1 }));
     write_frame(&mut stream, &Upload::Chunk(vec![7])).await.unwrap();
@@ -256,8 +248,7 @@ async fn uploaders_and_admins_edit_and_delete_files() {
     edited.attachment.caption = String::new();
     let event = S2C::Files(Event::Edited(edited.clone()));
     assert_eq!(other.until(|m| matches!(m, S2C::Files(Event::Edited(_)))).await, event);
-    assert!(!legacy.sync().await.iter().any(|m| matches!(m, S2C::Files(Event::Edited(_)))));
-    drop((sender, other, legacy, admin));
+    drop((sender, other, admin));
     task.abort();
     let _ = task.await;
 

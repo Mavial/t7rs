@@ -1,15 +1,11 @@
 //! What the network thread reports, applied to the app state and the chat.
 
 use t7_proto::model::ServerView;
-use t7_proto::perms::{Permissions, Scope};
-use t7_proto::{
-    C2S, ChannelId, ChannelInfo, ClientId, ClientInfo, ClientStatus, LeaveReason, MessageId, S2C, ServerInfo, Speech,
-    TextTarget,
-};
+use t7_proto::perms::Permissions;
+use t7_proto::{C2S, ChannelId, ChannelInfo, ClientId, ClientInfo, ClientStatus, LeaveReason, S2C, ServerInfo, Speech};
 
-use super::chat::{LineKind, Speaker, TabKind, base_tabs};
+use super::chat::{Backlog, LineKind, TabKind, base_tabs};
 use super::connect::{CertChange, MAX_RECENT};
-use super::posts::Post;
 use super::{App, Conn, Login, Lost};
 use crate::net::{Ended, NetEvent, ServerKey};
 use crate::settings::Recent;
@@ -160,15 +156,9 @@ impl App {
                     self.push(0, LineKind::System, line);
                 }
             }
-            S2C::Text { from, target, channel, text } => self.on_text(None, from, target, channel, text),
-            S2C::Said { id, from, target, channel, text } => self.on_text(Some(id), from, target, channel, text),
-            S2C::TextEdited { id, text, by } => {
-                for line in self.tabs.iter_mut().flat_map(|tab| &mut tab.lines) {
-                    if line.message_id() == Some(id) {
-                        line.edit(text.clone(), by.clone());
-                    }
-                }
-            }
+            S2C::Said { from, target, channel, message } => self.on_said(from, target, channel, message),
+            S2C::TextEdited { id, content, by } => self.on_text_edited(id, &content, by.as_deref()),
+            S2C::History { chat, before, messages, more } => self.on_history(chat, before, messages, more),
             S2C::TextDeleted { id } => {
                 for tab in &mut self.tabs {
                     tab.lines.retain(|line| line.message_id() != Some(id));
@@ -191,26 +181,6 @@ impl App {
             S2C::SendKeyframe => self.send_keyframe(),
             S2C::Files(event) => self.file_event(event),
             S2C::Rejected { .. } | S2C::Pong { .. } => {}
-        }
-    }
-
-    fn on_text(&mut self, id: Option<MessageId>, from: ClientId, target: TextTarget, channel: ChannelId, text: String) {
-        let Some(view) = &self.view else { return };
-        let name = view.nickname(from).unwrap_or("unknown").to_owned();
-        let author = view.clients.get(&from).map(|c| c.identity);
-        let speaker = author.map_or(Speaker::Client(from), Speaker::Author);
-        let my_id = view.my_id;
-        let mine = from == my_id || author.is_some() && author == view.me().map(|me| me.identity);
-        let (tab, scope) = match target {
-            TextTarget::Server => (0, Some(Scope::Server)),
-            TextTarget::Channel if Some(channel) == view.my_channel() => (1, Some(Scope::Channel(channel))),
-            TextTarget::Channel => return,
-            TextTarget::Client(to) => (self.private_tab(if from == my_id { to } else { from }), None),
-        };
-        let post = id.map(|id| Post { id, mine, scope, text: text.clone() });
-        self.push(tab, LineKind::Msg { from: speaker, name, post }, text);
-        if from != my_id && matches!(target, TextTarget::Client(_)) {
-            self.sound(Sound::Message);
         }
     }
 
@@ -255,6 +225,8 @@ impl App {
         }
         let ch = self.tabs[1].title.clone();
         self.push(1, LineKind::System, format!("You joined {ch}"));
+        self.load_history(0, false);
+        self.load_history(1, false);
         self.tabs[0].unread = 0;
         self.focus_input = true;
         if self.settings.status != ClientStatus::default() {
@@ -298,10 +270,14 @@ impl App {
         let is_me = id == view.my_id;
         self.apply(&S2C::ClientMoved { id, channel });
         if is_me {
+            let tab = &mut self.tabs[1];
+            tab.lines.retain(|line| !matches!(line.kind, LineKind::Msg { .. }));
+            (tab.backlog, tab.anchor) = (Backlog::Complete, None);
             self.files_joined(channel);
             self.sync_channel_tab_title();
             let ch = self.channel_name(channel);
             self.push(1, LineKind::System, format!("You joined {ch}"));
+            self.load_history(1, false);
             self.sound(Sound::ChannelSwitched);
         } else if Some(channel) == mine {
             self.push(1, LineKind::System, format!("{name} joined the channel"));

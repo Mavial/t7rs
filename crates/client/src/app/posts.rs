@@ -4,7 +4,7 @@ use egui::{CornerRadius, FontId, Margin, Rect, RectAlign, RichText, Sense, Shape
 use t7_proto::files::{ChannelFile, Command, FileId, valid_name};
 use t7_proto::model::ServerView;
 use t7_proto::perms::{Perm, Scope};
-use t7_proto::{C2S, MAX_TEXT_LEN, MessageId};
+use t7_proto::{C2S, Chat, Content, Identity, MAX_TEXT_LEN, MessageId};
 
 use super::App;
 use super::key_bindings::modal_closed;
@@ -13,15 +13,26 @@ use crate::bindings::Action;
 use crate::icons::{self, Icon};
 use crate::theme::{self, Btn};
 
-/// A chat message with an id, which edits and deletes name.
-#[derive(Clone)]
+/// A message the server keeps.
+#[derive(Clone, Debug)]
 pub(super) struct Post {
     pub(super) id: MessageId,
+    pub(super) author: Identity,
     pub(super) mine: bool,
-    /// `None` for a private message.
-    pub(super) scope: Option<Scope>,
-    /// As its author wrote it.
+    pub(super) chat: Chat,
+    /// As its author wrote it, opened if it was sealed.
     pub(super) text: String,
+}
+
+impl Post {
+    /// Where permissions to change it apply: `None` for a private message.
+    pub(super) fn scope(&self) -> Option<Scope> {
+        match self.chat {
+            Chat::Server => Some(Scope::Server),
+            Chat::Channel(channel) => Some(Scope::Channel(channel)),
+            Chat::Private(_) => None,
+        }
+    }
 }
 
 /// What this client may offer to do to something posted. The server also
@@ -138,7 +149,7 @@ fn menu(ui: &mut egui::Ui, rights: Rights, picked: Picked<'_>, action: &mut Opti
 }
 
 pub(super) enum PostDialog {
-    EditMessage { id: MessageId, text: String, focused: bool },
+    EditMessage { post: Post, text: String, focused: bool },
     EditFile { file: ChannelFile, name: String, caption: String, focused: bool },
     Delete(Owned),
 }
@@ -150,7 +161,7 @@ impl PostDialog {
 
     pub(super) fn is_about_message(&self, message: MessageId) -> bool {
         match self {
-            Self::EditMessage { id, .. } | Self::Delete(Owned::Message(Post { id, .. })) => *id == message,
+            Self::EditMessage { post, .. } | Self::Delete(Owned::Message(post)) => post.id == message,
             _ => false,
         }
     }
@@ -176,7 +187,7 @@ impl App {
     pub(super) fn act_on_post(&mut self, action: PostAction) {
         self.post_dialog = Some(match action {
             PostAction::Edit(Owned::Message(post)) => {
-                PostDialog::EditMessage { id: post.id, text: post.text, focused: false }
+                PostDialog::EditMessage { text: post.text.clone(), post, focused: false }
             }
             PostAction::Edit(Owned::File(file)) => PostDialog::EditFile {
                 name: file.attachment.name.clone(),
@@ -192,12 +203,13 @@ impl App {
         let Some(dialog) = &mut self.post_dialog else { return };
         let save = dialog.submit_action().is_some_and(|action| self.pressed.remove(&action));
         let mut send = None;
+        let mut save_edit = None;
         let mut cancel = false;
         let modal = theme::modal("post-dialog").show(ctx, |ui| {
             ui.set_width(460.0);
             match dialog {
-                PostDialog::EditMessage { id, text, focused } => {
-                    dialog_header(ui, "Edit message", "Everyone who got it sees the change.");
+                PostDialog::EditMessage { post, text, focused } => {
+                    dialog_header(ui, "Edit message", "Everyone who can read it sees the change.");
                     let edit = ui.add(multiline(text));
                     if !std::mem::replace(focused, true) {
                         edit.request_focus();
@@ -205,7 +217,7 @@ impl App {
                     let ready = !text.trim().is_empty();
                     dialog_footer(ui, |ui| {
                         if ui.add_enabled(ready, Btn::primary("Save")).clicked() || ready && save {
-                            send = Some(C2S::EditText { id: *id, text: text.clone() });
+                            save_edit = Some((post.id, post.chat, text.clone()));
                         }
                         cancel = ui.add(Btn::secondary("Cancel")).clicked();
                     });
@@ -226,7 +238,7 @@ impl App {
                     dialog_footer(ui, |ui| {
                         if ui.add_enabled(ready, Btn::primary("Save")).clicked() || ready && save {
                             let (id, name, caption) = (file.attachment.key.id, name.clone(), caption.clone());
-                            send = Some(C2S::Files(Command::Edit { id, name, caption }));
+                            send = Some(Ok(C2S::Files(Command::Edit { id, name, caption })));
                         }
                         cancel = ui.add(Btn::secondary("Cancel")).clicked();
                     });
@@ -235,7 +247,7 @@ impl App {
                     let (title, note, message) = match owned {
                         Owned::Message(post) => (
                             "Delete this message?".to_owned(),
-                            "It disappears for everyone who got it.",
+                            "It is removed from the server for everyone.",
                             C2S::DeleteText { id: post.id },
                         ),
                         Owned::File(file) => (
@@ -247,15 +259,27 @@ impl App {
                     dialog_header(ui, &title, note);
                     dialog_footer(ui, |ui| {
                         if ui.add(Btn::danger("Delete")).clicked() {
-                            send = Some(message);
+                            send = Some(Ok(message));
                         }
                         cancel = ui.add(Btn::secondary("Cancel")).clicked();
                     });
                 }
             }
         });
+        if let Some((id, chat, text)) = save_edit {
+            let content = match chat {
+                Chat::Private(peer) => self.seal(peer, &text).map(Content::Sealed),
+                Chat::Server | Chat::Channel(_) => Some(Content::Text(text)),
+            };
+            send = Some(
+                content.map_or_else(|| Err(super::history::CANT_SEAL), |content| Ok(C2S::EditText { id, content })),
+            );
+        }
         if let Some(message) = send {
-            self.net.send(message);
+            match message {
+                Ok(message) => self.net.send(message),
+                Err(why) => self.push(self.active_tab, super::chat::LineKind::Error, why),
+            }
             self.post_dialog = None;
         } else if cancel || modal_closed(&modal, self.pressed.contains(&Action::DismissDialog)) {
             self.post_dialog = None;

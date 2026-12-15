@@ -7,7 +7,7 @@ use egui::text::{LayoutJob, TextFormat};
 use egui::{Align2, CornerRadius, FontId, Margin, Rect, RichText, Sense, Stroke, vec2};
 use t7_proto::files::ChannelFile;
 use t7_proto::model::ServerView;
-use t7_proto::{C2S, ChannelKind, ClientId, MessageId, TextTarget};
+use t7_proto::{C2S, ChannelKind, ClientId, Edited, Identity, MessageId, TextTarget};
 
 use super::files::Files;
 use super::key_bindings::{COMPOSER, SEND_BUTTON};
@@ -27,12 +27,7 @@ const TEXT_X: f32 = 44.0;
 pub(super) enum LineKind {
     System,
     Error,
-    /// `post` is `None` from servers older than message ids.
-    Msg {
-        from: Speaker,
-        name: String,
-        post: Option<Post>,
-    },
+    Msg { name: String, post: Post },
     File(ChannelFile),
 }
 
@@ -62,22 +57,38 @@ impl Line {
 
     pub(super) fn message_id(&self) -> Option<MessageId> {
         match &self.kind {
-            LineKind::Msg { post: Some(post), .. } => Some(post.id),
+            LineKind::Msg { post, .. } => Some(post.id),
             _ => None,
         }
     }
 
     pub(super) fn edit(&mut self, text: String, by: Option<String>) {
         self.body = Body::parse(text.clone());
-        if let LineKind::Msg { post: Some(post), .. } = &mut self.kind {
+        if let LineKind::Msg { post, .. } = &mut self.kind {
             post.text = text;
         }
         self.edited = Some(by.map_or_else(|| "edited".to_owned(), |by| format!("edited by {by}")));
     }
 
+    pub(super) fn edited(mut self, edited: Edited) -> Self {
+        self.edited = match edited {
+            Edited::Never => None,
+            Edited::ByAuthor => Some("edited".to_owned()),
+            Edited::By(by) => Some(format!("edited by {by}")),
+        };
+        self
+    }
+
+    pub(super) fn post(&self) -> Option<&Post> {
+        match &self.kind {
+            LineKind::Msg { post, .. } => Some(post),
+            _ => None,
+        }
+    }
+
     fn changeable(&self, view: &ServerView, files: &Files) -> Option<(Rights, Picked<'_>)> {
         let (rights, picked) = match &self.kind {
-            LineKind::Msg { post: Some(post), .. } => (Rights::of(view, post.mine, post.scope), Picked::Message(post)),
+            LineKind::Msg { post, .. } => (Rights::of(view, post.mine, post.scope()), Picked::Message(post)),
             LineKind::File(file) if files.reads(file.channel) => (Rights::of_file(view, file), Picked::File(file)),
             _ => return None,
         };
@@ -97,9 +108,33 @@ pub(super) struct Tab {
     pub(super) title: String,
     pub(super) lines: Vec<Line>,
     pub(super) unread: u32,
+    /// Whom a private tab is with, also once they leave.
+    pub(super) peer: Option<Identity>,
+    pub(super) backlog: Backlog,
+    /// Kept in view while older messages are added above it.
+    pub(super) anchor: Option<MessageId>,
+}
+
+/// Whether the server has older messages for a tab than it shows.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub(super) enum Backlog {
+    #[default]
+    Complete,
+    Partial,
+    Loading,
 }
 
 impl Tab {
+    pub(super) fn new(kind: TabKind, title: &str, peer: Option<Identity>) -> Self {
+        let (title, lines, anchor) = (title.to_owned(), Vec::new(), None);
+        Self { kind, title, lines, unread: 0, peer, backlog: Backlog::Complete, anchor }
+    }
+
+    /// The oldest kept message this tab shows.
+    pub(super) fn oldest_message(&self) -> Option<MessageId> {
+        self.lines.iter().filter_map(Line::message_id).min()
+    }
+
     fn label(&self) -> String {
         match self.kind {
             TabKind::Server => "Server".to_owned(),
@@ -110,10 +145,7 @@ impl Tab {
 }
 
 pub(super) fn base_tabs() -> Vec<Tab> {
-    vec![
-        Tab { kind: TabKind::Server, title: "Server".into(), lines: Vec::new(), unread: 0 },
-        Tab { kind: TabKind::Channel, title: "Channel".into(), lines: Vec::new(), unread: 0 },
-    ]
+    vec![Tab::new(TabKind::Server, "Server", None), Tab::new(TabKind::Channel, "Channel", None)]
 }
 
 pub(super) enum Entry<'a> {
@@ -122,17 +154,11 @@ pub(super) enum Entry<'a> {
     Note(&'a Line),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Speaker {
-    Client(ClientId),
-    Author(t7_proto::Identity),
-}
-
 impl LineKind {
-    fn speaker(&self) -> Option<(Speaker, &str)> {
+    fn speaker(&self) -> Option<(Identity, &str)> {
         match self {
-            Self::Msg { from, name, .. } => Some((*from, name)),
-            Self::File(file) => Some((Speaker::Author(file.attachment.author), &file.attachment.nickname)),
+            Self::Msg { name, post } => Some((post.author, name)),
+            Self::File(file) => Some((file.attachment.author, &file.attachment.nickname)),
             Self::System | Self::Error => None,
         }
     }
@@ -253,7 +279,7 @@ impl App {
         self.focus_input = true;
     }
 
-    fn send_chat(&mut self) {
+    pub(super) fn send_chat(&mut self) {
         if !matches!(self.conn, Conn::Connected { .. }) || self.input.chars().count() > t7_proto::MAX_TEXT_LEN {
             return;
         }
@@ -269,15 +295,28 @@ impl App {
         let target = match self.tabs[self.active_tab].kind {
             TabKind::Server => TextTarget::Server,
             TabKind::Channel => TextTarget::Channel,
-            TabKind::Private(id) => TextTarget::Client(id),
+            TabKind::Private(to) => {
+                let tab = self.active_tab;
+                match self.tabs[tab].peer.and_then(|peer| self.seal(peer, &self.input)) {
+                    Some(sealed) => self.net.send(C2S::SendSealed { to, sealed }),
+                    None => return self.push(tab, LineKind::Error, super::history::CANT_SEAL),
+                }
+                return self.input.clear();
+            }
         };
         self.net.send(C2S::SendText { target, text: std::mem::take(&mut self.input) });
     }
 
     pub(super) fn push(&mut self, tab: usize, kind: LineKind, text: impl Into<String>) {
+        self.push_line(tab, Line::new(chrono::Local::now().naive_local(), kind, text.into()));
+    }
+
+    pub(super) fn push_line(&mut self, tab: usize, line: Line) {
         let t = &mut self.tabs[tab];
-        t.lines.push(Line::new(chrono::Local::now().naive_local(), kind, text.into()));
-        trim_lines(&mut t.lines);
+        t.lines.push(line);
+        if trim_lines(&mut t.lines) && t.backlog == Backlog::Complete {
+            t.backlog = Backlog::Partial;
+        }
         if tab != self.active_tab {
             t.unread += 1;
         }
@@ -287,9 +326,12 @@ impl App {
         if let Some(i) = self.tabs.iter().position(|t| t.kind == TabKind::Private(id)) {
             return i;
         }
-        let title = self.view.as_ref().and_then(|v| v.nickname(id)).unwrap_or("unknown").to_owned();
-        self.tabs.push(Tab { kind: TabKind::Private(id), title, lines: Vec::new(), unread: 0 });
-        self.tabs.len() - 1
+        let client = self.view.as_ref().and_then(|v| v.clients.get(&id));
+        let (title, peer) = client.map_or(("unknown", None), |c| (c.nickname.as_str(), Some(c.identity)));
+        self.tabs.push(Tab::new(TabKind::Private(id), title, peer));
+        let tab = self.tabs.len() - 1;
+        self.load_history(tab, false);
+        tab
     }
 
     fn close_tab(&mut self, idx: usize) {
@@ -611,15 +653,18 @@ impl App {
         let today = chrono::Local::now().date_naive();
         let scroll = egui::ScrollArea::vertical().id_salt(tab.kind).auto_shrink(false).stick_to_bottom(true);
         let mut action = None;
+        let mut load_earlier = false;
         scroll.show(ui, |ui| {
             egui::Frame::new().inner_margin(Margin { left: 20, right: 20, top: 8, bottom: 8 }).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
+                load_earlier = earlier(ui, tab.backlog);
                 let mut chat = Said {
                     files: &mut self.files,
                     cache: &mut self.markdown_cache,
                     net: &self.net,
                     view: self.view.as_ref(),
                     action: &mut action,
+                    anchor: tab.anchor,
                 };
                 for entry in entries(&tab.lines) {
                     match entry {
@@ -630,16 +675,38 @@ impl App {
                 }
             });
         });
+        self.tabs[self.active_tab].anchor = None;
+        if load_earlier {
+            self.load_history(self.active_tab, true);
+        }
         if let Some(action) = action {
             self.act_on_post(action);
         }
     }
 }
 
-pub(super) fn trim_lines(lines: &mut Vec<Line>) {
-    if lines.len() > MAX_LINES {
-        lines.drain(..lines.len() - MAX_LINES);
+/// A way to older messages above the chat, if the server has any.
+fn earlier(ui: &mut egui::Ui, backlog: Backlog) -> bool {
+    if backlog == Backlog::Complete {
+        return false;
     }
+    let mut clicked = false;
+    ui.vertical_centered(|ui| {
+        ui.add_space(4.0);
+        let loading = backlog == Backlog::Loading;
+        let label = if loading { "Loading earlier messages…" } else { "Load earlier messages" };
+        clicked = ui.add_enabled(!loading, Btn::secondary(label).small()).clicked();
+        ui.add_space(8.0);
+    });
+    clicked
+}
+
+/// Drops the oldest lines past [`MAX_LINES`]; whether a kept message was among them.
+pub(super) fn trim_lines(lines: &mut Vec<Line>) -> bool {
+    if lines.len() <= MAX_LINES {
+        return false;
+    }
+    lines.drain(..lines.len() - MAX_LINES).any(|line| line.message_id().is_some())
 }
 
 fn whereabouts(view: &ServerView, id: ClientId) -> String {
@@ -671,6 +738,7 @@ struct Said<'a> {
     net: &'a crate::net::Net,
     view: Option<&'a ServerView>,
     action: &'a mut Option<PostAction>,
+    anchor: Option<MessageId>,
 }
 
 impl Said<'_> {
@@ -678,11 +746,16 @@ impl Said<'_> {
         said_header(ui, name, lines);
         egui::Frame::new().inner_margin(Margin { left: TEXT_X as i8, ..Margin::ZERO }).show(ui, |ui| {
             for line in lines {
+                let top = ui.cursor().top();
                 match self.view.and_then(|view| line.changeable(view, self.files)) {
                     Some((rights, picked)) => changeable(ui, rights, picked, self.action, |ui| {
                         show_line(ui, line, self.files, self.cache, self.net);
                     }),
                     None => show_line(ui, line, self.files, self.cache, self.net),
+                }
+                if self.anchor.is_some() && line.message_id() == self.anchor {
+                    let shown = Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
+                    ui.scroll_to_rect(shown, Some(egui::Align::Min));
                 }
                 ui.add_space(2.0);
             }
@@ -769,8 +842,12 @@ mod tests {
         NaiveDate::from_ymd_opt(2026, 11, day).unwrap().and_hms_opt(hour, minute, 0).unwrap()
     }
 
-    fn msg(from: ClientId, name: &str) -> LineKind {
-        LineKind::Msg { from: Speaker::Client(from), name: name.into(), post: None }
+    fn msg(from: u8, name: &str) -> LineKind {
+        LineKind::Msg { name: name.into(), post: post(Identity([from; 32])) }
+    }
+
+    fn post(author: Identity) -> Post {
+        Post { id: 0, author, mine: false, chat: t7_proto::Chat::Server, text: String::new() }
     }
 
     fn shape(lines: &[Line]) -> Vec<(&'static str, usize)> {
@@ -817,9 +894,9 @@ mod tests {
                 String::new(),
             )
         };
-        let author = t7_proto::Identity([7; 32]);
-        let text = LineKind::Msg { from: Speaker::Author(author), name: "Marta".into(), post: None };
-        let lines = [Line::new(at, text, "Here it is".into()), file(author), file(t7_proto::Identity([8; 32]))];
+        let author = Identity([7; 32]);
+        let text = LineKind::Msg { name: "Marta".into(), post: post(author) };
+        let lines = [Line::new(at, text, "Here it is".into()), file(author), file(Identity([8; 32]))];
         assert_eq!(shape(&lines), [("day", 0), ("said", 2), ("said", 1)]);
     }
 

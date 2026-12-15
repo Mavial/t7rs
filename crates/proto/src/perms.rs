@@ -78,8 +78,7 @@ impl Perm {
     }
 
     const fn bit(self) -> u16 {
-        let index = self as u16;
-        1 << if index < RENAME_INDEX { index } else { index + 1 }
+        1 << self as u16
     }
 }
 
@@ -582,26 +581,9 @@ pub struct Permissions {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(from = "u16", into = "u16")]
 pub struct ChannelPerms {
     pub perms: Perms,
     pub rename: bool,
-}
-
-/// Where protocol 10 clients read [`ChannelPerms::rename`]: permissions added since skip it.
-const RENAME_INDEX: u16 = 13;
-const RENAME_BIT: u16 = 1 << RENAME_INDEX;
-
-impl From<ChannelPerms> for u16 {
-    fn from(c: ChannelPerms) -> u16 {
-        if c.rename { c.perms.0 | RENAME_BIT } else { c.perms.0 }
-    }
-}
-
-impl From<u16> for ChannelPerms {
-    fn from(bits: u16) -> Self {
-        ChannelPerms { perms: Perms::from_bits_truncate(bits), rename: bits & RENAME_BIT != 0 }
-    }
 }
 
 impl Permissions {
@@ -733,8 +715,6 @@ mod tests {
         let renames = ChannelPerms { perms: file.perms, rename: true };
         let wire = postcard::to_allocvec(&renames).unwrap();
         assert_eq!(postcard::from_bytes::<ChannelPerms>(&wire).unwrap(), renames);
-        let everything = ChannelPerms { perms: Perms::ALL, rename: true };
-        assert_eq!(postcard::from_bytes::<ChannelPerms>(&unknown).unwrap(), everything, "unknown bits are dropped");
     }
 
     #[test]

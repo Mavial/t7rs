@@ -16,10 +16,10 @@ use t7_proto::files::{self as wire_files, Attachment, ChannelFile, Cursor, FileI
 use t7_proto::perms::{Override, Perm, Permissions, Rank, RoleChange, RoleId, Roles, Scope, Standing, Subject};
 use t7_proto::voice::{self, ToClient, ToServer};
 use t7_proto::{
-    BanId, BanInfo, C2S, ChannelId, ChannelInfo, ChannelKind, ChannelSettings, ClientId, ClientInfo, ClientStatus,
-    EDITS_VERSION, Identity, LeaveReason, MAX_POKE_LEN, MAX_REASON_LEN, MAX_TEXT_LEN, MAX_WATCHED,
-    MIN_PROTOCOL_VERSION, MessageId, PREVIEW_BURST, PREVIEW_REFILL, PROTOCOL_VERSION, PasswordChange, S2C, ServerInfo,
-    Speech, TextTarget, encode_frame, validate_nickname,
+    BanId, BanInfo, C2S, ChannelId, ChannelInfo, ChannelKind, ChannelSettings, Chat, ClientId, ClientInfo,
+    ClientStatus, Content, Edited, Identity, LeaveReason, MAX_POKE_LEN, MAX_REASON_LEN, MAX_SEALED_LEN, MAX_TEXT_LEN,
+    MAX_WATCHED, MIN_PROTOCOL_VERSION, MessageId, PREVIEW_BURST, PREVIEW_REFILL, PROTOCOL_VERSION, PasswordChange, S2C,
+    ServerInfo, Speech, TextTarget, encode_frame, validate_nickname,
 };
 use tokio::net::UdpSocket;
 use tokio::sync::{Semaphore, mpsc, oneshot};
@@ -27,7 +27,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use crate::bans::{self, Bans, NewBan, describe_duration};
 use crate::channels::{ChannelError, Channels};
 use crate::files;
-use crate::messages::{Messages, Sent};
+use crate::history::{History, Kept, Stored};
 use crate::roles::RoleStore;
 
 /// A complete, ready-to-write frame shared between all recipients.
@@ -37,7 +37,8 @@ pub type Frame = Arc<[u8]>;
 pub const OUTBOX_CAPACITY: usize = 1024;
 /// Stands in for whoever posted a file: client ids start at 1.
 const NO_CONNECTION: ClientId = 0;
-const MESSAGE_GONE: &str = "that message can no longer be changed";
+const MESSAGE_GONE: &str = "that message no longer exists";
+const NOT_KEPT: &str = "the server couldn't keep that change; try again";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Change {
@@ -78,6 +79,7 @@ struct Client {
     addr: SocketAddr,
     outbox: mpsc::Sender<Frame>,
     text_bucket: TokenBucket,
+    history_bucket: TokenBucket,
     voice: voice::ServerSide,
     /// Learned from the first authenticated datagram (works behind NAT).
     voice_addr: Option<SocketAddr>,
@@ -92,7 +94,6 @@ struct Client {
     last_sent_permissions: Permissions,
     last_sent_locations: HashMap<ClientId, ChannelId>,
     arrived: Instant,
-    protocol: u16,
     file_session: Option<FileSession>,
     file_password: Option<u64>,
 }
@@ -167,6 +168,11 @@ impl TokenBucket {
         Self::new(8.0, 2.0)
     }
 
+    /// Pages of chat history: a few at once for the chats a client opens.
+    fn history() -> Self {
+        Self::new(8.0, 4.0)
+    }
+
     /// Voice: 50 frames per second is real time; allow some jitter on top.
     fn voice() -> Self {
         Self::new(40.0, 60.0)
@@ -214,6 +220,15 @@ enum ChannelListsTo {
     WhoseViewChanged,
 }
 
+/// What the server keeps between runs.
+pub struct Stores {
+    pub channels: Channels,
+    pub bans: Bans,
+    pub roles: RoleStore,
+    pub files: files::Store,
+    pub history: History,
+}
+
 pub struct Server {
     info: ServerInfo,
     password: Option<String>,
@@ -221,6 +236,7 @@ pub struct Server {
     bans: Bans,
     roles: RoleStore,
     files: files::Store,
+    history: History,
     data_dir: Option<PathBuf>,
     clients: HashMap<ClientId, Client>,
     next_id: ClientId,
@@ -229,19 +245,11 @@ pub struct Server {
     udp: Arc<UdpSocket>,
     datagram: Vec<u8>,
     mutes: HashSet<Identity>,
-    messages: Messages,
 }
 
 impl Server {
-    pub fn new(
-        cfg: &crate::config::Config,
-        channels: Channels,
-        bans: Bans,
-        data_dir: Option<PathBuf>,
-        roles: RoleStore,
-        files: files::Store,
-        udp: Arc<UdpSocket>,
-    ) -> Self {
+    pub fn new(cfg: &crate::config::Config, stores: Stores, data_dir: Option<PathBuf>, udp: Arc<UdpSocket>) -> Self {
+        let Stores { channels, bans, roles, files, history } = stores;
         Self {
             info: ServerInfo { name: cfg.name.clone(), welcome: cfg.welcome.clone(), max_clients: cfg.max_clients },
             password: cfg.password().map(str::to_owned),
@@ -249,6 +257,7 @@ impl Server {
             bans,
             roles,
             files,
+            history,
             data_dir,
             clients: HashMap::new(),
             next_id: 1,
@@ -256,7 +265,6 @@ impl Server {
             udp,
             datagram: Vec::with_capacity(voice::MAX_DATAGRAM),
             mutes: HashSet::new(),
-            messages: Messages::default(),
         }
     }
 
@@ -416,6 +424,7 @@ impl Server {
                 addr,
                 outbox,
                 text_bucket: TokenBucket::text(),
+                history_bucket: TokenBucket::history(),
                 voice: voice::ServerSide::new(&voice_key),
                 voice_addr: None,
                 voice_bucket: TokenBucket::voice(),
@@ -429,7 +438,6 @@ impl Server {
                 last_sent_permissions: permissions,
                 last_sent_locations: locations,
                 arrived: Instant::now(),
-                protocol,
                 file_session: None,
                 file_password: None,
             },
@@ -484,12 +492,13 @@ impl Server {
         match msg {
             C2S::Hello { .. } => self.error(id, "already connected"),
             C2S::FileHello { .. } => self.error(id, "open a separate connection to transfer a file"),
-            C2S::Files(command) if client.protocol >= wire_files::VERSION => self.file_command(id, command),
-            C2S::Files(_) => self.error(id, "update T7 to use channel files"),
+            C2S::Files(command) => self.file_command(id, command),
             C2S::JoinChannel { channel, password } => self.join_channel(id, channel, password.as_deref()),
             C2S::SendText { target, text } => self.text(id, target, text),
-            C2S::EditText { id: message, text } => self.edit_text(id, message, text),
+            C2S::SendSealed { to, sealed } => self.sealed(id, to, sealed),
+            C2S::EditText { id: message, content } => self.edit_text(id, message, content),
             C2S::DeleteText { id: message } => self.delete_text(id, message),
+            C2S::History { chat, before } => self.history(id, chat, before),
             C2S::SetStatus(status) => {
                 let client = self.clients.get_mut(&id).expect("checked above");
                 if client.info.status != status {
@@ -570,12 +579,6 @@ impl Server {
             C2S::MoveMember { target, channel } => self.move_member(id, target, channel),
             C2S::SetSharing(sharing) => self.set_sharing(id, sharing),
             C2S::Watch { sharer, on } => self.watch(id, sharer, on),
-            C2S::WatchOnly(sharer) => {
-                self.clients.get_mut(&id).expect("checked above").watching.clear();
-                if let Some(sharer) = sharer {
-                    self.watch(id, sharer, true);
-                }
-            }
             C2S::NeedKeyframe { from } => {
                 if self.clients[&id].watching.contains(&from) {
                     self.ask_for_keyframe(from);
@@ -705,7 +708,7 @@ impl Server {
                     let posted = ChannelFile { channel, attachment: record.attachment.clone() };
                     self.files.publish(record, staged).map_err(files::storage_error).map(|()| {
                         self.broadcast(&S2C::Files(wire_files::Event::Posted(posted)), |c| {
-                            c.file_session.as_ref().is_some_and(|s| s.access.0.binary_search(&channel).is_ok())
+                            hears_of_file_changes(c, channel)
                         });
                     })
                 };
@@ -775,7 +778,7 @@ impl Server {
             return self.error(id, &files::unavailable());
         };
         let author = Subject { client: NO_CONNECTION, identity: record.attachment.author };
-        if let Some(why) = self.post_refusal(id, author, Some(Scope::Channel(channel)), Change::Edit) {
+        if let Some(why) = self.change_refusal(id, author, Some(Scope::Channel(channel)), Change::Edit) {
             return self.error(id, &why);
         }
         if !wire_files::valid_name(&name) {
@@ -802,7 +805,7 @@ impl Server {
             return self.error(id, &files::unavailable());
         };
         let author = Subject { client: NO_CONNECTION, identity: record.attachment.author };
-        if let Some(why) = self.post_refusal(id, author, Some(Scope::Channel(channel)), Change::Delete) {
+        if let Some(why) = self.change_refusal(id, author, Some(Scope::Channel(channel)), Change::Delete) {
             return self.error(id, &why);
         }
         if !self.takes_text(id) {
@@ -1293,7 +1296,7 @@ impl Server {
         }
         self.channels_changed();
         if !permanent || self.save_channels() {
-            self.files.remove_channels(&keys);
+            self.forget_channels(&keys);
         }
         self.tidy_rooms();
     }
@@ -1486,10 +1489,22 @@ impl Server {
         for &channel in &abandoned {
             let keys = self.channel_file_keys(channel);
             if self.channels.delete(channel).is_ok() {
-                self.files.remove_channels(&keys);
+                self.forget_channels(&keys);
             }
         }
         !abandoned.is_empty()
+    }
+
+    /// Removes the files and chat of channels that are gone.
+    fn forget_channels(&mut self, keys: &HashSet<String>) {
+        self.files.remove_channels(keys);
+        if let Err(e) = self.history.drop_channels(keys) {
+            tracing::error!("couldn't remove the chat of deleted channels: {e}");
+        }
+    }
+
+    fn channel_by_key(&self, key: &str) -> Option<ChannelId> {
+        self.channels.file_channels().find_map(|(k, id)| (k == key).then_some(id))
     }
 
     fn channel_file_keys(&self, channel: ChannelId) -> HashSet<String> {
@@ -1550,70 +1565,184 @@ impl Server {
         let everyone_who = |get: &dyn Fn(&Client) -> bool| {
             self.clients.values().filter(|c| get(c)).map(|c| c.info.id).collect::<Vec<_>>()
         };
-        let (recipients, scope) = match target {
-            TextTarget::Server => (everyone_who(&|c| c.last_sent_locations.contains_key(&id)), Some(Scope::Server)),
-            TextTarget::Channel => (everyone_who(&|c| c.info.channel == channel), Some(Scope::Channel(channel))),
-            TextTarget::Client(to) => {
-                if let Some(why) = self.unreachable(id, to) {
-                    return self.error(id, &why);
-                }
-                // Recipient and sender (echo, so the sender sees it confirmed).
-                (vec![to, id], None)
+        let key = self.channels.file_key(channel).map(str::to_owned);
+        let (kept, from_channel, recipients) = match (target, key) {
+            (TextTarget::Server, key) => {
+                (Kept::Server, key, everyone_who(&|c| c.last_sent_locations.contains_key(&id)))
+            }
+            (TextTarget::Channel, Some(key)) => {
+                (Kept::Channel(key), None, everyone_who(&|c| c.info.channel == channel))
+            }
+            (TextTarget::Channel, None) => return,
+            (TextTarget::Client(_), _) => return self.error(id, "private messages must be sealed"),
+        };
+        let author = &self.clients[&id].info;
+        let content = Content::Text(text.clone());
+        let message = match self.history.add(&kept, from_channel.as_deref(), author.identity, &author.nickname, content)
+        {
+            Ok(message) => message,
+            Err(e) => {
+                tracing::error!("couldn't keep a message: {e}");
+                return self.error(id, "the server couldn't keep your message; try again");
             }
         };
-        let author = self.clients[&id].subject();
-        let with_ids = recipients.iter().copied().filter(|r| self.clients[r].protocol >= EDITS_VERSION).collect();
-        let message = self.messages.remember(Sent { author, scope, recipients: with_ids });
-        let said = encode(&S2C::Said { id: message, from: id, target, channel, text: text.clone() });
-        let mut plain = None;
-        for client in recipients.iter().map(|r| &self.clients[r]) {
-            let frame = if client.protocol >= EDITS_VERSION {
-                said.clone()
-            } else {
-                plain
-                    .get_or_insert_with(|| encode(&S2C::Text { from: id, target, channel, text: text.clone() }))
-                    .clone()
-            };
-            deliver(&mut self.dead, client, frame);
+        let said = encode(&S2C::Said { from: id, target, channel, message });
+        for client in recipients {
+            deliver(&mut self.dead, &self.clients[&client], said.clone());
         }
     }
 
-    fn edit_text(&mut self, id: ClientId, message: MessageId, text: String) {
-        if text.trim().is_empty() {
-            return self.error(id, "a message can't be empty: delete it instead");
-        }
-        if text.chars().count() > MAX_TEXT_LEN {
+    fn sealed(&mut self, id: ClientId, to: ClientId, sealed: Vec<u8>) {
+        if sealed.len() > MAX_SEALED_LEN {
             return self.error(id, "message is too long");
         }
-        let Some(sent) = self.messages.get(message, id) else { return self.error(id, MESSAGE_GONE) };
-        let (author, scope, recipients) = (sent.author, sent.scope, sent.recipients.clone());
-        if let Some(why) = self.post_refusal(id, author, scope, Change::Edit) {
+        if !self.may(id, Perm::SendMessages, Scope::Server) {
+            return self.error(id, "you can't send messages here");
+        }
+        if !self.clients.get_mut(&id).expect("exists").text_bucket.take() {
+            return self.error(id, "you are sending messages too fast");
+        }
+        if let Some(why) = self.unreachable(id, to) {
+            return self.error(id, &why);
+        }
+        let (author, peer) = (&self.clients[&id].info, self.clients[&to].info.identity);
+        let (channel, kept) = (author.channel, Kept::private(author.identity, peer));
+        let message = match self.history.add(&kept, None, author.identity, &author.nickname, Content::Sealed(sealed)) {
+            Ok(message) => message,
+            Err(e) => {
+                tracing::error!("couldn't keep a private message: {e}");
+                return self.error(id, "the server couldn't keep your message; try again");
+            }
+        };
+        let frame = encode(&S2C::Said { from: id, target: TextTarget::Client(to), channel, message });
+        for client in [to, id] {
+            deliver(&mut self.dead, &self.clients[&client], frame.clone());
+        }
+    }
+
+    /// A kept message, if `id` may read it.
+    fn readable(&mut self, id: ClientId, message: MessageId) -> Option<Stored> {
+        match self.history.get(message) {
+            Ok(Some(stored)) if self.reads(&self.clients[&id], &stored) => return Some(stored),
+            Ok(_) => self.error(id, MESSAGE_GONE),
+            Err(e) => {
+                tracing::error!("couldn't read message {message}: {e}");
+                self.error(id, NOT_KEPT);
+            }
+        }
+        None
+    }
+
+    fn reads(&self, client: &Client, stored: &Stored) -> bool {
+        match &stored.kept {
+            Kept::Server => {
+                let from = stored.from_channel.as_deref().and_then(|key| self.channel_by_key(key));
+                from.is_none_or(|channel| client.last_sent_permissions.may_in(channel, Perm::View))
+            }
+            Kept::Channel(key) => self.channel_by_key(key) == Some(client.info.channel),
+            Kept::Private(a, b) => [a, b].contains(&&client.info.identity),
+        }
+    }
+
+    /// Who hears of changes to a kept message: everyone who can read it now.
+    fn readers(&self, stored: &Stored) -> Vec<ClientId> {
+        self.clients.values().filter(|c| self.reads(c, stored)).map(|c| c.info.id).collect()
+    }
+
+    fn edit_text(&mut self, id: ClientId, message: MessageId, content: Content) {
+        let Some(stored) = self.readable(id, message) else { return };
+        let private = matches!(stored.kept, Kept::Private(..));
+        match &content {
+            Content::Sealed(sealed) if private && sealed.len() > MAX_SEALED_LEN => {
+                return self.error(id, "message is too long");
+            }
+            Content::Sealed(_) if private => {}
+            Content::Text(text) if !private && text.trim().is_empty() => {
+                return self.error(id, "a message can't be empty: delete it instead");
+            }
+            Content::Text(text) if !private && text.chars().count() > MAX_TEXT_LEN => {
+                return self.error(id, "message is too long");
+            }
+            Content::Text(_) if !private => {}
+            _ => return self.error(id, "private messages are sealed, and only they are"),
+        }
+        if let Some(why) = self.post_refusal(id, &stored, Change::Edit) {
             return self.error(id, &why);
         }
         if !self.takes_text(id) {
             return;
         }
         let me = &self.clients[&id].info;
-        let by = (me.identity != author.identity).then(|| me.nickname.clone());
-        self.broadcast(&S2C::TextEdited { id: message, text, by }, |c| recipients.contains(&c.info.id));
+        let by = (me.identity != stored.author).then(|| me.nickname.clone());
+        let edited = by.clone().map_or(Edited::ByAuthor, Edited::By);
+        if let Err(e) = self.history.edit(message, &content, &edited) {
+            tracing::error!("couldn't edit message {message}: {e}");
+            return self.error(id, NOT_KEPT);
+        }
+        let readers = self.readers(&stored);
+        self.broadcast(&S2C::TextEdited { id: message, content, by }, |c| readers.contains(&c.info.id));
     }
 
     fn delete_text(&mut self, id: ClientId, message: MessageId) {
-        let Some(sent) = self.messages.get(message, id) else { return self.error(id, MESSAGE_GONE) };
-        let (author, scope, recipients) = (sent.author, sent.scope, sent.recipients.clone());
-        if let Some(why) = self.post_refusal(id, author, scope, Change::Delete) {
+        let Some(stored) = self.readable(id, message) else { return };
+        if let Some(why) = self.post_refusal(id, &stored, Change::Delete) {
             return self.error(id, &why);
         }
         if !self.takes_text(id) {
             return;
         }
-        self.messages.forget(message);
-        self.broadcast(&S2C::TextDeleted { id: message }, |c| recipients.contains(&c.info.id));
+        if let Err(e) = self.history.delete(message) {
+            tracing::error!("couldn't delete message {message}: {e}");
+            return self.error(id, NOT_KEPT);
+        }
+        let readers = self.readers(&stored);
+        self.broadcast(&S2C::TextDeleted { id: message }, |c| readers.contains(&c.info.id));
+    }
+
+    fn history(&mut self, id: ClientId, chat: Chat, before: Option<MessageId>) {
+        let client = self.clients.get_mut(&id).expect("exists");
+        if !client.history_bucket.take() {
+            return self.error(id, "you are loading chat history too fast");
+        }
+        let kept = match chat {
+            Chat::Server => Kept::Server,
+            Chat::Channel(channel) if channel == client.info.channel => {
+                let Some(key) = self.channels.file_key(channel) else { return };
+                Kept::Channel(key.to_owned())
+            }
+            Chat::Channel(_) => return self.error(id, "you can only read the chat of the channel you are in"),
+            Chat::Private(peer) => Kept::private(client.info.identity, peer),
+        };
+        let client = &self.clients[&id];
+        let page = self.history.page(&kept, before, |from| {
+            let channel = from.and_then(|key| self.channel_by_key(key));
+            channel.is_none_or(|channel| client.last_sent_permissions.may_in(channel, Perm::View))
+        });
+        match page {
+            Ok((messages, more)) => self.send(id, &S2C::History { chat, before, messages, more }),
+            Err(e) => {
+                tracing::error!("couldn't read chat history: {e}");
+                self.error(id, "the server couldn't read the chat history");
+            }
+        }
+    }
+
+    /// Why `id` may not change this kept message, if they may not.
+    fn post_refusal(&self, id: ClientId, stored: &Stored, change: Change) -> Option<String> {
+        let scope = match &stored.kept {
+            Kept::Server => Some(Scope::Server),
+            Kept::Channel(key) => match self.channel_by_key(key) {
+                Some(channel) => Some(Scope::Channel(channel)),
+                None => return Some(MESSAGE_GONE.to_owned()),
+            },
+            Kept::Private(..) => None,
+        };
+        self.change_refusal(id, Subject { client: NO_CONNECTION, identity: stored.author }, scope, change)
     }
 
     /// Why `id` may not change what `author` posted in `scope`, or privately
     /// with `None`, if they may not.
-    fn post_refusal(&self, id: ClientId, author: Subject, scope: Option<Scope>, change: Change) -> Option<String> {
+    fn change_refusal(&self, id: ClientId, author: Subject, scope: Option<Scope>, change: Change) -> Option<String> {
         let verb = match change {
             Change::Edit => "edit",
             Change::Delete => "delete",
@@ -1720,8 +1849,7 @@ fn deliver(dead: &mut Vec<ClientId>, client: &Client, frame: Frame) {
 }
 
 fn hears_of_file_changes(client: &Client, channel: ChannelId) -> bool {
-    client.protocol >= EDITS_VERSION
-        && client.file_session.as_ref().is_some_and(|s| s.access.0.binary_search(&channel).is_ok())
+    client.file_session.as_ref().is_some_and(|s| s.access.0.binary_search(&channel).is_ok())
 }
 
 fn channels_named(msg: &C2S) -> impl Iterator<Item = ChannelId> {

@@ -231,8 +231,13 @@ impl Drop for DataDir {
     }
 }
 
+/// Where [`data_dir`] and [`start_owned`] keep `test`'s files.
+pub(crate) fn data_path(test: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("t7-e2e-{test}-{}", std::process::id()))
+}
+
 pub(crate) fn data_dir(test: &str) -> DataDir {
-    let dir = std::env::temp_dir().join(format!("t7-e2e-{test}-{}", std::process::id()));
+    let dir = data_path(test);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     DataDir(dir)

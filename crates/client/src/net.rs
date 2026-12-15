@@ -103,6 +103,9 @@ pub struct Net {
     session: SessionId,
     viewer: Arc<Mutex<Viewer>>,
     sent: Arc<Mutex<VideoSent>>,
+    /// What the app sent, for tests to read.
+    #[cfg(test)]
+    pub said: Mutex<Vec<C2S>>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -132,7 +135,15 @@ impl Net {
                 rt.block_on(command_loop(cmd_rx, Events { tx: ev_tx, ctx }, playback, net_viewer, net_sent));
             })
             .expect("failed to spawn network thread");
-        Self { tx, rx, session: 0, viewer, sent }
+        Self {
+            tx,
+            rx,
+            session: 0,
+            viewer,
+            sent,
+            #[cfg(test)]
+            said: Mutex::default(),
+        }
     }
 
     /// Starts a new connection and returns its session id. `pinned` is the
@@ -151,6 +162,8 @@ impl Net {
     }
 
     pub fn send(&self, msg: C2S) {
+        #[cfg(test)]
+        self.said.lock().unwrap().push(msg.clone());
         let _ = self.tx.send(Command::Send(msg));
     }
 

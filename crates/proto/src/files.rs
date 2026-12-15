@@ -1,11 +1,10 @@
-//! Protocol 10 attachment metadata and messages. File bytes travel on a
+//! Attachment metadata and messages. File bytes travel on a
 //! separate TLS connection from chat and are never sent in a control event.
 
 use serde::{Deserialize, Serialize};
 
 use crate::{ChannelId, Identity};
 
-pub const VERSION: u16 = 10;
 pub const CHUNK_BYTES: usize = 128 * 1024;
 pub const GB: u64 = 1_000_000_000;
 pub const DEFAULT_LIMIT: u64 = 4 * GB;

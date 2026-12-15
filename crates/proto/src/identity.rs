@@ -8,10 +8,13 @@
 use std::fmt;
 use std::str::FromStr;
 
+use chacha20poly1305::aead::{AeadInOut, KeyInit};
+use chacha20poly1305::{Key, Tag, XChaCha20Poly1305, XNonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::de::{self, SeqAccess, Visitor};
 use serde::ser::SerializeTuple;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use sha2::{Digest, Sha256};
 
 use crate::update::{from_hex, to_hex};
 
@@ -99,6 +102,74 @@ impl IdentityKey {
     pub fn prove(&self, exporter: &[u8; 32]) -> IdentityProof {
         IdentityProof { public_key: self.identity().0, signature: self.0.sign(exporter).to_bytes() }
     }
+
+    /// The key this identity shares with `peer` for their private messages,
+    /// unless `peer` isn't a usable key.
+    ///
+    /// X25519 between the two identities' ed25519 keys, as age does for SSH
+    /// keys: both people get the same key without sending anything, and the
+    /// server, which knows only the public halves, can't. There is no forward
+    /// secrecy: whoever later learns either secret can read every message.
+    pub fn pair_key(&self, peer: Identity) -> Option<PairKey> {
+        let public = VerifyingKey::from_bytes(&peer.0).ok().filter(|key| !key.is_weak())?;
+        let shared = public.to_montgomery().mul_clamped(self.0.to_scalar_bytes()).to_bytes();
+        if shared == [0; 32] {
+            return None;
+        }
+        let me = self.identity();
+        let (low, high) = if me < peer { (me, peer) } else { (peer, me) };
+        let key: [u8; 32] = Sha256::new()
+            .chain_update(PAIR_KEY_CONTEXT)
+            .chain_update(low.0)
+            .chain_update(high.0)
+            .chain_update(shared)
+            .finalize()
+            .into();
+        Some(PairKey(XChaCha20Poly1305::new(&Key::from(key))))
+    }
+}
+
+const PAIR_KEY_CONTEXT: &[u8] = b"t7 private messages v1";
+const SEALED_VERSION: u8 = 1;
+const NONCE_LEN: usize = 24;
+const TAG_LEN: usize = 16;
+/// How many bytes sealing adds to a message.
+pub const SEAL_OVERHEAD: usize = 1 + NONCE_LEN + TAG_LEN;
+
+/// Seals and opens two people's private messages: see [`IdentityKey::pair_key`].
+pub struct PairKey(XChaCha20Poly1305);
+
+impl PairKey {
+    /// `text` sealed so only the pair can read it, as written by `author`.
+    /// `nonce` must be random: never seal twice with one.
+    pub fn seal(&self, author: Identity, text: &str, nonce: [u8; NONCE_LEN]) -> Vec<u8> {
+        let mut sealed = Vec::with_capacity(SEAL_OVERHEAD + text.len());
+        sealed.push(SEALED_VERSION);
+        sealed.extend_from_slice(&nonce);
+        sealed.extend_from_slice(text.as_bytes());
+        let body = &mut sealed[1 + NONCE_LEN..];
+        let tag = self
+            .0
+            .encrypt_inout_detached(&XNonce::from(nonce), &author.0, body.into())
+            .expect("a message is far below the AEAD length limit");
+        sealed.extend_from_slice(&tag);
+        sealed
+    }
+
+    /// What `author` wrote, if this pair sealed it as theirs.
+    pub fn open(&self, author: Identity, sealed: &[u8]) -> Option<String> {
+        let (&version, rest) = sealed.split_first()?;
+        if version != SEALED_VERSION || rest.len() < NONCE_LEN + TAG_LEN {
+            return None;
+        }
+        let (nonce, rest) = rest.split_at(NONCE_LEN);
+        let (body, tag) = rest.split_at(rest.len() - TAG_LEN);
+        let mut body = body.to_vec();
+        let nonce = XNonce::try_from(nonce).ok()?;
+        let tag = Tag::try_from(tag).ok()?;
+        self.0.decrypt_inout_detached(&nonce, &author.0, body.as_mut_slice().into(), &tag).ok()?;
+        String::from_utf8(body).ok()
+    }
 }
 
 /// Never prints the secret.
@@ -171,6 +242,28 @@ mod tests {
         let wire = postcard::to_stdvec(&proof).unwrap();
         assert_eq!(wire.len(), 96);
         assert_eq!(postcard::from_bytes::<IdentityProof>(&wire).unwrap(), proof);
+    }
+
+    #[test]
+    fn a_pair_shares_a_key_that_reads_only_its_own_messages() {
+        let (alice, bob, eve) =
+            (IdentityKey::from_seed([1; 32]), IdentityKey::from_seed([2; 32]), IdentityKey::from_seed([3; 32]));
+        let (a, b) = (alice.identity(), bob.identity());
+        let sealed = alice.pair_key(b).unwrap().seal(a, "meet at nine", [9; 24]);
+        assert_eq!(bob.pair_key(a).unwrap().open(a, &sealed).as_deref(), Some("meet at nine"));
+        assert_eq!(
+            alice.pair_key(b).unwrap().open(a, &sealed).as_deref(),
+            Some("meet at nine"),
+            "its author reads it too"
+        );
+        assert!(!sealed.windows(4).any(|w| w == b"meet"), "the text doesn't show");
+        assert_eq!(bob.pair_key(a).unwrap().open(b, &sealed), None, "nobody can pass it off as the other's");
+        assert_eq!(eve.pair_key(a).unwrap().open(a, &sealed), None, "a third person can't read it");
+        let mut tampered = sealed.clone();
+        tampered[30] ^= 1;
+        assert_eq!(bob.pair_key(a).unwrap().open(a, &tampered), None);
+        assert_eq!(sealed.len(), "meet at nine".len() + SEAL_OVERHEAD);
+        assert!(alice.pair_key(Identity([0; 32])).is_none(), "a weak key shares nothing");
     }
 
     #[test]
