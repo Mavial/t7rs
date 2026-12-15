@@ -7,6 +7,8 @@ mod conn;
 #[cfg(test)]
 mod drop_parity;
 mod files;
+#[cfg(test)]
+mod readme;
 mod roles;
 mod state;
 

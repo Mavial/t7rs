@@ -1,6 +1,5 @@
 // The T7 mark as data, shared by the client (`brand.rs`) and `build.rs`,
 // which `include!` it. Plain std only: build.rs compiles it on its own.
-// Keep in sync with assets/icon.svg.
 
 pub enum Shape {
     Rect { x: u8, y: u8, w: u8, h: u8, radius: u8, rgb: u32 },

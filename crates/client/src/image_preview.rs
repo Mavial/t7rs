@@ -12,7 +12,7 @@ use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver
 use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
 pub const MAX_ENCODED: u64 = 8 * 1024 * 1024;
-const MAX_DIMENSION: u32 = 4096;
+pub const MAX_DIMENSION: u32 = 4096;
 const MAX_DECODED: u64 = 64 * 1024 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ImageSize {

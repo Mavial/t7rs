@@ -26,7 +26,7 @@ const MANIFEST_URL: &str = "https://github.com/Mavial/t7rs/releases/latest/downl
 /// Release signing key (the secret half is a GitHub Actions secret).
 const PUBLIC_KEY: &str = "d293f0fe813036683dd8b909c9577906c5b5545cfd0d41f1bf3cdc2a4edc2d24";
 const FIRST_CHECK: Duration = Duration::from_secs(5);
-const CHECK_EVERY: Duration = Duration::from_hours(6);
+pub const CHECK_EVERY: Duration = Duration::from_hours(6);
 const MAX_MANIFEST: u64 = 64 * 1024;
 const MAX_BUILD: u64 = 200 * 1024 * 1024;
 

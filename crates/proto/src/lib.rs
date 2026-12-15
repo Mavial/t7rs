@@ -20,8 +20,7 @@ pub mod tls;
 pub mod update;
 pub mod voice;
 
-/// This build's protocol. New messages are only ever appended to the enums
-/// below, so older clients keep working for everything they know about.
+/// This build's protocol.
 pub const PROTOCOL_VERSION: u16 = 10;
 /// Oldest client protocol a server still accepts.
 pub const MIN_PROTOCOL_VERSION: u16 = 7;

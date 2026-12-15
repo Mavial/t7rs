@@ -14,6 +14,8 @@ mod image_preview;
 mod net;
 mod preview;
 mod ptt;
+#[cfg(test)]
+mod readme;
 mod resample;
 mod screen;
 mod settings;
