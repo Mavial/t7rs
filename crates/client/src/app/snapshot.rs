@@ -367,6 +367,14 @@ const SCENES: &[Scene] = &[
         ];
         app
     }),
+    ("70-settings-set-aside", (1100, 720), |ctx| {
+        let settings = Settings { nickname: "Santi".into(), ..Default::default() };
+        let mut app = App::new(ctx, settings, None, Arc::new(|| {}));
+        let notice = "T7 couldn't read its settings and started fresh. The old file is settings.toml.broken. \
+                      Your identity was kept.";
+        app.tell(notice.into());
+        app
+    }),
     ("61-edit-message", (1100, 720), |ctx| {
         let mut app = connected(ctx);
         let text = "two minutes, grabbing a drink".into();

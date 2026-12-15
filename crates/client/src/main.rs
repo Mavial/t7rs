@@ -32,10 +32,16 @@ fn main() {
 
     // Separate settings per profile, e.g. to run two clients on one machine.
     let profile = std::env::var("T7_PROFILE").ok().filter(|p| !p.trim().is_empty());
-    let (store, settings) = settings::Store::open(profile.as_deref().map(str::trim));
+    let (store, settings, notice) = settings::Store::open(profile.as_deref().map(str::trim));
     let launch = parse_args();
 
-    let result = shell::run(egui::Context::default(), store, |ctx, wake| app::App::new(ctx, settings, launch, wake));
+    let result = shell::run(egui::Context::default(), store, |ctx, wake| {
+        let mut app = app::App::new(ctx, settings, launch, wake);
+        if let Some(notice) = notice {
+            app.tell(notice);
+        }
+        app
+    });
     if let Err(e) = result {
         tracing::error!("{e}");
         std::process::exit(1);

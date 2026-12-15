@@ -87,6 +87,8 @@ pub struct App {
     form: Option<ConnectForm>,
     /// Shown on the empty state / connect dialog after a failed attempt.
     last_error: Option<String>,
+    /// Something to know before connecting, shown until you do.
+    notice: Option<String>,
     voice: Voice,
     settings_dialog: Option<SettingsDialog>,
     poke_form: Option<PokeForm>,
@@ -146,6 +148,7 @@ impl App {
             focus_input: false,
             form: None,
             last_error: None,
+            notice: None,
             voice,
             settings_dialog: None,
             poke_form: None,
@@ -370,6 +373,11 @@ impl App {
             Some(v) => format!("{} — T7", v.info.name),
             None => "T7".to_owned(),
         }
+    }
+
+    /// Shows `notice` where the person picks a server, until they connect.
+    pub fn tell(&mut self, notice: String) {
+        self.notice = Some(notice);
     }
 
     pub fn settings(&self) -> &Settings {

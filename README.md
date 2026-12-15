@@ -189,7 +189,9 @@ permissions of the roles below it.
   be replayed on another connection or server. Roles, bans, mutes and
   moderator rights follow the key, not the nickname. Copy `identity_key` to be
   the same person on another computer. Without it, you are someone new, and
-  you can't read your old private messages.
+  you can't read your old private messages. Only your user account can read
+  `settings.toml`. If T7 can't read the file, it renames it to
+  `settings.toml.broken` and starts fresh, keeping your identity if it can.
 
 ## Server configuration
 
