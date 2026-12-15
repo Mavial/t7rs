@@ -4,6 +4,8 @@ mod bans;
 mod channels;
 pub mod config;
 mod conn;
+#[cfg(test)]
+mod drop_parity;
 mod files;
 mod roles;
 mod state;

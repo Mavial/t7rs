@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 
+use t7_proto::perms::Perm;
 use t7_proto::{ChannelId, ChannelInfo, ChannelKind, MAX_CHANNEL_DEPTH};
 
 /// Which part of the hovered row the pointer is over.
@@ -42,6 +43,7 @@ pub enum Refusal {
     IntoItself,
     PermanentUnderTemporary,
     TooDeep,
+    HidesDefault,
     NameTaken,
 }
 
@@ -52,6 +54,7 @@ impl Refusal {
             Refusal::IntoItself => "A channel can't go inside itself".into(),
             Refusal::PermanentUnderTemporary => "Permanent channels can't go inside a temporary one".into(),
             Refusal::TooDeep => format!("Channels nest at most {MAX_CHANNEL_DEPTH} levels deep"),
+            Refusal::HidesDefault => "Everyone must be able to see the default channel".into(),
             Refusal::NameTaken => "A channel with that name is already there".into(),
         }
     }
@@ -102,6 +105,10 @@ pub fn drop_target(
         if depth(channels, p) + height(channels, dragged) > MAX_CHANNEL_DEPTH {
             return Outcome::NotAllowed(Refusal::TooDeep);
         }
+        let holds_default = channels.values().any(|c| c.default && is_within(channels, c.id, dragged));
+        if holds_default && known_to_hide_from_some_role(channels, p) {
+            return Outcome::NotAllowed(Refusal::HidesDefault);
+        }
     }
     if parent == moving.parent {
         let current = siblings_now(channels, dragged);
@@ -142,6 +149,17 @@ fn is_within(channels: &HashMap<ChannelId, ChannelInfo>, id: ChannelId, ancestor
     false
 }
 
+fn known_to_hide_from_some_role(channels: &HashMap<ChannelId, ChannelInfo>, id: ChannelId) -> bool {
+    let mut cur = channels.get(&id);
+    while let Some(c) = cur {
+        if c.overrides.iter().any(|o| o.deny().has(Perm::View)) {
+            return true;
+        }
+        cur = c.parent.and_then(|p| channels.get(&p));
+    }
+    false
+}
+
 /// Top level is depth 1.
 fn depth(channels: &HashMap<ChannelId, ChannelInfo>, id: ChannelId) -> usize {
     let mut depth = 1;
@@ -161,6 +179,7 @@ fn height(channels: &HashMap<ChannelId, ChannelInfo>, id: ChannelId) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use t7_proto::perms::{Override, Perms, RoleId};
 
     fn ch(id: ChannelId, parent: Option<ChannelId>, order: u32, name: &str) -> ChannelInfo {
         ChannelInfo {
@@ -261,6 +280,17 @@ mod tests {
         let mut t = tree();
         t.insert(7, ch(7, Some(2), 1, "afk"));
         assert_eq!(drop_target(&t, 5, 2, Zone::Into), Outcome::NotAllowed(Refusal::NameTaken));
+    }
+
+    #[test]
+    fn refuses_hiding_the_default_channel() {
+        let mut t = tree();
+        t.get_mut(&1).unwrap().default = true;
+        let hidden = Override::denying(RoleId::EVERYONE, Perms::of(&[Perm::View]));
+        t.get_mut(&2).unwrap().overrides.push(hidden);
+        assert_eq!(drop_target(&t, 1, 2, Zone::Into), Outcome::NotAllowed(Refusal::HidesDefault));
+        assert_eq!(drop_target(&t, 1, 4, Zone::Before), Outcome::NotAllowed(Refusal::HidesDefault));
+        assert_eq!(drop_target(&t, 5, 2, Zone::Into), to(Some(2), 1));
     }
 
     #[test]
