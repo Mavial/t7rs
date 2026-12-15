@@ -1,9 +1,17 @@
 //! Postcard sends an enum variant as its index, so a peer on an older
 //! protocol reads a reordered, removed or inserted variant as a different
-//! message. Every enum on the wire may only grow at the end.
+//! message. Every enum on the wire may only grow at the end. Clients older
+//! than `MIN_PROTOCOL_VERSION` only need `Hello`, `Rejected` and
+//! `UpdateRequired` to keep their place and shape, so they can still be told
+//! to update.
 
 use serde::de::{self, Deserialize, Deserializer, Visitor};
-use t7_proto::{C2S, ChannelKind, LeaveReason, PasswordChange, S2C, Speech, TextTarget, files, perms};
+use t7_proto::identity::IdentityKey;
+use t7_proto::perms::Perm;
+use t7_proto::{
+    C2S, ChannelKind, Chat, Content, Edited, LeaveReason, PasswordChange, S2C, Speech, TextTarget, files,
+    hello_protocol, perms,
+};
 
 #[test]
 fn wire_enums_only_grow_at_the_end() {
@@ -31,21 +39,24 @@ fn wire_enums_only_grow_at_the_end() {
         "ServerMute",
         "MoveMember",
         "SetSharing",
-        "WatchOnly",
         "NeedKeyframe",
         "Watch",
         "Preview",
         "Files",
         "FileHello",
+        "EditText",
+        "DeleteText",
+        "SendSealed",
+        "History",
     ]);
     check::<S2C>(&[
         "Welcome",
         "Rejected",
+        "UpdateRequired",
         "ClientJoined",
         "ClientLeft",
         "ClientMoved",
         "ClientStatus",
-        "Text",
         "Error",
         "Pong",
         "Poked",
@@ -61,18 +72,61 @@ fn wire_enums_only_grow_at_the_end() {
         "ClientSharing",
         "SendKeyframe",
         "Files",
+        "Said",
+        "TextEdited",
+        "TextDeleted",
+        "History",
     ]);
     check::<ChannelKind>(&["voice", "category", "lobby"]);
     check::<PasswordChange>(&["Keep", "Remove", "Set"]);
     check::<Speech>(&["Allowed", "NotHere", "ServerMuted"]);
     check::<TextTarget>(&["Server", "Channel", "Client"]);
+    check::<Content>(&["Text", "Sealed"]);
+    check::<Chat>(&["Server", "Channel", "Private"]);
+    check::<Edited>(&["Never", "ByAuthor", "By"]);
     check::<LeaveReason>(&["Disconnected", "TimedOut", "Kicked"]);
     check::<perms::RoleChange>(&["Create", "Rename", "SetPermissions", "Move", "Delete", "Assign"]);
-    check::<files::Command>(&["Subscribe", "List", "SetLimit"]);
-    check::<files::Event>(&["Ready", "Limit", "Access", "Page", "Posted", "Error"]);
+    check::<files::Command>(&["Subscribe", "List", "SetLimit", "Edit", "Delete"]);
+    check::<files::Event>(&["Ready", "Limit", "Access", "Page", "Posted", "Error", "Edited", "Deleted"]);
     check::<files::Request>(&["Upload", "Download"]);
     check::<files::Upload>(&["Chunk", "Finish"]);
     check::<files::Reply>(&["Ready", "Chunk", "Done", "Error", "Finalizing"]);
+}
+
+/// Any server reads the protocol from any client's Hello, and any client
+/// reads its refusal.
+#[test]
+fn refusals_reach_every_protocol() {
+    let identity = IdentityKey::from_seed([1; 32]).prove(&[0; 32]);
+    let hello = C2S::Hello { protocol: 300, nickname: "a".into(), password: None, identity };
+    assert_eq!(hello_protocol(&postcard::to_stdvec(&hello).unwrap()), Some(300));
+    assert_eq!(hello_protocol(&postcard::to_stdvec(&C2S::Ping { nonce: 0 }).unwrap()), None);
+    // Variant index, then the fields: what every released client decodes.
+    assert_eq!(postcard::to_stdvec(&S2C::Rejected { reason: "r".into() }).unwrap(), [1, 1, b'r']);
+    assert_eq!(postcard::to_stdvec(&S2C::UpdateRequired { min_protocol: 300 }).unwrap(), [2, 0xac, 0x02]);
+}
+
+/// Permissions travel as one bit each, numbered by their place in `Perm`.
+#[test]
+fn permissions_only_grow_at_the_end() {
+    let keys: Vec<_> = Perm::ALL.into_iter().map(Perm::key).collect();
+    let released = [
+        "view",
+        "join",
+        "speak",
+        "send_messages",
+        "bypass",
+        "create_temporary",
+        "manage_channels",
+        "manage_permissions",
+        "move_members",
+        "mute_members",
+        "kick",
+        "ban",
+        "manage_roles",
+        "manage_messages",
+    ];
+    assert!(keys.starts_with(&released), "a released permission moved: {keys:?}");
 }
 
 fn check<T: for<'de> Deserialize<'de>>(released: &[&str]) {

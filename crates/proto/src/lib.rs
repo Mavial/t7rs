@@ -21,9 +21,12 @@ pub mod update;
 pub mod voice;
 
 /// This build's protocol.
-pub const PROTOCOL_VERSION: u16 = 10;
+pub const PROTOCOL_VERSION: u16 = 11;
 /// Oldest client protocol a server still accepts.
-pub const MIN_PROTOCOL_VERSION: u16 = 7;
+pub const MIN_PROTOCOL_VERSION: u16 = 11;
+/// Oldest protocol that understands [`S2C::UpdateRequired`]. Older clients
+/// are told to update in words instead.
+pub const UPDATE_REQUIRED_SINCE: u16 = 11;
 /// Default port of a T7 server (TCP for control, UDP for voice).
 pub const DEFAULT_PORT: u16 = 9988;
 /// Upper bound for a single frame. Protects both sides from memory abuse.
@@ -31,6 +34,8 @@ pub const MAX_FRAME_LEN: usize = 256 * 1024;
 
 pub const MAX_NICKNAME_LEN: usize = 32;
 pub const MAX_TEXT_LEN: usize = 2000;
+/// A sealed private message: [`MAX_TEXT_LEN`] characters of up to 4 bytes, sealed.
+pub const MAX_SEALED_LEN: usize = MAX_TEXT_LEN * 4 + identity::SEAL_OVERHEAD;
 pub const MAX_POKE_LEN: usize = 100;
 /// For kick and ban reasons.
 pub const MAX_REASON_LEN: usize = 100;
@@ -57,6 +62,8 @@ pub const IDLE_TIMEOUT_SECS: u64 = 30;
 pub type ClientId = u32;
 pub type ChannelId = u32;
 pub type BanId = u32;
+/// Numbers the messages a server keeps. Never reused.
+pub type MessageId = u64;
 
 pub use identity::{Identity, IdentityProof};
 
@@ -180,6 +187,46 @@ pub struct BanInfo {
     pub expires_unix: Option<u64>,
 }
 
+/// What a message says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Content {
+    Text(String),
+    /// A private message only its two people can read: see
+    /// [`identity::IdentityKey::pair_key`].
+    Sealed(Vec<u8>),
+}
+
+/// A conversation, as the person reading it names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Chat {
+    Server,
+    /// The chat of the channel you are in.
+    Channel(ChannelId),
+    /// Your private messages with this person.
+    Private(Identity),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Edited {
+    Never,
+    ByAuthor,
+    /// By someone who manages messages: their nickname.
+    By(String),
+}
+
+/// A message the server keeps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Message {
+    pub id: MessageId,
+    pub author: Identity,
+    /// The author's nickname when they sent it.
+    pub nickname: String,
+    /// When the server got it, in milliseconds since the Unix epoch.
+    pub sent_ms: u64,
+    pub content: Content,
+    pub edited: Edited,
+}
+
 /// Where a text message goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TextTarget {
@@ -201,7 +248,8 @@ pub enum LeaveReason {
 /// Client → server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum C2S {
-    /// Must be the first message on a new connection.
+    /// Must be the first message on a new connection. `protocol` stays
+    /// first, so a server of any protocol can read it ([`hello_protocol`]).
     Hello {
         protocol: u16,
         nickname: String,
@@ -307,15 +355,12 @@ pub enum C2S {
     /// Starts or stops sharing your screen. Starting needs Speak where you
     /// are. Moving to another channel stops it.
     SetSharing(bool),
-    /// Protocol 7 clients: watch only this screen, or none. Newer clients
-    /// send [`C2S::Watch`].
-    WatchOnly(Option<ClientId>),
     /// Video from `from` can't be decoded until its next keyframe.
     NeedKeyframe {
         from: ClientId,
     },
     /// Starts or stops watching one of those sharing in your channel, up to
-    /// [`MAX_WATCHED`] at once (protocol 8). The server forwards their video
+    /// [`MAX_WATCHED`] at once. The server forwards their video
     /// to you until either of you moves or they stop.
     Watch {
         sharer: ClientId,
@@ -335,6 +380,31 @@ pub enum C2S {
         key: files::SessionKey,
         identity: IdentityProof,
         request: files::Request,
+    },
+    /// Changes a kept message, for everyone who can read it. You may change
+    /// yours where you may send messages. Where you may manage messages, you
+    /// may also change those of people whose role is below yours, except
+    /// private ones. A private message's content is sealed, others' text.
+    EditText {
+        id: MessageId,
+        content: Content,
+    },
+    /// Removes a kept message, for everyone who can read it. You may always
+    /// remove yours; others' as for [`C2S::EditText`].
+    DeleteText {
+        id: MessageId,
+    },
+    /// A private message, sealed for you and `to`. [`C2S::SendText`] goes
+    /// to the server or a channel, never to one person.
+    SendSealed {
+        to: ClientId,
+        sealed: Vec<u8>,
+    },
+    /// Asks for the newest messages of `chat` sent before `before`, or the
+    /// newest of all; answered with [`S2C::History`].
+    History {
+        chat: Chat,
+        before: Option<MessageId>,
     },
 }
 
@@ -357,6 +427,11 @@ pub enum S2C {
     Rejected {
         reason: String,
     },
+    /// Handshake refused because the client's protocol is below
+    /// `min_protocol`; the server closes the connection afterwards.
+    UpdateRequired {
+        min_protocol: u16,
+    },
     ClientJoined(ClientInfo),
     ClientLeft {
         id: ClientId,
@@ -369,14 +444,6 @@ pub enum S2C {
     ClientStatus {
         id: ClientId,
         status: ClientStatus,
-    },
-    Text {
-        from: ClientId,
-        /// `Channel` text carries the channel it was sent in, so clients can
-        /// keep history straight even if they move channels quickly.
-        target: TextTarget,
-        channel: ChannelId,
-        text: String,
     },
     /// A non-fatal error caused by the last request (e.g. channel full).
     Error {
@@ -431,6 +498,31 @@ pub enum S2C {
     /// watching or lost frames.
     SendKeyframe,
     Files(files::Event),
+    /// A message the server kept. `Channel` text carries the channel it was
+    /// sent in, so clients keep history straight even if they move quickly.
+    Said {
+        from: ClientId,
+        target: TextTarget,
+        channel: ChannelId,
+        message: Message,
+    },
+    TextEdited {
+        id: MessageId,
+        content: Content,
+        /// Who changed it, unless its author did.
+        by: Option<String>,
+    },
+    TextDeleted {
+        id: MessageId,
+    },
+    /// Answers [`C2S::History`]: `chat`'s messages before `before`, oldest
+    /// first. `more` if older ones remain.
+    History {
+        chat: Chat,
+        before: Option<MessageId>,
+        messages: Vec<Message>,
+        more: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -468,6 +560,16 @@ pub fn encode_frame<T: Serialize>(msg: &T) -> Vec<u8> {
     let len = (buf.len() - 4) as u32;
     buf[..4].copy_from_slice(&len.to_le_bytes());
     buf
+}
+
+/// The protocol a `Hello` frame announces, or `None` for any other message.
+/// Reads only the protocol, so it works on a Hello from an older or newer
+/// protocol whose other fields this build can't decode.
+pub fn hello_protocol(frame: &[u8]) -> Option<u16> {
+    match postcard::take_from_bytes::<(u32, u16)>(frame) {
+        Ok(((0, protocol), _)) => Some(protocol),
+        _ => None,
+    }
 }
 
 /// Reads one frame and decodes it. `scratch` is reused between calls to

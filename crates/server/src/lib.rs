@@ -7,6 +7,7 @@ mod conn;
 #[cfg(test)]
 mod drop_parity;
 mod files;
+mod history;
 #[cfg(test)]
 mod readme;
 mod roles;
@@ -23,13 +24,15 @@ use tokio::sync::mpsc;
 use crate::bans::Bans;
 use crate::channels::Channels;
 use crate::config::Config;
+use crate::history::History;
 use crate::roles::RoleStore;
 use crate::state::{Event, Server};
 
 /// Accepts connections on `listener`, and voice on UDP at the same address, forever.
 ///
 /// `data_dir` holds `channels.toml` (the live channel tree), `bans.toml`,
-/// `roles.toml` and the TLS certificate. Without it, they last only this run.
+/// `roles.toml`, the TLS certificate, files and the chat history. Without it,
+/// they last only this run.
 pub async fn serve(listener: TcpListener, cfg: &Config, data_dir: Option<&Path>) -> std::io::Result<()> {
     let udp = Arc::new(UdpSocket::bind(listener.local_addr()?).await?);
     let channels_file = data_dir.map(|d| d.join("channels.toml"));
@@ -55,6 +58,8 @@ pub async fn serve(listener: TcpListener, cfg: &Config, data_dir: Option<&Path>)
     let roles = load_or_init_roles(cfg, data_dir)?;
     let file_store =
         files::Store::open(data_dir, cfg.max_file_size_bytes, channels.file_channels().map(|(key, _)| key).collect())?;
+    let history = History::open(data_dir, &channels.file_channels().map(|(key, _)| key).collect())
+        .map_err(|e| std::io::Error::other(format!("cannot open the chat history: {e}")))?;
     let (cert, key) = tls_certificate(data_dir)?;
     tracing::info!("TLS certificate fingerprint (SHA-256): {}", tls::Fingerprint::of(&cert));
     let acceptor = tls::acceptor(cert, key).map_err(|e| {
@@ -63,7 +68,8 @@ pub async fn serve(listener: TcpListener, cfg: &Config, data_dir: Option<&Path>)
         ))
     })?;
 
-    let server = Server::new(cfg, channels, bans, data_dir.map(Path::to_owned), roles, file_store, udp.clone());
+    let stores = state::Stores { channels, bans, roles, files: file_store, history };
+    let server = Server::new(cfg, stores, data_dir.map(Path::to_owned), udp.clone());
 
     let (core_tx, core_rx) = mpsc::channel(4096);
     tokio::spawn(server.run(core_rx));

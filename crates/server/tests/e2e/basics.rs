@@ -7,6 +7,7 @@ use t7_server::config::DEFAULT_CONFIG;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+use crate::editing::text;
 use crate::harness::{Got, HOME, TestClient, Voice, key, rejected, start};
 
 #[tokio::test]
@@ -27,7 +28,9 @@ async fn join_move_chat_leave() {
     // Channel chat reaches both (same default channel).
     a.send(C2S::SendText { target: TextTarget::Channel, text: "hi".into() }).await;
     for c in [&mut a, &mut b] {
-        assert!(matches!(c.recv().await, S2C::Text { from, ref text, .. } if from == a_id && text == "hi"));
+        assert!(
+            matches!(c.recv().await, S2C::Said { from, ref message, .. } if from == a_id && message.content == text("hi"))
+        );
     }
 
     // b moves away; channel chat no longer reaches b, but server chat does.
@@ -36,9 +39,11 @@ async fn join_move_chat_leave() {
         assert_eq!(c.recv().await, S2C::ClientMoved { id: b_id, channel: 4 });
     }
     a.send(C2S::SendText { target: TextTarget::Channel, text: "only me".into() }).await;
-    assert!(matches!(a.recv().await, S2C::Text { .. }));
+    assert!(matches!(a.recv().await, S2C::Said { .. }));
     a.send(C2S::SendText { target: TextTarget::Server, text: "all".into() }).await;
-    assert!(matches!(b.recv().await, S2C::Text { target: TextTarget::Server, ref text, .. } if text == "all"));
+    assert!(
+        matches!(b.recv().await, S2C::Said { target: TextTarget::Server, ref message, .. } if message.content == text("all"))
+    );
 
     // Ping/pong.
     b.send(C2S::Ping { nonce: 42 }).await;
@@ -46,7 +51,7 @@ async fn join_move_chat_leave() {
 
     // Leaving is broadcast.
     drop(b);
-    assert!(matches!(a.recv().await, S2C::Text { .. })); // own server message echo
+    assert!(matches!(a.recv().await, S2C::Said { .. })); // own server message echo
     assert!(matches!(a.recv().await, S2C::ClientLeft { id, .. } if id == b_id));
 }
 
@@ -186,6 +191,23 @@ async fn clients_without_tls_are_told_to_update() {
     // TLS clients on the same server are unaffected.
     let (_, welcome) = TestClient::connect(addr, "new", None).await;
     assert!(matches!(welcome, S2C::Welcome { .. }));
+}
+
+#[tokio::test]
+async fn hellos_from_other_protocols_are_refused_by_their_protocol() {
+    let addr = start(DEFAULT_CONFIG).await;
+    // Another protocol's Hello: the protocol first, then fields this one lacks.
+    #[derive(serde::Serialize)]
+    enum OtherC2S {
+        Hello { protocol: u16, features: Vec<String> },
+    }
+    for (protocol, says) in [(PROTOCOL_VERSION + 1, "this server needs an update"), (10, "please update your T7")] {
+        let mut client = TestClient::open(addr, HOME).await;
+        client.send_raw(&OtherC2S::Hello { protocol, features: vec!["voice".into()] }).await;
+        let reply = client.recv().await;
+        assert!(matches!(reply, S2C::Rejected { ref reason } if reason.contains(says)), "{reply:?}");
+        client.closed().await;
+    }
 }
 
 #[tokio::test]

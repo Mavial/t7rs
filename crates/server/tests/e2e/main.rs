@@ -2,8 +2,10 @@
 
 mod basics;
 mod channels;
+mod editing;
 mod files;
 mod harness;
+mod history;
 mod moderation;
 mod moving;
 mod ownership;

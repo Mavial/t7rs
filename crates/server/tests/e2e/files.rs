@@ -91,8 +91,6 @@ async fn round_trip_password_and_restart_after_channel_reorder() {
     assert_eq!(limit, files::DEFAULT_LIMIT);
     join(&mut sender, sender_id, studio, Some("open")).await;
 
-    let (mut legacy, hello) = TestClient::connect_as(addr, "older", None, 9).await;
-    join(&mut legacy, welcomed_id(&hello), studio, Some("open")).await;
     let bytes: Vec<_> = (0..CHUNK_BYTES + 17).map(|i| (i % 251) as u8).collect();
     let mut stream = open(addr, "sender", sender_id, ticket, upload(studio, "Replay.bin", bytes.len() as u64)).await;
     assert!(matches!(reply(&mut stream).await, Reply::Ready { size } if size == bytes.len() as u64));
@@ -101,7 +99,6 @@ async fn round_trip_password_and_restart_after_channel_reorder() {
     write_frame(&mut stream, &Upload::Chunk(bytes[CHUNK_BYTES..].to_vec())).await.unwrap();
     write_frame(&mut stream, &Upload::Finish).await.unwrap();
     assert!(matches!(reply(&mut stream).await, Reply::Done));
-    assert!(!legacy.sync().await.iter().any(|m| matches!(m, S2C::Files(_))));
     let posted = list(&mut sender, "rEPlAy").await.pop().unwrap();
     assert_eq!(posted.attachment.caption, "A file in chat");
     assert_eq!(posted.attachment.author, key("sender").identity());
@@ -216,7 +213,64 @@ async fn rejects_overruns_and_revokes_access_during_upload() {
     assert!(matches!(reply(&mut revoked).await, Reply::Error(_)));
     no_partial(&dir).await;
     assert_eq!(list(&mut guest, "").await, []);
+}
 
-    let (mut legacy, _) = TestClient::connect_as(addr, "legacy", None, 9).await;
-    assert!(!legacy.sync().await.iter().any(|m| matches!(m, S2C::Files(_))));
+#[tokio::test]
+async fn uploaders_and_admins_edit_and_delete_files() {
+    let dir = data_dir("attachment-edits");
+    let (addr, task) = start_in(LEGACY, Some(dir.to_path_buf())).await;
+    let (admin, _, channels) = claim(addr, &dir, HOME).await;
+    let lobby = id_of(&channels, "Lobby");
+    let (mut sender, welcome) = TestClient::connect(addr, "sender", None).await;
+    let sender_id = welcomed_id(&welcome);
+    let (_, ticket) = subscribe(&mut sender).await;
+    let (mut other, _) = TestClient::connect(addr, "other", None).await;
+    subscribe(&mut other).await;
+    let mut stream = open(addr, "sender", sender_id, ticket, upload(lobby, "draft.txt", 1)).await;
+    assert!(matches!(reply(&mut stream).await, Reply::Ready { size: 1 }));
+    write_frame(&mut stream, &Upload::Chunk(vec![7])).await.unwrap();
+    write_frame(&mut stream, &Upload::Finish).await.unwrap();
+    assert!(matches!(reply(&mut stream).await, Reply::Done));
+    let S2C::Files(Event::Posted(posted)) = other.until(|m| matches!(m, S2C::Files(Event::Posted(_)))).await else {
+        unreachable!()
+    };
+    let file = posted.attachment.key.id;
+
+    other.send(C2S::Files(Command::Delete { id: file })).await;
+    assert_eq!(error(&mut other).await, "you can only delete your own messages here");
+    let rename =
+        |name: &str, caption: &str| C2S::Files(Command::Edit { id: file, name: name.into(), caption: caption.into() });
+    sender.send(rename("bad/name", "")).await;
+    assert!(error(&mut sender).await.contains("not supported"));
+    sender.send(rename("final.txt", "  ")).await;
+    let mut edited = posted.clone();
+    edited.attachment.name = "final.txt".into();
+    edited.attachment.caption = String::new();
+    let event = S2C::Files(Event::Edited(edited.clone()));
+    assert_eq!(other.until(|m| matches!(m, S2C::Files(Event::Edited(_)))).await, event);
+    drop((sender, other, admin));
+    task.abort();
+    let _ = task.await;
+
+    let (addr, _) = start_in(LEGACY, Some(dir.to_path_buf())).await;
+    let (mut admin, welcome) = TestClient::connect(addr, "admin", None).await;
+    let admin_id = welcomed_id(&welcome);
+    let (_, ticket) = subscribe(&mut admin).await;
+    let (mut other, _) = TestClient::connect(addr, "other", None).await;
+    subscribe(&mut other).await;
+    assert_eq!(list(&mut admin, "final").await, [edited]);
+    admin.send(C2S::Files(Command::Delete { id: file })).await;
+    let gone = S2C::Files(Event::Deleted { channel: lobby, id: file });
+    assert_eq!(other.until(|m| matches!(m, S2C::Files(Event::Deleted { .. }))).await, gone);
+    assert_eq!(list(&mut admin, "").await, []);
+    let download = Request::Download { id: file };
+    assert!(matches!(reply(&mut open(addr, "admin", admin_id, ticket, download).await).await, Reply::Error(_)));
+    let stored = dir.join("files").join(update::to_hex(&file));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while stored.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the deleted file stayed on disk");
 }

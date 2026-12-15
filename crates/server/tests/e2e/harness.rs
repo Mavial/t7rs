@@ -72,6 +72,10 @@ impl TestClient {
     pub(crate) async fn send(&mut self, m: C2S) {
         write_frame(&mut self.w, &m).await.unwrap();
     }
+    /// Sends a message this protocol may not have, such as another protocol's Hello.
+    pub(crate) async fn send_raw(&mut self, m: &impl serde::Serialize) {
+        write_frame(&mut self.w, m).await.unwrap();
+    }
     pub(crate) async fn recv(&mut self) -> S2C {
         tokio::time::timeout(Duration::from_secs(2), read_frame(&mut self.r, &mut self.buf))
             .await
@@ -231,8 +235,13 @@ impl Drop for DataDir {
     }
 }
 
+/// Where [`data_dir`] and [`start_owned`] keep `test`'s files.
+pub(crate) fn data_path(test: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("t7-e2e-{test}-{}", std::process::id()))
+}
+
 pub(crate) fn data_dir(test: &str) -> DataDir {
-    let dir = std::env::temp_dir().join(format!("t7-e2e-{test}-{}", std::process::id()));
+    let dir = data_path(test);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     DataDir(dir)

@@ -80,6 +80,10 @@ pub enum Ended {
     /// The user disconnected on purpose.
     ByUser,
     Failed(String),
+    /// The server only accepts clients from `min_protocol` on.
+    Outdated {
+        min_protocol: u16,
+    },
     /// The server's certificate is not the one pinned for its address.
     CertChanged {
         pinned: Fingerprint,
@@ -103,6 +107,9 @@ pub struct Net {
     session: SessionId,
     viewer: Arc<Mutex<Viewer>>,
     sent: Arc<Mutex<VideoSent>>,
+    /// What the app sent, for tests to read.
+    #[cfg(test)]
+    pub said: Mutex<Vec<C2S>>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -132,7 +139,15 @@ impl Net {
                 rt.block_on(command_loop(cmd_rx, Events { tx: ev_tx, ctx }, playback, net_viewer, net_sent));
             })
             .expect("failed to spawn network thread");
-        Self { tx, rx, session: 0, viewer, sent }
+        Self {
+            tx,
+            rx,
+            session: 0,
+            viewer,
+            sent,
+            #[cfg(test)]
+            said: Mutex::default(),
+        }
     }
 
     /// Starts a new connection and returns its session id. `pinned` is the
@@ -151,6 +166,8 @@ impl Net {
     }
 
     pub fn send(&self, msg: C2S) {
+        #[cfg(test)]
+        self.said.lock().unwrap().push(msg.clone());
         let _ = self.tx.send(Command::Send(msg));
     }
 
@@ -509,6 +526,7 @@ async fn session(
                     events.emit(NetEvent::Ping(id, epoch.elapsed().saturating_sub(sent)));
                 }
                 Some(Ok(S2C::Rejected { reason })) => return Ended::Failed(reason),
+                Some(Ok(S2C::UpdateRequired { min_protocol })) => return Ended::Outdated { min_protocol },
                 Some(Ok(msg)) => {
                     if let (S2C::Welcome { your_id, voice_key, .. }, Some(server)) = (&msg, server) {
                         client = Some(*your_id);
@@ -659,6 +677,31 @@ mod tests {
         assert_eq!(with_default_port(" example.com:1234 "), "example.com:1234");
         assert_eq!(with_default_port("::1"), "[::1]:9988");
         assert_eq!(with_default_port("[::1]:5"), "[::1]:5");
+    }
+
+    #[test]
+    fn a_server_that_needs_a_newer_protocol_says_which() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let pair = rcgen::generate_simple_self_signed(["t7".to_owned()]).unwrap();
+        let acceptor = tls::acceptor(pair.cert.der().to_vec(), pair.signing_key.serialize_der()).unwrap();
+        let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        rt.spawn(async move {
+            let mut stream = acceptor.accept(listener.accept().await.unwrap().0).await.unwrap();
+            let _: C2S = read_frame(&mut stream, &mut Vec::new()).await.unwrap();
+            write_frame(&mut stream, &S2C::UpdateRequired { min_protocol: PROTOCOL_VERSION + 1 }).await.unwrap();
+            let _ = read_frame::<_, C2S>(&mut stream, &mut Vec::new()).await;
+        });
+        let ctx = egui::Context::default();
+        let mut net = Net::spawn(ctx.clone(), Playback::new(ctx));
+        let session = net.connect(address, "a".into(), None, None, IdentityKey::from_seed([1; 32]));
+        let ended = loop {
+            match net.rx.recv_timeout(Duration::from_secs(5)).expect("the session ends") {
+                NetEvent::Closed(s, ended) if s == session => break ended,
+                _ => {}
+            }
+        };
+        assert!(matches!(ended, Ended::Outdated { min_protocol } if min_protocol == PROTOCOL_VERSION + 1));
     }
 
     #[test]

@@ -1,11 +1,10 @@
-//! Protocol 10 attachment metadata and messages. File bytes travel on a
+//! Attachment metadata and messages. File bytes travel on a
 //! separate TLS connection from chat and are never sent in a control event.
 
 use serde::{Deserialize, Serialize};
 
 use crate::{ChannelId, Identity};
 
-pub const VERSION: u16 = 10;
 pub const CHUNK_BYTES: usize = 128 * 1024;
 pub const GB: u64 = 1_000_000_000;
 pub const DEFAULT_LIMIT: u64 = 4 * GB;
@@ -42,8 +41,23 @@ pub struct ChannelFile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
     Subscribe,
-    List { request: u64, channel: Option<ChannelId>, before: Option<Cursor>, query: String },
+    List {
+        request: u64,
+        channel: Option<ChannelId>,
+        before: Option<Cursor>,
+        query: String,
+    },
     SetLimit(u64),
+    /// Renames a file and replaces its message. Who may: as for [`crate::C2S::EditText`].
+    Edit {
+        id: FileId,
+        name: String,
+        caption: String,
+    },
+    /// Removes a file from the server. Who may: as for [`crate::C2S::DeleteText`].
+    Delete {
+        id: FileId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +68,8 @@ pub enum Event {
     Page { request: u64, files: Vec<ChannelFile>, next: Option<Cursor> },
     Posted(ChannelFile),
     Error { request: Option<u64>, message: String },
+    Edited(ChannelFile),
+    Deleted { channel: ChannelId, id: FileId },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -315,6 +315,7 @@ pub(super) fn perm_label(perm: Perm) -> &'static str {
         Perm::Kick => "Kick",
         Perm::Ban => "Ban",
         Perm::ManageRoles => "Manage roles",
+        Perm::ManageMessages => "Manage messages",
     }
 }
 

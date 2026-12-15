@@ -94,6 +94,7 @@ actions! {
     Ban, "Ban from server", Form(Self::Ban), ENTER;
     CreateRole, "Create role", Form(Self::CreateRole), ENTER;
     RenameRole, "Save role name", Form(Self::RenameRole), ENTER;
+    SaveEdit, "Save an edited message or file", Form(Self::SaveEdit), Some(new_chord(Mods::COMMAND, Key::Enter));
     ToggleFullscreen, "Toggle fullscreen", Viewer, Some(new_chord(Mods::NONE, Key::F11));
     ExitFullscreen, "Exit fullscreen", Viewer, Some(new_chord(Mods::NONE, Key::Escape));
     CancelCapture, "Cancel shortcut recording", Capture, Some(new_chord(Mods::NONE, Key::Escape));

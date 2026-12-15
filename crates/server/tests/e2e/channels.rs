@@ -171,13 +171,13 @@ async fn a_channel_hidden_from_everyone_hides_its_people_but_not_from_moderators
     let S2C::Welcome { clients, .. } = &wl else { unreachable!() };
     assert!(clients.iter().all(|c| c.id != mod_id), "{clients:?}");
     moder.send(C2S::SendText { target: TextTarget::Server, text: "psst".into() }).await;
-    owner.until(|m| matches!(m, S2C::Text { from, .. } if *from == mod_id)).await;
+    owner.until(|m| matches!(m, S2C::Said { from, .. } if *from == mod_id)).await;
     let heard = late.sync().await;
-    assert!(heard.iter().all(|m| !matches!(m, S2C::Text { from, .. } if *from == mod_id)), "{heard:?}");
+    assert!(heard.iter().all(|m| !matches!(m, S2C::Said { from, .. } if *from == mod_id)), "{heard:?}");
 
     user.send(C2S::JoinChannel { channel: office, password: None }).await;
     assert_eq!(error(&mut user).await, "channel does not exist");
-    user.send(C2S::SendText { target: TextTarget::Client(mod_id), text: "hi".into() }).await;
+    user.send(C2S::SendSealed { to: mod_id, sealed: vec![1] }).await;
     assert!(error(&mut user).await.contains("no longer online"));
 
     let (mut stays, ws) = TestClient::connect(addr, "mod2", None).await;

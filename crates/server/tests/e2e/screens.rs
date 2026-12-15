@@ -264,32 +264,6 @@ async fn leaving_the_channel_ends_every_watch() {
     }
 }
 
-#[tokio::test]
-async fn a_protocol_7_viewer_watches_one_screen_at_a_time() {
-    let addr = start(DEFAULT_CONFIG).await;
-    let (mut ann, mut va, _) = connect_with_voice(addr, "ann").await;
-    let (mut bob, mut vb, _) = connect_with_voice(addr, "bob").await;
-    let (mut viewer, welcome) = TestClient::connect_as(addr, "old", None, 7).await;
-    let mut vv = Voice::open(addr, &welcome).await;
-    for (c, id) in [(&mut ann, va.id), (&mut bob, vb.id)] {
-        c.send(C2S::SetSharing(true)).await;
-        viewer.until(|m| *m == S2C::ClientSharing { id, sharing: true }).await;
-    }
-
-    viewer.send(C2S::WatchOnly(Some(va.id))).await;
-    viewer.send(C2S::WatchOnly(Some(vb.id))).await;
-    viewer.sync().await;
-    va.send(frame(0, &[1])).await;
-    assert_eq!(vv.recv_owned().await, None, "watching bob instead");
-    vb.send(frame(0, &[2])).await;
-    assert_eq!(vv.recv_owned().await, Some(got_frame(vb.id, 0, &[2])));
-
-    viewer.send(C2S::WatchOnly(None)).await;
-    viewer.sync().await;
-    vb.send(frame(1, &[3])).await;
-    assert_eq!(vv.recv_owned().await, None, "watching nobody");
-}
-
 fn preview(sharer: ClientId) -> C2S {
     C2S::Preview { sharer }
 }

@@ -85,7 +85,7 @@ fn manifest(args: &[String]) -> Result<(), String> {
         });
         println!("signed {target}: {name}");
     }
-    let manifest = Manifest { version, assets };
+    let manifest = Manifest { version, protocol: t7_proto::PROTOCOL_VERSION, assets };
     let json = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
     std::fs::write(&out, json).map_err(|e| e.to_string())?;
     println!("wrote {out} (public key {})", to_hex(key.verifying_key().as_bytes()));

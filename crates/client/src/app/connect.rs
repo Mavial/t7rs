@@ -203,6 +203,7 @@ impl App {
             ui.add_space(2.0);
             let note = "Enter an address a friend gave you, or pick one you've used before.";
             ui.label(RichText::new(note).color(theme::TEXT_DIM));
+            notice(ui, self.notice.as_deref());
             if let Some(err) = &self.last_error {
                 ui.add_space(8.0);
                 ui.label(RichText::new(err).color(theme::RED));
@@ -230,7 +231,7 @@ impl App {
         self.open_connect_form();
         let enter = self.pressed.remove(&Action::FirstConnect);
         let tip = self.settings.bindings.hint(ui.ctx(), Action::FirstConnect, "Connect");
-        let error = self.last_error.as_deref();
+        let (error, notice_text) = (self.last_error.as_deref(), self.notice.as_deref());
         let form = self.form.as_mut().expect("form open");
         let mut submit = false;
         ui.vertical_centered(|ui| {
@@ -240,6 +241,7 @@ impl App {
             ui.label(RichText::new("Welcome to T7").size(17.0).color(theme::TEXT));
             ui.add_space(2.0);
             ui.label(RichText::new("Pick a nickname and enter the address of a server.").color(theme::TEXT_DIM));
+            notice(ui, notice_text);
             ui.add_space(14.0);
             ui.allocate_ui_with_layout(vec2(FORM_W, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(FORM_W);
@@ -352,4 +354,14 @@ impl App {
             self.cert_change = None;
         }
     }
+}
+
+/// A line about T7 itself, under a start screen's heading.
+fn notice(ui: &mut egui::Ui, text: Option<&str>) {
+    let Some(text) = text else { return };
+    ui.add_space(10.0);
+    ui.scope(|ui| {
+        ui.set_max_width(FORM_W);
+        ui.label(RichText::new(text).color(theme::RED));
+    });
 }

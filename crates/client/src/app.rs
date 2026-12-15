@@ -6,9 +6,12 @@ mod chat;
 mod connect;
 mod events;
 mod files;
+mod history;
 mod key_bindings;
 mod markdown;
 mod moderation;
+mod outdated;
+mod posts;
 mod server_settings;
 mod share_picker;
 mod sharing;
@@ -37,6 +40,7 @@ use channel_dialog::ChannelDialog;
 use chat::{Tab, base_tabs};
 use connect::{CertChange, ConnectForm};
 use moderation::{Moderation, PokeAlert, PokeForm};
+use posts::PostDialog;
 use server_settings::ServerSettings;
 use voice::{SettingsDialog, Voice};
 
@@ -84,6 +88,9 @@ pub struct App {
     form: Option<ConnectForm>,
     /// Shown on the empty state / connect dialog after a failed attempt.
     last_error: Option<String>,
+    /// Something to know about T7 itself: shown on the start screens, and
+    /// once in the Server tab when a server welcomes you.
+    notice: Option<String>,
     voice: Voice,
     settings_dialog: Option<SettingsDialog>,
     poke_form: Option<PokeForm>,
@@ -91,10 +98,12 @@ pub struct App {
     sound_pack: Pack,
     channel_dialog: Option<ChannelDialog>,
     moderation: Option<Moderation>,
+    post_dialog: Option<PostDialog>,
     server_settings: Option<ServerSettings>,
     /// Who kicked us off the server and why, for when the connection closes.
     kicked: Option<Lost>,
     cert_change: Option<CertChange>,
+    outdated: Option<outdated::Outdated>,
     /// Ask the window manager to flash the taskbar entry.
     attention: bool,
     updater: crate::update::Updater,
@@ -142,6 +151,7 @@ impl App {
             focus_input: false,
             form: None,
             last_error: None,
+            notice: None,
             voice,
             settings_dialog: None,
             poke_form: None,
@@ -149,9 +159,11 @@ impl App {
             sound_pack: Pack::BuiltIn,
             channel_dialog: None,
             moderation: None,
+            post_dialog: None,
             server_settings: None,
             kicked: None,
             cert_change: None,
+            outdated: None,
             attention: false,
             updater: crate::update::Updater::start(ctx.clone()),
             quit: false,
@@ -350,7 +362,9 @@ impl App {
         self.poke_card(&ctx);
         self.channel_dialog(&ctx);
         self.file_detail(&ctx);
+        self.post_dialog(&ctx);
         self.cert_change_dialog(&ctx);
+        self.outdated_dialog(&ctx);
         self.sync_hotkeys(&ctx);
     }
 
@@ -364,6 +378,12 @@ impl App {
             Some(v) => format!("{} — T7", v.info.name),
             None => "T7".to_owned(),
         }
+    }
+
+    /// Shows `notice` on the start screens, then once in the Server tab when
+    /// a server welcomes the person.
+    pub fn tell(&mut self, notice: String) {
+        self.notice = Some(notice);
     }
 
     pub fn settings(&self) -> &Settings {

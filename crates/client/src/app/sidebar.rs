@@ -126,10 +126,16 @@ impl App {
         }
     }
 
-    fn restart_to_update(&mut self) {
+    /// Restarts into the downloaded update, connecting to `connect_to`, or
+    /// else wherever the command line said.
+    pub(super) fn restart_to_update(&mut self, connect_to: Option<&str>) {
         let Some(exe) = self.updater.install() else { return };
-        // Same arguments, so a command-line connection reconnects.
-        match std::process::Command::new(&exe).args(std::env::args().skip(1)).spawn() {
+        let mut restart = std::process::Command::new(&exe);
+        match connect_to {
+            Some(address) => restart.arg(address),
+            None => restart.args(std::env::args().skip(1)),
+        };
+        match restart.spawn() {
             Ok(_) => self.quit = true,
             Err(e) => self.push(0, LineKind::Error, format!("Updated, but couldn't restart T7: {e}. Start it again.")),
         }
@@ -140,7 +146,7 @@ impl App {
             return Some(Banner::Lost(why.clone()));
         }
         match self.updater.status() {
-            crate::update::Status::Ready(version) => Some(Banner::UpdateReady(version)),
+            crate::update::Status::Ready(release) => Some(Banner::UpdateReady(release.version)),
             _ => None,
         }
     }
@@ -294,7 +300,7 @@ impl App {
         });
         if clicked {
             match banner {
-                Banner::UpdateReady(_) => self.restart_to_update(),
+                Banner::UpdateReady(_) => self.restart_to_update(None),
                 Banner::Lost(_) => self.reconnect(),
             }
         }

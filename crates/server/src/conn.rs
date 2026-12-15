@@ -4,8 +4,11 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use t7_proto::tls::{self, TlsAcceptor};
-use t7_proto::{C2S, FrameError, IDLE_TIMEOUT_SECS, LeaveReason, MIN_PROTOCOL_VERSION, S2C, encode_frame, read_frame};
-use tokio::io::{AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
+use t7_proto::{
+    C2S, FrameError, IDLE_TIMEOUT_SECS, LeaveReason, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, S2C,
+    UPDATE_REQUIRED_SINCE, encode_frame, hello_protocol, read_frame,
+};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, timeout, timeout_at};
@@ -33,8 +36,14 @@ pub async fn handle(stream: TcpStream, addr: SocketAddr, acceptor: TlsAcceptor, 
     let mut scratch = Vec::with_capacity(512);
 
     let hello = timeout_at(deadline, read_frame::<_, C2S>(&mut reader, &mut scratch)).await;
-    let (protocol, nickname, password, proof) = match hello {
-        Ok(Ok(C2S::Hello { protocol, nickname, password, identity })) => (protocol, nickname, password, identity),
+    // By protocol first: another protocol's Hello may not decode here.
+    if let Ok(Ok(C2S::Hello { .. }) | Err(FrameError::Decode(_))) = &hello
+        && let Some(refusal) = hello_protocol(&scratch).and_then(|p| refusal(p, MIN_PROTOCOL_VERSION))
+    {
+        return refuse(reader, addr, refusal).await;
+    }
+    let (nickname, password, proof) = match hello {
+        Ok(Ok(C2S::Hello { nickname, password, identity, .. })) => (nickname, password, identity),
         Ok(Ok(C2S::FileHello { client, key, identity, request })) => {
             return crate::files::transfer(reader, &core, client, key, identity.verify(&exporter), request).await;
         }
@@ -48,7 +57,7 @@ pub async fn handle(stream: TcpStream, addr: SocketAddr, acceptor: TlsAcceptor, 
     let mut writer = tokio::spawn(write_loop(write, rx));
     let (reply, id) = oneshot::channel();
     let identity = proof.verify(&exporter);
-    let join = Event::Join { addr, protocol, nickname, password, identity, outbox, reply };
+    let join = Event::Join { addr, nickname, password, identity, outbox, reply };
     if core.send(join).await.is_err() {
         return;
     }
@@ -105,12 +114,31 @@ async fn starts_with_tls(stream: &TcpStream) -> std::io::Result<bool> {
     }
 }
 
+/// What to tell a client of protocol `client` that this server can't serve,
+/// if it accepts clients from protocol `min` on.
+fn refusal(client: u16, min: u16) -> Option<S2C> {
+    let mismatch = format!("protocol mismatch (server {PROTOCOL_VERSION}, client {client})");
+    if client > PROTOCOL_VERSION {
+        Some(S2C::Rejected { reason: format!("{mismatch}; this server needs an update") })
+    } else if client >= min {
+        None
+    } else if client >= UPDATE_REQUIRED_SINCE {
+        Some(S2C::UpdateRequired { min_protocol: min })
+    } else {
+        Some(S2C::Rejected { reason: format!("{mismatch}; please update your T7") })
+    }
+}
+
 /// Tells a client too old for TLS why it can't connect, in the plain frame it understands.
-async fn reject_plaintext(mut stream: TcpStream, addr: SocketAddr) {
+async fn reject_plaintext(stream: TcpStream, addr: SocketAddr) {
     let reason = format!("this server needs T7 protocol {MIN_PROTOCOL_VERSION} or newer; please update your T7");
-    tracing::info!(%addr, reason, "rejected connection without TLS");
-    let frame = encode_frame(&S2C::Rejected { reason });
-    if stream.write_all(&frame).await.is_ok() && stream.shutdown().await.is_ok() {
+    refuse(stream, addr, S2C::Rejected { reason }).await;
+}
+
+/// Sends `refusal` and hangs up.
+async fn refuse(mut stream: impl AsyncRead + AsyncWrite + Unpin, addr: SocketAddr, refusal: S2C) {
+    tracing::info!(%addr, ?refusal, "refused connection");
+    if stream.write_all(&encode_frame(&refusal)).await.is_ok() && stream.shutdown().await.is_ok() {
         // Closing with their Hello still unread would reset the connection,
         // which can discard the rejection before they read it. Read until they hang up.
         let _ = timeout(Duration::from_secs(2), tokio::io::copy(&mut stream, &mut tokio::io::sink())).await;
@@ -135,4 +163,21 @@ async fn write_loop(write: impl AsyncWrite + Unpin, mut rx: mpsc::Receiver<Frame
         }
     }
     let _ = w.shutdown().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_protocol_hears_why_it_is_refused() {
+        assert_eq!(refusal(PROTOCOL_VERSION, MIN_PROTOCOL_VERSION), None);
+        let Some(S2C::Rejected { reason }) = refusal(PROTOCOL_VERSION + 1, MIN_PROTOCOL_VERSION) else { panic!() };
+        assert!(reason.contains("this server needs an update"), "{reason}");
+        // Once the minimum rises past a client that knows the typed refusal.
+        let min = UPDATE_REQUIRED_SINCE + 1;
+        assert_eq!(refusal(UPDATE_REQUIRED_SINCE, min), Some(S2C::UpdateRequired { min_protocol: min }));
+        let Some(S2C::Rejected { reason }) = refusal(UPDATE_REQUIRED_SINCE - 1, min) else { panic!() };
+        assert!(reason.contains("please update your T7"), "{reason}");
+    }
 }

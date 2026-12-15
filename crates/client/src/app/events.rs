@@ -2,12 +2,11 @@
 
 use t7_proto::model::ServerView;
 use t7_proto::perms::Permissions;
-use t7_proto::{
-    C2S, ChannelId, ChannelInfo, ClientId, ClientInfo, ClientStatus, LeaveReason, S2C, ServerInfo, Speech, TextTarget,
-};
+use t7_proto::{C2S, ChannelId, ChannelInfo, ClientId, ClientInfo, ClientStatus, LeaveReason, S2C, ServerInfo, Speech};
 
-use super::chat::{LineKind, Speaker, TabKind, base_tabs};
+use super::chat::{Backlog, LineKind, TabKind, base_tabs};
 use super::connect::{CertChange, MAX_RECENT};
+use super::outdated::Outdated;
 use super::{App, Conn, Login, Lost};
 use crate::net::{Ended, NetEvent, ServerKey};
 use crate::settings::Recent;
@@ -36,7 +35,7 @@ impl App {
         }
     }
 
-    fn on_closed(&mut self, ended: Ended) {
+    pub(super) fn on_closed(&mut self, ended: Ended) {
         let reason = match ended {
             Ended::ByUser => None,
             Ended::Failed(reason) => Some(reason),
@@ -47,6 +46,14 @@ impl App {
                 }
                 Some("The server's certificate has changed".to_owned())
             }
+            Ended::Outdated { min_protocol } => {
+                if let Conn::Connecting(Login { address, .. }) = &self.conn {
+                    tracing::info!(min_protocol, "{address} needs a newer T7");
+                    self.outdated = Some(Outdated { address: address.clone(), min_protocol });
+                    self.updater.check_now();
+                }
+                Some("The server needs a newer T7".to_owned())
+            }
         };
         let kicked = self.kicked.take();
         let was = std::mem::replace(&mut self.conn, Conn::Disconnected);
@@ -54,6 +61,7 @@ impl App {
         self.ping = None;
         self.voice.disconnected();
         self.files = super::files::Files::default();
+        self.post_dialog = None;
         self.tabs[1].lines.retain(|line| !matches!(line.kind, LineKind::File(_)));
         let was_connected = matches!(was, Conn::Connected { .. });
         match (&reason, was_connected) {
@@ -65,17 +73,13 @@ impl App {
             let lost = reason.is_some() || kicked.is_some();
             self.sound(if lost { Sound::ConnectionLost } else { Sound::Disconnected });
         }
-        // A server newer than us: fetch the update right away.
-        if reason.as_deref().is_some_and(|r| r.contains("please update your T7")) {
-            self.updater.check_now();
-        }
         let why = kicked.or_else(|| reason.clone().map(|detail| Lost { headline: "Disconnected".into(), detail }));
         match (was, why, last) {
             (Conn::Connected { server, login }, Some(why), Some(last)) => {
                 self.conn = Conn::Lost { server, login, why, last: Box::new(last) };
             }
             (Conn::Connecting(login), _, _) => {
-                if reason.is_some() && self.cert_change.is_none() {
+                if reason.is_some() && self.cert_change.is_none() && self.outdated.is_none() {
                     self.reopen_connect_form(login);
                 }
                 self.last_error = reason;
@@ -84,7 +88,7 @@ impl App {
         }
     }
 
-    fn on_message(&mut self, msg: S2C) {
+    pub(super) fn on_message(&mut self, msg: S2C) {
         match msg {
             S2C::Welcome { your_id, server, channels, clients, permissions, .. } => {
                 self.on_welcome(your_id, server, channels, clients, permissions);
@@ -157,20 +161,15 @@ impl App {
                     self.push(0, LineKind::System, line);
                 }
             }
-            S2C::Text { from, target, channel, text } => {
-                let Some(view) = &self.view else { return };
-                let name = view.nickname(from).unwrap_or("unknown").to_owned();
-                let speaker = view.clients.get(&from).map_or(Speaker::Client(from), |c| Speaker::Author(c.identity));
-                let my_id = view.my_id;
-                let tab = match target {
-                    TextTarget::Server => 0,
-                    TextTarget::Channel if Some(channel) == view.my_channel() => 1,
-                    TextTarget::Channel => return,
-                    TextTarget::Client(to) => self.private_tab(if from == my_id { to } else { from }),
-                };
-                self.push(tab, LineKind::Msg { from: speaker, name }, text);
-                if from != my_id && matches!(target, TextTarget::Client(_)) {
-                    self.sound(Sound::Message);
+            S2C::Said { from, target, channel, message } => self.on_said(from, target, channel, message),
+            S2C::TextEdited { id, content, by } => self.on_text_edited(id, &content, by.as_deref()),
+            S2C::History { chat, before, messages, more } => self.on_history(chat, before, messages, more),
+            S2C::TextDeleted { id } => {
+                for tab in &mut self.tabs {
+                    tab.lines.retain(|line| line.message_id() != Some(id));
+                }
+                if self.post_dialog.as_ref().is_some_and(|dialog| dialog.is_about_message(id)) {
+                    self.post_dialog = None;
                 }
             }
             S2C::ClientKicked { id, by, from_server, reason } => self.on_kicked(id, by, from_server, &reason),
@@ -186,7 +185,7 @@ impl App {
             }
             S2C::SendKeyframe => self.send_keyframe(),
             S2C::Files(event) => self.file_event(event),
-            S2C::Rejected { .. } | S2C::Pong { .. } => {}
+            S2C::Rejected { .. } | S2C::UpdateRequired { .. } | S2C::Pong { .. } => {}
         }
     }
 
@@ -217,6 +216,7 @@ impl App {
         self.conn = Conn::Connected { server: server_key, login };
         self.voice.connected();
         self.tabs = base_tabs();
+        self.post_dialog = None;
         self.active_tab = 1;
         self.sync_channel_tab_title();
         if let Some(channel) = self.view.as_ref().and_then(ServerView::my_channel) {
@@ -230,7 +230,12 @@ impl App {
         }
         let ch = self.tabs[1].title.clone();
         self.push(1, LineKind::System, format!("You joined {ch}"));
+        self.load_history(0, false);
+        self.load_history(1, false);
         self.tabs[0].unread = 0;
+        if let Some(notice) = self.notice.take() {
+            self.push(0, LineKind::Error, notice);
+        }
         self.focus_input = true;
         if self.settings.status != ClientStatus::default() {
             self.net.send(C2S::SetStatus(self.settings.status));
@@ -273,10 +278,14 @@ impl App {
         let is_me = id == view.my_id;
         self.apply(&S2C::ClientMoved { id, channel });
         if is_me {
+            let tab = &mut self.tabs[1];
+            tab.lines.retain(|line| !matches!(line.kind, LineKind::Msg { .. }));
+            (tab.backlog, tab.anchor) = (Backlog::Complete, None);
             self.files_joined(channel);
             self.sync_channel_tab_title();
             let ch = self.channel_name(channel);
             self.push(1, LineKind::System, format!("You joined {ch}"));
+            self.load_history(1, false);
             self.sound(Sound::ChannelSwitched);
         } else if Some(channel) == mine {
             self.push(1, LineKind::System, format!("{name} joined the channel"));

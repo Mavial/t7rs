@@ -1,6 +1,6 @@
 //! Client settings, stored as TOML in the user's config directory.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use t7_proto::ClientStatus;
@@ -53,25 +53,55 @@ pub struct Store {
 }
 
 impl Store {
-    /// `profile` selects a separate settings file, e.g. to run two clients on one machine.
-    pub fn open(profile: Option<&str>) -> (Self, Settings) {
+    /// `profile` selects a separate settings file, e.g. to run two clients on
+    /// one machine. The notice, if any, tells the person their settings file
+    /// couldn't be read.
+    pub fn open(profile: Option<&str>) -> (Self, Settings, Option<String>) {
         let file = match profile {
             Some(p) => format!("settings-{p}.toml"),
             None => "settings.toml".to_owned(),
         };
-        let path = data_dir().map(|d| d.join(file));
-        let settings: Settings = path
-            .as_ref()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|text| match toml::from_str(&text) {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    tracing::warn!("ignoring unreadable settings file: {e}");
-                    None
-                }
-            })
-            .unwrap_or_default();
-        (Self { path, saved: settings.clone() }, settings)
+        match data_dir() {
+            Some(dir) => Self::at(dir.join(file)),
+            None => (Self { path: None, saved: Settings::default() }, Settings::default(), None),
+        }
+    }
+
+    /// The settings in `path`. A file that can't be read is set aside, never
+    /// overwritten, and its identity key carried over if it can be found:
+    /// losing the key means losing your roles and private messages.
+    fn at(path: PathBuf) -> (Self, Settings, Option<String>) {
+        keep_private(&path);
+        let unreadable = match std::fs::read_to_string(&path) {
+            Ok(text) => match toml::from_str::<Settings>(&text) {
+                Ok(settings) => return (Self { path: Some(path), saved: settings.clone() }, settings, None),
+                Err(e) => (e.to_string(), identity_key_in(&text)),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return (Self { path: Some(path), saved: Settings::default() }, Settings::default(), None);
+            }
+            Err(e) => (e.to_string(), None),
+        };
+        let (why, identity_key) = unreadable;
+        tracing::warn!("can't read the settings in {}: {why}", path.display());
+        let kept = identity_key.is_some();
+        let settings = Settings { identity_key, ..Settings::default() };
+        let (path, notice) = match set_aside(&path) {
+            Ok(aside) => {
+                let name = aside.file_name().unwrap_or_default().to_string_lossy();
+                let key = if kept {
+                    "Your identity was kept."
+                } else {
+                    "To stay the same person, copy identity_key from it into the new settings file."
+                };
+                (Some(path), format!("T7 couldn't read its settings and started fresh. The old file is {name}. {key}"))
+            }
+            Err(e) => {
+                tracing::warn!("can't move {} aside: {e}", path.display());
+                (None, format!("T7 couldn't read its settings in {} and won't change them.", path.display()))
+            }
+        };
+        (Self { path, saved: Settings::default() }, settings, Some(notice))
     }
 
     pub fn save(&mut self, settings: &Settings) {
@@ -86,7 +116,7 @@ impl Store {
             let text = toml::to_string(settings).map_err(std::io::Error::other)?;
             // Write-then-rename, so a crash mid-write never leaves a truncated file.
             let tmp = path.with_extension("toml.tmp");
-            std::fs::write(&tmp, text)?;
+            write_private(&tmp, text.as_bytes())?;
             std::fs::rename(&tmp, path)
         };
         match write() {
@@ -94,6 +124,55 @@ impl Store {
             Err(e) => tracing::warn!("could not save settings to {}: {e}", path.display()),
         }
     }
+}
+
+/// The identity key in a settings file that doesn't parse as a whole.
+fn identity_key_in(text: &str) -> Option<IdentityKey> {
+    let table: toml::Table = toml::from_str(text).ok()?;
+    table.get("identity_key")?.clone().try_into().ok()
+}
+
+/// Renames `path` to the first free `<name>.broken`, `<name>.broken-2`, …
+fn set_aside(path: &Path) -> std::io::Result<PathBuf> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let free = (1..1000)
+        .map(|n| path.with_file_name(if n == 1 { format!("{name}.broken") } else { format!("{name}.broken-{n}") }))
+        .find(|aside| !aside.exists())
+        .ok_or_else(|| std::io::Error::other("too many broken settings files"))?;
+    std::fs::rename(path, &free)?;
+    Ok(free)
+}
+
+/// Writes a new file only its owner can read: it holds the identity key.
+/// On Windows the user's profile folder already keeps others out.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(bytes)
+}
+
+/// Takes away other people's access to a settings file written before T7
+/// kept them private.
+fn keep_private(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(meta) = std::fs::metadata(path) else { return };
+        if meta.permissions().mode() & 0o077 != 0
+            && let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        {
+            tracing::warn!("can't make {} private: {e}", path.display());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// T7's folder in the user's config directory.
@@ -115,6 +194,63 @@ fn config_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A settings file whose nickname is a number: valid TOML, wrong shape.
+    fn damaged(key: &IdentityKey) -> String {
+        let good = Settings { nickname: "santi".into(), identity_key: Some(key.clone()), ..Settings::default() };
+        toml::to_string(&good).unwrap().replace(r#"nickname = "santi""#, "nickname = 42")
+    }
+
+    #[test]
+    fn a_damaged_file_is_set_aside_and_its_identity_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let key = IdentityKey::from_seed([7; 32]);
+        std::fs::write(&path, damaged(&key)).unwrap();
+
+        let (mut store, settings, notice) = Store::at(path.clone());
+        assert_eq!(settings.identity_key, Some(key.clone()));
+        assert!(notice.unwrap().contains("settings.toml.broken. Your identity was kept."));
+        let aside = dir.path().join("settings.toml.broken");
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), damaged(&key), "the old file is untouched");
+
+        store.save(&settings);
+        let (_, reread, notice) = Store::at(path);
+        assert_eq!((reread.identity_key, notice), (Some(key.clone()), None), "the key is saved again");
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), damaged(&key), "and the old file still untouched");
+    }
+
+    #[test]
+    fn an_unreadable_file_never_replaces_an_earlier_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(dir.path().join("settings.toml.broken"), "earlier").unwrap();
+        std::fs::write(&path, "not [ toml").unwrap();
+
+        let (_, settings, notice) = Store::at(path.clone());
+        assert_eq!(settings, Settings::default());
+        assert!(notice.unwrap().contains("settings.toml.broken-2. To stay the same person, copy identity_key"));
+        assert_eq!(std::fs::read_to_string(dir.path().join("settings.toml.broken")).unwrap(), "earlier");
+        assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_its_owner_can_read_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let (mut store, mut settings, _) = Store::at(path.clone());
+        settings.identity_key = Some(IdentityKey::from_seed([7; 32]));
+        store.save(&settings);
+        assert_eq!(mode(&path), 0o600);
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let (_, reread, _) = Store::at(path.clone());
+        assert_eq!(mode(&path), 0o600, "a file from before is made private when read");
+        assert_eq!(reread, settings);
+    }
 
     #[test]
     fn toml_roundtrip() {
