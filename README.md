@@ -70,7 +70,8 @@ machine with separate settings, set `T7_PROFILE=<name>`.
 | Share your screen | The screen button next to your name: pick a screen or window, and a quality (720p 30, 1080p 30 or 1080p 60). Click it again to stop. Windows only for now |
 | Watch screens | **Watch** under someone's still in the shelf over the chat, the red **LIVE** badge next to someone in your channel, or right-click them → Watch screen. Point at a still for a fresh one; **Hide** folds the shelf to one line in that channel. Up to 4 screens share one Screens window, side by side. Click one to make it large with the others in a strip below, and **Show all** to go back. Hover a screen for its name and × to stop watching it. Double-click or `F11` for full screen, `Esc` to leave it. Windows only for now |
 | Poke | Right-click a user → Poke…, with an optional message. They get a card at the top right of the window, a sound and a flashing taskbar entry. More pokes stack in the same card, which has **Reply** and **Join** and stays until dismissed |
-| Settings | Click your name bottom-left → Settings…, or `Ctrl+,`. **Voice** has devices, voice activation, and voice volume. **Sound cleanup** has noise suppression, echo cancellation, and automatic volume. **Notifications** has sounds and their own volume. **Screen sharing** controls quality. **Key bindings** has shortcuts and the hold-to-talk key. **About** shows the version and updates |
+| Settings | Click your name bottom-left → Settings…, or `Ctrl+,`. **Voice** has devices, voice activation, and voice volume. **Sound cleanup** has noise suppression, echo cancellation, and automatic volume. **Notifications** has sounds and their own volume. **Screen sharing** controls quality. **Key bindings** has shortcuts and the hold-to-talk key. **About** shows the version, what's new and updates |
+| What's new | After T7 updates, a banner above your name offers the new version's notes until you open them with **What's new** or close the banner with ✕. Settings → About → **What's new** shows them again |
 
 Open **Settings → Key bindings** and click an action's shortcut to change it.
 Press and release the new shortcut. Use **Clear** to turn the shortcut off or
@@ -395,14 +396,16 @@ that needs it: **Deploy released server** already waits for the release.
 To publish a release:
 
 ```sh
-# 1. bump `version` in Cargo.toml, commit
+# 1. bump `version` in Cargo.toml, add its `## X.Y.Z` entry to CHANGELOG.md, commit
 git tag vX.Y.Z && git push origin main vX.Y.Z
 ```
 
 GitHub Actions (`.github/workflows/release.yml`) then builds Windows, Linux and
 macOS, signs each build with the `T7_SIGNING_KEY` secret and publishes the
-release with `latest.json`. The optional `T7_DEFAULT_SERVER` repository
-variable sets the address prefilled for first-time users.
+release with `latest.json`. The version's entry in `CHANGELOG.md` becomes the
+release notes, and a tag whose version has no entry fails before anything is
+published. The optional `T7_DEFAULT_SERVER` repository variable sets the
+address prefilled for first-time users.
 
 After the Release workflow succeeds, **Deploy released server** advances
 `deploy/t7-server` to the commit tagged by the latest stable GitHub release.

@@ -216,6 +216,7 @@ impl App {
         let mut quality = self.settings.screen_quality;
         let mut close = false;
         let mut test_sound = false;
+        let mut whats_new = false;
         let was_capturing = dlg.capture.is_some();
         let level = Level { db: self.voice.shared.level_db(), open: self.voice.shared.transmitting() };
         let height = (ctx.content_rect().height() - AROUND_SETTINGS_H).clamp(240.0, SETTINGS_H);
@@ -252,7 +253,7 @@ impl App {
                             &mut dlg.capture,
                             &mut dlg.binding_error,
                         ),
-                        SettingsPage::About => about_page(ui, &self.updater),
+                        SettingsPage::About => whats_new = about_page(ui, &self.updater),
                     }
                 });
                 ui.add_space(14.0);
@@ -294,6 +295,9 @@ impl App {
             self.settings_dialog = None;
         } else if page == SettingsPage::Voice {
             ctx.request_repaint_after(Duration::from_millis(50)); // live level meter
+        }
+        if whats_new {
+            self.open_whats_new();
         }
     }
 }
@@ -471,10 +475,15 @@ fn sharing_page(ui: &mut egui::Ui, quality: &mut Quality) {
     row_hint(ui, "Higher quality needs a faster upload. You can also change it each time you start sharing.");
 }
 
-fn about_page(ui: &mut egui::Ui, updater: &Updater) {
-    row(ui, "Version", |ui| ui.label(RichText::new(crate::update::VERSION).color(theme::TEXT)));
+/// Returns whether What's new was clicked.
+fn about_page(ui: &mut egui::Ui, updater: &Updater) -> bool {
+    let whats_new = row(ui, "Version", |ui| {
+        ui.label(RichText::new(crate::update::VERSION).color(theme::TEXT));
+        ui.add(Btn::secondary("What's new").small()).clicked()
+    });
     if !updater.enabled() {
-        return row_hint(ui, "This build doesn't update itself.");
+        row_hint(ui, "This build doesn't update itself.");
+        return whats_new;
     }
     row(ui, "Updates", |ui| {
         let state = match updater.status() {
@@ -489,4 +498,5 @@ fn about_page(ui: &mut egui::Ui, updater: &Updater) {
             updater.check_now();
         }
     });
+    whats_new
 }

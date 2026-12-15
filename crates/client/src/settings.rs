@@ -11,6 +11,7 @@ use crate::audio::AudioSettings;
 use crate::bindings::{BackgroundShortcuts, Bindings};
 use crate::net::ServerKey;
 use crate::screen::Quality;
+use crate::update::VERSION;
 
 #[derive(Serialize, Deserialize, Default, Clone, PartialEq, Debug)]
 #[serde(default)]
@@ -31,6 +32,16 @@ pub struct Settings {
     /// Made on the first connect.
     pub identity_key: Option<IdentityKey>,
     pub screen_quality: Quality,
+    /// The last version whose What's new the person opened or closed. A
+    /// value that isn't a version reads as missing.
+    pub notes_seen: Option<String>,
+}
+
+impl Settings {
+    /// Settings for a computer T7 hasn't run on: nothing to tell about this version.
+    fn first_start() -> Self {
+        Self { notes_seen: Some(VERSION.to_owned()), ..Self::default() }
+    }
 }
 
 /// A new identity, from the system's randomness.
@@ -63,7 +74,7 @@ impl Store {
         };
         match data_dir() {
             Some(dir) => Self::at(dir.join(file)),
-            None => (Self { path: None, saved: Settings::default() }, Settings::default(), None),
+            None => (Self { path: None, saved: Settings::default() }, Settings::first_start(), None),
         }
     }
 
@@ -78,7 +89,7 @@ impl Store {
                 Err(e) => (e.to_string(), identity_key_in(&text)),
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return (Self { path: Some(path), saved: Settings::default() }, Settings::default(), None);
+                return (Self { path: Some(path), saved: Settings::default() }, Settings::first_start(), None);
             }
             Err(e) => (e.to_string(), None),
         };
@@ -234,6 +245,30 @@ mod tests {
         assert!(!path.exists());
     }
 
+    #[test]
+    fn a_first_start_has_seen_this_versions_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let (mut store, settings, notice) = Store::at(path.clone());
+        assert_eq!((settings.notes_seen.as_deref(), notice), (Some(VERSION), None));
+        store.save(&settings);
+        let (_, reread, _) = Store::at(path);
+        assert_eq!(reread.notes_seen.as_deref(), Some(VERSION), "the first saved settings have it");
+    }
+
+    #[test]
+    fn a_failed_save_leaves_the_notes_unseen_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "nickname = 'Santi'\n").unwrap();
+        let (mut store, mut settings, _) = Store::at(path.clone());
+        settings.notes_seen = Some(VERSION.to_owned());
+        std::fs::create_dir(path.with_extension("toml.tmp")).unwrap();
+        store.save(&settings);
+        let (_, reread, _) = Store::at(path);
+        assert_eq!(reread.notes_seen, None, "so the next launch offers them again");
+    }
+
     #[cfg(unix)]
     #[test]
     fn only_its_owner_can_read_the_file() {
@@ -266,6 +301,7 @@ mod tests {
             folded: [(ServerKey::of("1.2.3.4"), ["Games".to_owned()].into())].into(),
             identity_key: Some(new_identity_key()),
             screen_quality: Quality::P1080_60,
+            notes_seen: Some("0.12.0".into()),
         };
         let text = toml::to_string(&s).unwrap();
         assert_eq!(toml::from_str::<Settings>(&text).unwrap(), s);
