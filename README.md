@@ -295,61 +295,23 @@ crates/
   client/   t7-client: egui UI, CPU-rendered, + background network thread
 ```
 
-- **Protocol:** length-prefixed [postcard](https://docs.rs/postcard) frames over TLS 1.3 on TCP.
-  Compact varint binary, so most messages are a handful of bytes. Versioned handshake.
-- **Voice:** 48 kHz mono Opus (pure-Rust `opus1`) in 20 ms frames at 32 kbps, sent
-  as UDP datagrams on the same port, each encrypted with the sender's or the
-  listener's key (see [Security](#security)). The server forwards frames to
-  everyone else in the speaker's channel without decoding the audio, skips
-  listeners with sound off, and rate-limits senders. Clients keep a ~60 ms jitter
-  buffer per speaker. Each packet carries a low-bitrate copy of the previous frame
-  (Opus in-band FEC), so a single lost packet is rebuilt; longer gaps are concealed.
-- **Screen sharing:** H.264 frames travel over the voice link, at most 1162
-  bytes of a frame per datagram and 512 datagrams per frame. The sharer
-  spreads a frame's datagrams over 16 ms. The server forwards them without
-  decoding to those in the sharer's channel who chose to watch, and drops a
-  sharer's video past 12 Mbit/s or while they may not speak; once one part of
-  a frame is over the limit, the rest of that frame goes too. A frame still
-  missing parts 100 ms after its latest one is lost. A viewer that starts
-  watching, or loses a frame, asks the sharer for a keyframe through the
-  server every 250 ms until one arrives, since a still screen sends nothing
-  until asked. A frame that reaches the sharer's network thread over 100 ms
-  after it was encoded is dropped, along with the frames after it, and the
-  sharer encodes a keyframe at once. The server passes on at most one request per sharer
-  every 250 ms. A viewer watches up to 4 screens at once. Changing channels
-  ends your share and everything you watch. Each watched screen decodes on a
-  thread of its own. All of them draw in one Screens window, which redraws only
-  the screen that has a new picture, so the main window doesn't repaint for
-  video. For the shelf's stills, a client asks the server for a preview: the
-  server asks the sharer for a keyframe and forwards that one keyframe to
-  whoever asked, up to 8 asks at once and one more per second after that; in
-  testing that keyframe was 10 to 41 KB at 1080p. The client decodes it once
-  on a thread of its own, scaled to the pixels the shelf draws it at, then
-  drops the decoder. Stills come when you join a channel, when someone starts
-  sharing, and when you point at one, never on a timer.
-- **Sound cleanup** (`crates/client/src/dsp.rs`), on the microphone, 10 ms at a time:
-  high-pass filter and WebRTC AEC3 echo cancellation (pure-Rust `sonora`), then
-  RNNoise noise suppression (`nnnoiseless`), then WebRTC AGC2 adaptive gain. Voice
-  activation opens only for frames RNNoise rates as speech *and* above the level
-  threshold, so keyboards and fans don't open the mic; the 40 ms before an onset
-  are sent too, so first syllables survive. In an offline comparison on synthetic
-  scenes, RNNoise removed ~20 dB more fan noise than WebRTC's own suppressor while
-  distorting speech less, and AEC3 + RNNoise removed ~69 dB of speaker echo. The
-  chain costs ~0.12 ms per 10 ms of audio (about 1% of one core).
-- **Server:** each connection gets a reader loop and a writer task. All state lives
-  in one core task (no locks, a total order of events). Broadcasts are serialised
-  once and shared (`Arc<[u8]>`) across recipients. Writers batch queued frames into
-  one flush. Slow clients whose 1024-frame queue overflows are dropped instead of
-  stalling everyone. Chat has a per-client rate limit, and handshakes and idle
-  connections have timeouts.
-- **Client:** immediate-mode egui UI drawn on the CPU (winit + softbuffer + a
-  software rasterizer). No GPU driver is loaded: an empty OpenGL window alone
-  commits ~66 MB, more than eight times this whole client. The UI redraws only on
-  input or network events, and a full redraw takes ~1.0 ms (median, 1100×720, the
-  `frame_time` test), so it
-  sits at ~0% CPU when idle. Networking runs on its own thread with a
-  current-thread tokio runtime. Icons are painted vectors (no image assets).
-  Settings live in `T7/settings.toml` in the user's config directory.
+The design notes sit in the module docs next to the code: framing in
+`crates/proto/src/lib.rs`, voice and video datagrams in
+`crates/proto/src/voice.rs`, the server core in `crates/server/src/state.rs`,
+the voice pipeline in `crates/client/src/audio.rs` and `dsp.rs`, networking in
+`net.rs`, and CPU rendering in `shell.rs`. What they don't say:
+
+- **Screen sharing:** once one part of a frame is over the sharer's bitrate
+  limit, the rest of that frame is dropped too. Every watched screen draws in
+  one Screens window, which redraws only the screen that has a new picture, so
+  the main window doesn't repaint for video. A still for the shelf is decoded
+  once, on a thread of its own, at the size the shelf draws it. Stills come
+  when you join a channel, when someone starts sharing, and when you point at
+  one, never on a timer. In testing a 1080p still's keyframe was 10 to 41 KB.
+- **Sound cleanup:** in an offline comparison on synthetic scenes, AEC3 +
+  RNNoise removed ~69 dB of speaker echo.
+- **Client:** a full redraw takes ~1.0 ms (median, 1100×720, the `frame_time`
+  test), so the client sits at ~0% CPU when idle.
 
 Measured on Windows 11 (release build, median of 5 runs, other apps running).
 On a call, one other person talks the whole time:
@@ -363,19 +325,19 @@ On a call, one other person talks the whole time:
 
 ## Development
 
+CI runs these on every pull request:
+
 ```sh
-cargo nextest run --workspace                # unit + end-to-end server tests
-cargo nextest run -p t7-server               # just the crate you changed
-cargo run --example bot -- 127.0.0.1:9988    # fill a server with demo users
-cargo run --example bot -- 127.0.0.1:9988 500   # crude load test
-cargo test -p t7-client snapshots -- --ignored  # every screen to PNG, in target/snapshots
-cargo test --release -p t7-client frame_time -- --ignored --nocapture   # time a full redraw
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo nextest run --workspace --locked
+cargo test --workspace --doc --locked
 ```
 
-Tests run with [cargo-nextest](https://nexte.st) (`cargo install cargo-nextest --locked`),
-which runs the tests of every crate at once instead of one crate after another.
-`cargo test --workspace` works too, just slower. nextest skips doctests; run
-`cargo test --workspace --doc` for those.
+Install [cargo-nextest](https://nexte.st) with `cargo install cargo-nextest --locked`.
+`cargo test --release -p t7-client frame_time -- --ignored --nocapture` times a
+full redraw. `crates/server/examples/bot.rs` and `crates/client/src/app/snapshot.rs`
+say how to run the demo bots and the UI snapshots.
 
 On macOS, four end-to-end ban tests are skipped. They connect from 127.0.0.2
 to 127.0.0.4, and macOS sets up only 127.0.0.1 on its loopback interface. CI
