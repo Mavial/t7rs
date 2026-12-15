@@ -7,8 +7,9 @@ RUN cargo build --release --locked -p t7-server
 
 FROM gcr.io/distroless/cc-debian12
 COPY --from=build /src/target/release/t7-server /usr/local/bin/t7-server
-# Config, channel tree, roles, bans and TLS certificate live in this volume;
-# a default t7-server.toml and a new certificate are made on first start.
+# This volume holds the config, channel tree, roles, bans, TLS certificate,
+# chat history (chat.sqlite3) and shared files (files/). Back it up.
+# A default t7-server.toml and a new certificate are made on first start.
 VOLUME /data
 WORKDIR /data
 EXPOSE 9988/tcp
