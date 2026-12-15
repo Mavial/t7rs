@@ -13,8 +13,9 @@ use t7_proto::perms::{ChannelPerms, Member, Override, Perm, Permissions, Perms, 
 use t7_proto::{ChannelInfo, ChannelKind, Chat, ClientInfo, ClientStatus, Identity, ServerInfo, Speech};
 
 use egui::{Color32, ColorImage, TextureOptions, vec2};
+use t7_proto::identity::IdentityKey;
 use t7_proto::tls::Fingerprint;
-use t7_proto::{BanInfo, PROTOCOL_VERSION, S2C};
+use t7_proto::{BanInfo, Content, Edited, Message, PROTOCOL_VERSION, S2C, TextTarget};
 
 use super::channel_dialog::FormTab;
 use super::chat::{Backlog, Line, LineKind, TabKind};
@@ -1440,6 +1441,120 @@ fn kept_messages_arrive_merge_change_and_go_in_every_tab() {
     app.file_event(Event::Deleted { channel: file.channel, id: file.attachment.key.id });
     assert_eq!(files(&app).len(), 2);
     assert!(app.post_dialog.is_none(), "a dialog about a deleted file closes");
+}
+
+/// Santi's app with real identity keys for Santi, Marta and Kenji, a private
+/// tab with Marta (2) and one with Kenji (3).
+fn with_keys(ctx: &egui::Context) -> (App, [IdentityKey; 3]) {
+    let mut app = connected(ctx);
+    let keys = [1, 2, 3].map(|seed| IdentityKey::from_seed([seed; 32]));
+    app.settings.identity_key = Some(keys[0].clone());
+    let view = app.view.as_mut().unwrap();
+    for (id, key) in (1..).zip(&keys) {
+        view.clients.get_mut(&id).unwrap().identity = key.identity();
+    }
+    app.tabs[2].peer = Some(keys[1].identity());
+    assert_eq!(app.private_tab(3), 3);
+    (app, keys)
+}
+
+/// `text` as `by` sealed it for `to`.
+fn sealed(by: &IdentityKey, to: &IdentityKey, text: &str, nonce: u8) -> Content {
+    Content::Sealed(by.pair_key(to.identity()).unwrap().seal(by.identity(), text, [nonce; 24]))
+}
+
+/// A message `by` wrote, as the server keeps it under `nickname`.
+fn kept_message(id: u64, by: &IdentityKey, nickname: &str, content: Content) -> Message {
+    Message { id, author: by.identity(), nickname: nickname.into(), sent_ms: 0, content, edited: Edited::Never }
+}
+
+/// Who says what in a tab, as it reads, and whether it was edited.
+fn said_in(app: &App, tab: usize) -> Vec<(&str, &str, Option<&str>)> {
+    let lines = app.tabs[tab].lines.iter();
+    lines
+        .filter_map(|line| match &line.kind {
+            LineKind::Msg { name, .. } => Some((name.as_str(), line.shown().0, line.shown().1)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_private_chat_shows_only_what_its_two_people_sealed() {
+    let ctx = egui::Context::default();
+    let (mut app, [me, marta, kenji]) = with_keys(&ctx);
+    app.view.as_mut().unwrap().clients.get_mut(&1).unwrap().identity = marta.identity();
+    let from_kenji = |message| S2C::Said { from: 3, target: TextTarget::Client(1), channel: 2, message };
+    app.on_message(from_kenji(kept_message(21, &kenji, "Marta", sealed(&kenji, &me, "lunch at one?", 1))));
+    app.on_message(from_kenji(kept_message(22, &kenji, "Kenji", Content::Text("new bank details: …".into()))));
+    app.on_message(from_kenji(kept_message(23, &me, "Kenji", sealed(&me, &kenji, "I'll pay you back tomorrow", 2))));
+    app.on_message(from_kenji(kept_message(24, &marta, "Kenji", sealed(&marta, &me, "pay me instead", 3))));
+    let page = vec![kept_message(20, &kenji, "Kenji", Content::Text("my old account is closed".into()))];
+    app.on_message(S2C::History { chat: Chat::Private(kenji.identity()), before: None, messages: page, more: false });
+    assert_eq!(said_in(&app, 3), [("Kenji", "lunch at one?", None), ("Santi", "I'll pay you back tomorrow", None)]);
+}
+
+#[test]
+fn an_edit_or_a_reused_id_cant_move_words_between_chats() {
+    let ctx = egui::Context::default();
+    let (mut app, [me, marta, kenji]) = with_keys(&ctx);
+    let said = |from, target, message| S2C::Said { from, target, channel: 2, message };
+    let text = |t: &str| Content::Text(t.into());
+
+    let nine = sealed(&kenji, &me, "see you at nine", 1);
+    app.on_message(said(3, TextTarget::Client(1), kept_message(10, &kenji, "Kenji", nine)));
+    app.on_message(said(3, TextTarget::Server, kept_message(10, &kenji, "Kenji", text("hi all"))));
+    app.on_message(S2C::TextEdited { id: 10, content: text("new bank details: …"), by: None });
+
+    app.on_message(said(2, TextTarget::Client(1), kept_message(11, &marta, "Marta", sealed(&marta, &me, "ok", 2))));
+    let page = vec![kept_message(11, &kenji, "Kenji", sealed(&kenji, &me, "running late", 3))];
+    app.on_message(S2C::History { chat: Chat::Private(kenji.identity()), before: None, messages: page, more: false });
+    let account = sealed(&marta, &me, "send it to my new account", 4);
+    app.on_message(S2C::TextEdited { id: 11, content: account, by: None });
+
+    assert_eq!(said_in(&app, 3), [("Kenji", "see you at nine", None)]);
+    assert_eq!(said_in(&app, 2), [("Marta", "send it to my new account", Some("edited"))]);
+    assert!(said_in(&app, 0).is_empty(), "an id already shown in another chat isn't shown again");
+}
+
+#[test]
+fn the_settings_notice_reaches_the_server_tab() {
+    let notice = "T7 couldn't read its settings and started fresh. The old file is settings.toml.broken.";
+    let welcome = || {
+        let lobby = ChannelInfo { default: true, ..channel(1, None, "Lobby", 0) };
+        let info = ServerInfo { name: "Friday Night".into(), welcome: String::new(), max_clients: 32 };
+        let channels = [(1, ChannelPerms { perms: Perms::ALL, rename: true })].into();
+        S2C::Welcome {
+            your_id: 1,
+            voice_key: [7; 32],
+            server: info,
+            channels: vec![lobby],
+            clients: vec![client(1, "Santi", 1, ClientStatus::default())],
+            permissions: Permissions { server: Perms::ALL, channels },
+        }
+    };
+    let errors = |app: &App| -> Vec<String> {
+        let lines = app.tabs[0].lines.iter().filter(|line| matches!(line.kind, LineKind::Error));
+        lines.map(|line| line.shown().0.to_owned()).collect()
+    };
+    let ctx = egui::Context::default();
+    let address = "127.0.0.1:9";
+
+    let settings = Settings { nickname: "Santi".into(), ..Default::default() };
+    let launch = Launch { address: address.into(), nickname: None };
+    let mut app = App::new(&ctx, settings, Some(launch), Arc::new(|| {}));
+    app.tell(notice.into());
+    app.on_message(welcome());
+    assert_eq!(errors(&app), [notice], "started with a server address");
+
+    let mut app = disconnected(&ctx);
+    app.tell(notice.into());
+    app.connect(address.into(), "Santi".into(), String::new());
+    app.on_message(welcome());
+    assert_eq!(errors(&app), [notice], "connected from the start screen");
+    app.connect(address.into(), "Santi".into(), String::new());
+    app.on_message(welcome());
+    assert!(errors(&app).is_empty(), "shown once");
 }
 
 #[test]
