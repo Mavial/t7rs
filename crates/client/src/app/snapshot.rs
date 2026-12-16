@@ -1011,6 +1011,34 @@ fn click(canvas: &mut Canvas, frame: &mut usize, text: &str) {
     click_at(canvas, frame, pos.unwrap_or_else(|| panic!("missing visible control: {text}")));
 }
 
+/// Taps the topmost control that shows `text`: the move, press and release
+/// arrive in one frame, as a trackpad tap or a quick click often does.
+fn tap(canvas: &mut Canvas, frame: &mut usize, text: &str) {
+    let mut pos = None;
+    canvas.draw_observing(canvas.input(*frame), |shapes| {
+        for shape in shapes {
+            if let egui::Shape::Text(t) = &shape.shape
+                && t.galley.text() == text
+            {
+                pos = Some(t.pos + t.galley.size() / 2.0);
+            }
+        }
+    });
+    let pos = pos.unwrap_or_else(|| panic!("missing visible control: {text}"));
+    let mut raw = canvas.input(*frame);
+    *frame += 1;
+    raw.events.push(egui::Event::PointerMoved(pos));
+    for pressed in [true, false] {
+        raw.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        });
+    }
+    canvas.draw(raw);
+}
+
 fn click_at(canvas: &mut Canvas, frame: &mut usize, pos: egui::Pos2) {
     tick(canvas, frame, Some(egui::Event::PointerMoved(pos)));
     for pressed in [true, false] {
@@ -1781,6 +1809,28 @@ fn whats_new_opens_from_the_banner_and_from_about() {
     tick(&mut canvas, &mut frame, None);
     click(&mut canvas, &mut frame, "Close");
     assert!(canvas.app.whats_new.is_none() && canvas.app.settings_dialog.is_some(), "back in Settings");
+}
+
+#[test]
+fn whats_new_tapped_open_in_settings_shows_on_top() {
+    let mut frame = 0;
+    let mut canvas = Canvas::new((1100, 720), |ctx| updated(connected(ctx)), 1.0);
+    tick(&mut canvas, &mut frame, None);
+    tap(&mut canvas, &mut frame, "What's new");
+    tick(&mut canvas, &mut frame, None);
+    tap(&mut canvas, &mut frame, "Close");
+    assert!(canvas.app.whats_new.is_none());
+
+    // Opened from the banner first, the notes sit below a Settings opened
+    // later, unless only one of the two is drawn.
+    let page = settings_on(&canvas.ctx, SettingsPage::About).settings_dialog;
+    canvas.app.settings_dialog = page;
+    tick(&mut canvas, &mut frame, None);
+    tap(&mut canvas, &mut frame, "What's new");
+    tick(&mut canvas, &mut frame, None);
+    tap(&mut canvas, &mut frame, "Close");
+    assert!(canvas.app.whats_new.is_none(), "its Close button is on top and takes the tap");
+    assert!(canvas.app.settings_dialog.is_some(), "back in Settings");
 }
 
 #[test]
