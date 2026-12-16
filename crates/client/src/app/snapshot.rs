@@ -360,7 +360,7 @@ fn about_with_updates(ctx: &egui::Context) -> App {
 /// What's new with two versions' notes, the newer one not seen yet.
 fn two_versions_of_notes(ctx: &egui::Context) -> App {
     const NOTES: &str = "## 0.12.0 (2026-12-20)\n\n### New\n\n\
-        - **Edit and delete.** Right-click a message, or hover it and click the three dots, to edit or delete it.\n\
+        - **Edit and delete.** Hover a message and click the pencil to edit it right where it is.\n\
         - **What's new.** These notes, shown once after each update.\n\n\
         ### Changed\n\n\
         - Only you can read `settings.toml`.\n\n\
