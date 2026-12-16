@@ -336,6 +336,22 @@ fn settings_on(ctx: &egui::Context, page: SettingsPage) -> App {
 
 type Scene = (&'static str, (u32, u32), fn(&egui::Context) -> App);
 
+/// What's new with two versions' notes, the newer one not seen yet.
+fn two_versions_of_notes(ctx: &egui::Context) -> App {
+    const NOTES: &str = "## 0.12.0 (2026-12-20)\n\n### New\n\n\
+        - **Edit and delete.** Right-click a message, or hover it and click the three dots, to edit or delete it.\n\
+        - **What's new.** These notes, shown once after each update.\n\n\
+        ### Changed\n\n\
+        - Only you can read `settings.toml`.\n\n\
+        ## 0.11.0 (2026-11-28)\n\n### New\n\n\
+        - **Screen sharing.** Share a screen or a window with your channel.\n\
+        - **Sound packs.** Put WAV files in the `sounds` folder to replace T7's chimes.\n";
+    let mut app = connected(ctx);
+    let entries = t7_proto::changelog::parse(NOTES).expect("the notes read");
+    app.whats_new = Some(whats_new::Dialog::new(&entries, &entries[..1]));
+    app
+}
+
 fn attachment_thread(ctx: &egui::Context) -> App {
     use t7_proto::files::{Attachment, ChannelFile, Cursor, Event};
     let mut capture = Canvas::new((860, 480), connected, 1.0);
@@ -420,6 +436,8 @@ const SCENES: &[Scene] = &[
         app.open_whats_new();
         app
     }),
+    ("78-whats-new-two-versions", (1100, 720), two_versions_of_notes),
+    ("79-whats-new-two-versions-small", (760, 480), two_versions_of_notes),
     ("70-settings-set-aside", (1100, 720), |ctx| {
         let mut app = App::new(ctx, santi(), None, Arc::new(|| {}));
         let notice = "T7 couldn't read its settings and started fresh. The old file is settings.toml.broken. \
