@@ -186,10 +186,10 @@ impl App {
             if cancel {
                 self.disconnect();
             }
-        } else if self.first_run() {
-            self.first_run_form(ui);
         } else {
-            self.join_a_server(ui);
+            // A notice can make a start screen taller than a small window.
+            let scroll = egui::ScrollArea::vertical().id_salt("start").auto_shrink(false);
+            scroll.show(ui, |ui| if self.first_run() { self.first_run_form(ui) } else { self.join_a_server(ui) });
         }
     }
 
@@ -203,7 +203,7 @@ impl App {
             ui.add_space(2.0);
             let note = "Enter an address a friend gave you, or pick one you've used before.";
             ui.label(RichText::new(note).color(theme::TEXT_DIM));
-            notice(ui, self.notice.as_deref());
+            notice(ui, self.notice.as_ref());
             if let Some(err) = &self.last_error {
                 ui.add_space(8.0);
                 ui.label(RichText::new(err).color(theme::RED));
@@ -231,7 +231,7 @@ impl App {
         self.open_connect_form();
         let enter = self.pressed.remove(&Action::FirstConnect);
         let tip = self.settings.bindings.hint(ui.ctx(), Action::FirstConnect, "Connect");
-        let (error, notice_text) = (self.last_error.as_deref(), self.notice.as_deref());
+        let (error, told) = (self.last_error.as_deref(), self.notice.as_ref());
         let form = self.form.as_mut().expect("form open");
         let mut submit = false;
         ui.vertical_centered(|ui| {
@@ -241,7 +241,7 @@ impl App {
             ui.label(RichText::new("Welcome to T7").size(17.0).color(theme::TEXT));
             ui.add_space(2.0);
             ui.label(RichText::new("Pick a nickname and enter the address of a server.").color(theme::TEXT_DIM));
-            notice(ui, notice_text);
+            notice(ui, told);
             ui.add_space(14.0);
             ui.allocate_ui_with_layout(vec2(FORM_W, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(FORM_W);
@@ -356,12 +356,33 @@ impl App {
     }
 }
 
-/// A line about T7 itself, under a start screen's heading.
-fn notice(ui: &mut egui::Ui, text: Option<&str>) {
-    let Some(text) = text else { return };
-    ui.add_space(10.0);
-    ui.scope(|ui| {
-        ui.set_max_width(FORM_W);
-        ui.label(RichText::new(text).color(theme::RED));
-    });
+/// A note about T7 itself under a start screen's heading, in a box as wide as
+/// the form below it. Its icon is red when the person has something to do.
+fn notice(ui: &mut egui::Ui, notice: Option<&settings::Notice>) {
+    const PAD: egui::Vec2 = vec2(10.0, 8.0);
+    const ICON: f32 = 16.0;
+    const GAP: f32 = 8.0;
+    const SIZE: f32 = 12.5;
+    /// The height of the font's capitals, in sizes.
+    const CAPS: f32 = 0.69;
+    let Some(notice) = notice else { return };
+    ui.add_space(14.0);
+    let wrap = FORM_W - 2.0 * PAD.x - ICON - GAP;
+    let text = ui.painter().layout(notice.text.clone(), FontId::proportional(SIZE), theme::TEXT_DIM, wrap);
+    let (rect, _) = ui.allocate_exact_size(vec2(FORM_W, text.size().y + 2.0 * PAD.y), Sense::hover());
+    let p = ui.painter();
+    p.rect(rect, 8.0, theme::SURFACE, Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside);
+    // On the middle of the first line's capitals, however many lines there are.
+    let baseline = text.rows.first().and_then(|row| Some(row.pos.y + row.glyphs.first()?.pos.y));
+    let first_line = baseline.map_or(text.size().y / 2.0, |y| y - CAPS * SIZE / 2.0);
+    let icon = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + PAD.x + ICON / 2.0, rect.top() + PAD.y + first_line),
+        vec2(ICON, ICON),
+    );
+    let color = match notice.severity {
+        settings::Severity::Warning => theme::AMBER,
+        settings::Severity::Error => theme::RED,
+    };
+    icons::paint(p, icon, Icon::Warning, color);
+    p.galley(rect.min + vec2(PAD.x + ICON + GAP, PAD.y), text, theme::TEXT_DIM);
 }

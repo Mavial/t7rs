@@ -12,8 +12,9 @@ use ureq::http::Uri;
 
 use super::App;
 use super::chat::{Line, LineKind};
-use super::key_bindings::modal_closed;
-use super::posts::{Owned, PostAction, Rights};
+use super::key_bindings::{EDITOR, EDITOR_NAME, modal_closed};
+use super::posts::{Editing, Owned, PostAction, Rights};
+use super::widgets::{dialog_footer, dialog_header, field_label, text_input};
 use crate::bindings::Action;
 use crate::file_transfer::{self, Cancel, Download, Operation, Outcome, Source, Task, Update};
 use crate::icons::{self, Icon};
@@ -155,6 +156,16 @@ impl Files {
             PreviewKey::File(file.channel, file.attachment.key.id, ImageSize::Thumbnail),
             Preview::Ready(texture),
         );
+    }
+
+    /// The file whose details are open.
+    pub(super) fn detail_id(&self) -> Option<FileId> {
+        self.detail.as_ref().map(|file| file.attachment.key.id)
+    }
+
+    /// Whether `editing` is about the file whose details are open.
+    pub(super) fn editing_detail(&self, editing: Option<&Editing>) -> bool {
+        editing.is_some_and(|editing| self.detail_id().is_some_and(|id| editing.target.is_file(id)))
     }
 
     #[cfg(test)]
@@ -800,8 +811,7 @@ impl Files {
             let mut channels: Vec<_> = self.readable.iter().filter_map(|id| view.channels.get(id)).collect();
             channels.sort_by(|a, b| a.name.cmp(&b.name));
             ui.horizontal(|ui| {
-                let search =
-                    super::widgets::text_input(&mut self.library.query).hint_text("Search files").char_limit(60);
+                let search = text_input(&mut self.library.query).hint_text("Search files").char_limit(60);
                 if ui.add(search.desired_width((ui.available_width() * 0.61).max(100.0))).changed() {
                     self.library.rows.clear();
                     self.library.pending = None;
@@ -967,8 +977,11 @@ impl App {
                 self.tabs[1]
                     .lines
                     .retain(|line| !matches!(&line.kind, LineKind::File(f) if f.attachment.key.id == *id));
-                if self.post_dialog.as_ref().is_some_and(|dialog| dialog.is_about_file(*id)) {
-                    self.post_dialog = None;
+                if self.deleting.as_ref().is_some_and(|target| target.is_file(*id)) {
+                    self.deleting = None;
+                }
+                if self.editing.as_ref().is_some_and(|editing| editing.target.is_file(*id)) {
+                    self.editing = None;
                 }
             }
             _ => {}
@@ -1016,6 +1029,9 @@ impl App {
     pub(super) fn file_detail(&mut self, ctx: &egui::Context) {
         let Some(file) = self.files.detail.clone() else { return };
         let Some(view) = &self.view else { return };
+        if self.files.editing_detail(self.editing.as_ref()) {
+            return self.edit_file_detail(ctx);
+        }
         let here = view.my_channel() == Some(file.channel);
         let channel = view.channels.get(&file.channel).map_or("Channel", |ch| ch.name.as_str());
         let rights = Rights::of_file(view, &file);
@@ -1024,40 +1040,83 @@ impl App {
         let mut close = false;
         let mut change = None;
         let modal = theme::modal("file-detail").show(ctx, |ui| {
-            let width: f32 = if image_preview::is_image_name(&file.attachment.name) { 960.0 } else { 392.0 };
-            ui.set_width(width.min(ctx.content_rect().width() - 48.0).max(1.0));
-            ui.label(RichText::new(&file.attachment.name).size(17.0).strong().color(theme::TEXT));
-            ui.add_space(8.0);
+            let width: f32 = if image_preview::is_image_name(&file.attachment.name) { 960.0 } else { 420.0 };
+            let width = width.min(ctx.content_rect().width() - 48.0).max(1.0);
+            ui.set_width(width);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                let tools = [
+                    (rights.edit, Icon::Pencil, "Edit"),
+                    (rights.delete, Icon::Trash, "Delete"),
+                    (true, Icon::Cross, "Close"),
+                ];
+                let tools_w = tools.iter().filter(|(shown, ..)| *shown).count() as f32 * 30.0;
+                let name = super::widgets::truncated(
+                    ui,
+                    &file.attachment.name,
+                    egui::FontId::proportional(17.0),
+                    theme::TEXT,
+                    width - tools_w - 12.0,
+                );
+                let (rect, _) = ui.allocate_exact_size(vec2(width - tools_w, 28.0), egui::Sense::hover());
+                let y = rect.center().y - name.size().y / 2.0;
+                ui.painter().galley(egui::pos2(rect.left(), y), name, theme::TEXT);
+                for (shown, icon, verb) in tools {
+                    if !shown {
+                        continue;
+                    }
+                    let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), egui::Sense::click());
+                    let lit = resp.hovered();
+                    if lit {
+                        ui.painter().rect_filled(rect, egui::CornerRadius::same(6), theme::SURFACE_HOVER);
+                    }
+                    let ink = match (lit, icon) {
+                        (true, Icon::Trash) => theme::RED,
+                        (true, _) => theme::TEXT,
+                        (false, _) => theme::TEXT_DIM,
+                    };
+                    let glyph = if icon == Icon::Cross { 12.0 } else { 16.0 };
+                    icons::paint(
+                        ui.painter(),
+                        egui::Rect::from_center_size(rect.center(), vec2(glyph, glyph)),
+                        icon,
+                        ink,
+                    );
+                    let label = if icon == Icon::Cross { verb.to_owned() } else { format!("{verb} file") };
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(label).clicked() {
+                        match icon {
+                            Icon::Pencil => change = Some(PostAction::Edit(Owned::File(file.clone()))),
+                            Icon::Trash => change = Some(PostAction::Delete(Owned::File(file.clone()))),
+                            _ => close = true,
+                        }
+                    }
+                }
+            });
+            ui.add_space(10.0);
             if let Some(state) = self.files.preview_file(ui, &self.net, &file, ImageSize::Expanded) {
                 if let Preview::Ready(texture) = state {
-                    ui.add(preview_image(ui, texture, vec2(width, (ctx.content_rect().height() - 170.0).max(1.0))));
+                    ui.add(preview_image(ui, texture, vec2(width, (ctx.content_rect().height() - 200.0).max(1.0))));
                 } else {
                     show_preview(ui, state);
                 }
+                ui.add_space(10.0);
             }
-            ui.label(
-                RichText::new(format!("{} · {}", size_label(file.attachment.size), channel)).color(theme::TEXT_DIM),
-            );
-            ui.label(
-                RichText::new(format!("Uploaded by {} · {}", file.attachment.nickname, posted_date(&file)))
-                    .color(theme::TEXT_DIM),
-            );
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
+            if !file.attachment.caption.is_empty() {
+                ui.label(RichText::new(&file.attachment.caption).size(13.5).color(theme::TEXT));
+                ui.add_space(6.0);
+            }
+            let meta = |text: String| RichText::new(text).size(12.5).color(theme::TEXT_DIM);
+            ui.label(meta(format!("{} · {}", size_label(file.attachment.size), channel)));
+            ui.label(meta(format!("Uploaded by {} · {}", file.attachment.nickname, posted_date(&file))));
+            dialog_footer(ui, |ui| {
                 save = ui
                     .add_enabled(!self.files.dialog && self.files.downloading.is_none(), Btn::primary("Save file…"))
                     .clicked();
                 jump = ui.add(Btn::secondary(if here { "Show in chat" } else { "Join and show in chat" })).clicked();
-                if rights.edit && ui.add(Btn::secondary("Edit…")).clicked() {
-                    change = Some(PostAction::Edit(Owned::File(file.clone())));
-                }
-                if rights.delete && ui.add(Btn::danger("Delete…")).clicked() {
-                    change = Some(PostAction::Delete(Owned::File(file.clone())));
-                }
-                close = ui.add(Btn::ghost("Close")).clicked();
             });
         });
-        let changing = change.is_some();
+        let changing = matches!(change, Some(PostAction::Delete(_)));
         if let Some(change) = change {
             self.act_on_post(change);
         }
@@ -1078,8 +1137,66 @@ impl App {
             }
         }
         if save || jump || close || changing || modal_closed(&modal, self.pressed.contains(&Action::DismissDialog)) {
+            self.close_file_detail();
+        }
+    }
+
+    /// The details of a file being edited: its name and message, in the
+    /// same dialog.
+    fn edit_file_detail(&mut self, ctx: &egui::Context) {
+        let Some(editing) = &mut self.editing else { return };
+        let mut save = self.pressed.remove(&Action::SaveEdit);
+        let mut cancel = false;
+        let modal = theme::modal("file-detail").show(ctx, |ui| {
+            ui.set_width(420.0_f32.min(ctx.content_rect().width() - 48.0).max(1.0));
+            dialog_header(ui, "Edit file", "Everyone who can see the channel's files sees the change.");
+            field_label(ui, "Name");
+            let name_id = egui::Id::unique(EDITOR_NAME);
+            let name = ui.add(text_input(&mut editing.name).id(name_id).char_limit(files::NAME_BYTES));
+            if std::mem::take(&mut editing.focus) {
+                name.request_focus();
+            }
+            if !valid_name(&editing.name) {
+                ui.add_space(4.0);
+                ui.label(RichText::new("That file name is not supported").size(12.0).color(theme::RED));
+            }
+            ui.add_space(10.0);
+            field_label(ui, "Message");
+            ui.add(
+                egui::TextEdit::multiline(&mut editing.text)
+                    .id(egui::Id::unique(EDITOR))
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .margin(Margin::symmetric(10, 8))
+                    .font(egui::FontId::proportional(14.0))
+                    .char_limit(t7_proto::MAX_TEXT_LEN)
+                    .hint_text(RichText::new("Optional").color(theme::TEXT_FAINT)),
+            );
+            let ready = editing.ready();
+            dialog_footer(ui, |ui| {
+                save |= ui.add_enabled(ready, Btn::primary("Save")).clicked();
+                cancel = ui.add(Btn::secondary("Cancel")).clicked();
+            });
+        });
+        // Dismissing leaves the edit, not the file.
+        let dismissed = modal_closed(&modal, self.pressed.remove(&Action::DismissDialog));
+        if save {
+            self.save_edit();
+        } else if cancel || dismissed {
+            self.editing = None;
+        }
+        if modal.backdrop_response.clicked() {
+            self.editing = None;
+            self.close_file_detail();
+        }
+    }
+
+    fn close_file_detail(&mut self) {
+        if let Some(file) = self.files.detail.take() {
             self.files.previews.remove(&PreviewKey::File(file.channel, file.attachment.key.id, ImageSize::Expanded));
-            self.files.detail = None;
+            if self.editing.as_ref().is_some_and(|editing| editing.target.is_file(file.attachment.key.id)) {
+                self.editing = None;
+            }
         }
     }
 }

@@ -12,7 +12,7 @@ use crate::sounds::Sound;
 
 pub(super) const CANT_SEAL: &str = "Couldn't seal that private message";
 /// In place of a private message this identity can't open.
-const UNREADABLE: &str = "This message can't be read: it was sealed for another identity.";
+pub(super) const UNREADABLE: &str = "This message can't be read: it was sealed for another identity.";
 
 impl App {
     fn chat_of(&self, tab: usize) -> Option<Chat> {
@@ -89,8 +89,8 @@ impl App {
         let key = self.settings.identity_key.as_ref();
         for line in self.tabs.iter_mut().flat_map(|tab| &mut tab.lines) {
             let Some(post) = line.post().filter(|post| post.id == id) else { continue };
-            if let Some(text) = open(key, post.chat, post.author, content) {
-                line.edit(text, by.map(str::to_owned));
+            if let Some(opened) = open(key, post.chat, post.author, content) {
+                line.edit(opened.text(), by.map(str::to_owned));
             }
         }
     }
@@ -102,7 +102,7 @@ impl App {
         let chat = self.chat_of(tab)?;
         let key = self.settings.identity_key.as_ref();
         let (id, author) = (message.id, message.author);
-        let text = open(key, chat, author, &message.content)?;
+        let text = open(key, chat, author, &message.content)?.text();
         let shown = self.tabs.iter().flat_map(|tab| &tab.lines).filter_map(Line::post);
         if shown.filter(|post| post.id == id).any(|post| (post.chat, post.author) != (chat, author)) {
             tracing::warn!(id, ?chat, "not shown: its id is already shown in another chat or by someone else");
@@ -114,9 +114,10 @@ impl App {
             Chat::Private(_) => self.tabs[tab].title.clone(),
             Chat::Server | Chat::Channel(_) => message.nickname,
         };
-        let post = Post { id, author, mine, chat, text: text.clone() };
+        let shown = text.clone().unwrap_or_else(|| UNREADABLE.to_owned());
+        let post = Post { id, author, mine, chat, text };
         let at = at.unwrap_or_else(|| sent_at(message.sent_ms));
-        Some(Line::new(at, LineKind::Msg { name, post }, text).edited(message.edited))
+        Some(Line::new(at, LineKind::Msg { name, post }, shown).edited(message.edited))
     }
 
     /// `text` sealed so that only this identity and `peer` can read it.
@@ -128,14 +129,30 @@ impl App {
     }
 }
 
+/// A kept message as this identity reads it.
+enum Opened {
+    Text(String),
+    /// Sealed for an identity other than this one.
+    Unreadable,
+}
+
+impl Opened {
+    fn text(self) -> Option<String> {
+        match self {
+            Self::Text(text) => Some(text),
+            Self::Unreadable => None,
+        }
+    }
+}
+
 /// What `content` says as `author` wrote it in `chat`, to the holder of `key`.
 /// `None` if an honest server couldn't have sent it: a private chat holds only
 /// messages sealed by you or the person it is with.
-fn open(key: Option<&IdentityKey>, chat: Chat, author: Identity, content: &Content) -> Option<String> {
+fn open(key: Option<&IdentityKey>, chat: Chat, author: Identity, content: &Content) -> Option<Opened> {
     let Chat::Private(peer) = chat else {
         return Some(match content {
-            Content::Text(text) => text.clone(),
-            Content::Sealed(_) => UNREADABLE.to_owned(),
+            Content::Text(text) => Opened::Text(text.clone()),
+            Content::Sealed(_) => Opened::Unreadable,
         });
     };
     let Content::Sealed(sealed) = content else {
@@ -146,8 +163,8 @@ fn open(key: Option<&IdentityKey>, chat: Chat, author: Identity, content: &Conte
         tracing::warn!(%peer, %author, "not shown: a private message by neither of its two people");
         return None;
     }
-    let opened = key.and_then(|key| key.pair_key(peer)).and_then(|pair| pair.open(author, sealed));
-    Some(opened.unwrap_or_else(|| UNREADABLE.to_owned()))
+    let text = key.and_then(|key| key.pair_key(peer)).and_then(|pair| pair.open(author, sealed));
+    Some(text.map_or(Opened::Unreadable, Opened::Text))
 }
 
 fn sent_at(ms: u64) -> NaiveDateTime {

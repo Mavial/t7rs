@@ -22,6 +22,8 @@ pub const ACCENT_PRESSED: Color32 = Color32::from_rgb(0x1e, 0x6f, 0xab);
 pub const ON_ACCENT: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
 pub const ACCENT_TEXT: Color32 = Color32::from_rgb(0x6a, 0xb4, 0xea);
 pub const ACCENT_BG: Color32 = Color32::from_rgba_premultiplied(0x0e, 0x22, 0x34, 0xa0);
+/// `ACCENT_BG` under the pointer, when all of it can be clicked.
+pub const ACCENT_BG_HOVER: Color32 = Color32::from_rgba_premultiplied(0x12, 0x2b, 0x42, 0xa0);
 
 pub const GREEN: Color32 = Color32::from_rgb(0x49, 0xc9, 0x70);
 pub const AMBER: Color32 = Color32::from_rgb(0xf6, 0xc2, 0x51);

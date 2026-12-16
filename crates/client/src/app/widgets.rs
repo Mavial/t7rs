@@ -194,12 +194,16 @@ const ROW_LABEL_W: f32 = 104.0;
 /// Width of the number box after a slider.
 pub(super) const SLIDER_VALUE_W: f32 = 60.0;
 
+/// Size of a settings row's label, and of text that stands for its value, so
+/// the two share a baseline.
+pub(super) const ROW_TEXT: f32 = 13.0;
+
 /// A settings row: the label in a fixed column so every control starts at the same x.
 pub(super) fn row<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     ui.horizontal(|ui| {
         let color = if ui.is_enabled() { theme::TEXT_DIM } else { theme::TEXT_FAINT };
         let (rect, _) = ui.allocate_exact_size(vec2(ROW_LABEL_W, theme::CONTROL_H), Sense::hover());
-        ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, label, FontId::proportional(13.0), color);
+        ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, label, FontId::proportional(ROW_TEXT), color);
         add(ui)
     })
     .inner
@@ -234,6 +238,20 @@ pub(super) fn value_box(ui: &mut egui::Ui, value: &mut f32, range: std::ops::Ran
             .custom_parser(|s| s.trim_end_matches('%').trim().parse::<f64>().ok().map(|v| v / 100.0)),
     };
     ui.add_sized(vec2(SLIDER_VALUE_W, theme::CONTROL_H), drag);
+}
+
+/// Text that acts like a link: in the accent color, underlined under the pointer.
+pub(super) fn link(ui: &mut egui::Ui, text: &str, size: f32) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(size), theme::ACCENT_TEXT);
+    let (rect, resp) = ui.allocate_exact_size(galley.size(), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), text));
+    if resp.hovered() {
+        let baseline = galley.rows.first().and_then(|row| row.glyphs.first()).map_or(galley.size().y, |g| g.pos.y);
+        let line = egui::Rect::from_min_size(rect.min + vec2(0.0, baseline + 1.5), vec2(rect.width(), 1.0));
+        ui.painter().rect_filled(line, 0.0, theme::ACCENT_TEXT);
+    }
+    ui.painter().galley(rect.min, galley, theme::ACCENT_TEXT);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// A faint explanatory line under a control.

@@ -10,9 +10,9 @@ use t7_proto::model::ServerView;
 use t7_proto::{C2S, ChannelKind, ClientId, Edited, Identity, MessageId, TextTarget};
 
 use super::files::Files;
-use super::key_bindings::{COMPOSER, SEND_BUTTON};
+use super::key_bindings::{COMPOSER, EDITOR, EDITOR_NAME, SEND_BUTTON};
 use super::markdown::Body;
-use super::posts::{Picked, Post, PostAction, Rights, changeable};
+use super::posts::{Band, EditKeys, Editing, Outcome, Picked, Post, PostAction, Rights, changeable, editor};
 use super::sidebar::HEADER_H;
 use super::widgets::{paint_avatar, truncated};
 use super::{App, Conn};
@@ -62,8 +62,9 @@ impl Line {
         }
     }
 
-    pub(super) fn edit(&mut self, text: String, by: Option<String>) {
-        self.body = Body::parse(text.clone());
+    /// The message now says `text`, or can't be read when `None`.
+    pub(super) fn edit(&mut self, text: Option<String>, by: Option<String>) {
+        self.body = Body::parse(text.clone().unwrap_or_else(|| super::history::UNREADABLE.to_owned()));
         if let LineKind::Msg { post, .. } = &mut self.kind {
             post.text = text;
         }
@@ -88,7 +89,7 @@ impl Line {
 
     fn changeable(&self, view: &ServerView, files: &Files) -> Option<(Rights, Picked<'_>)> {
         let (rights, picked) = match &self.kind {
-            LineKind::Msg { post, .. } => (Rights::of(view, post.mine, post.scope()), Picked::Message(post)),
+            LineKind::Msg { post, .. } => (Rights::of_post(view, post), Picked::Message(post)),
             LineKind::File(file) if files.reads(file.channel) => (Rights::of_file(view, file), Picked::File(file)),
             _ => return None,
         };
@@ -565,6 +566,12 @@ impl App {
                     {
                         self.files.pick(ui.ctx());
                     }
+                    if ui.memory(|m| m.has_focus(id))
+                        && self.input.is_empty()
+                        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp))
+                    {
+                        self.edit_last_message();
+                    }
                     let width = (ui.available_width() - 32.0 - ui.spacing().item_spacing.x).max(1.0);
                     let mut layouter = super::markdown::draft_galley;
                     let height = (layouter(ui, &self.input, width).size().y + 12.0).clamp(34.0, draft_cap);
@@ -651,9 +658,19 @@ impl App {
             return empty_chat(ui, &title, &note);
         }
         let today = chrono::Local::now().date_naive();
-        let scroll = egui::ScrollArea::vertical().id_salt(tab.kind).auto_shrink(false).stick_to_bottom(true);
+        // Jumps to a message happen at once: an animated one leaves a chat
+        // held at its newest message springing back there.
+        let scroll =
+            egui::ScrollArea::vertical().id_salt(tab.kind).auto_shrink(false).stick_to_bottom(true).animated(false);
         let mut action = None;
         let mut load_earlier = false;
+        let mut outcome = None;
+        let bindings = &self.settings.bindings;
+        let key = |action| bindings.get(action, None).map(|binding| binding.label(ui.ctx()));
+        let keys = EditKeys { save: key(Action::SendChat), cancel: key(Action::DismissDialog) };
+        // A file's details edit it there instead.
+        let detail = self.files.detail_id();
+        let editing = self.editing.as_mut().filter(|e| detail.is_none_or(|id| !e.target.is_file(id)));
         scroll.show(ui, |ui| {
             egui::Frame::new().inner_margin(Margin { left: 20, right: 20, top: 8, bottom: 8 }).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -665,6 +682,9 @@ impl App {
                     view: self.view.as_ref(),
                     action: &mut action,
                     anchor: tab.anchor,
+                    editing,
+                    keys: &keys,
+                    outcome: &mut outcome,
                 };
                 for entry in entries(&tab.lines) {
                     match entry {
@@ -681,6 +701,24 @@ impl App {
         }
         if let Some(action) = action {
             self.act_on_post(action);
+        }
+        let in_chat = ui.ctx().memory(|m| {
+            m.top_modal_layer().is_none()
+                && m.focused().is_some_and(|id| id == egui::Id::unique(EDITOR) || id == egui::Id::unique(EDITOR_NAME))
+        });
+        if in_chat && self.pressed.remove(&Action::DismissDialog) {
+            outcome = Some(Outcome::Cancel);
+        }
+        if in_chat && self.pressed.remove(&Action::SaveEdit) {
+            outcome = Some(Outcome::Save);
+        }
+        match outcome {
+            Some(Outcome::Save) => self.save_edit(),
+            Some(Outcome::Cancel) => self.editing = None,
+            None => return,
+        }
+        if self.editing.is_none() {
+            self.focus_input = true;
         }
     }
 }
@@ -739,19 +777,41 @@ struct Said<'a> {
     view: Option<&'a ServerView>,
     action: &'a mut Option<PostAction>,
     anchor: Option<MessageId>,
+    /// The post being edited in the chat, if any.
+    editing: Option<&'a mut Editing>,
+    keys: &'a EditKeys,
+    outcome: &'a mut Option<Outcome>,
 }
 
 impl Said<'_> {
     fn show(&mut self, ui: &mut egui::Ui, name: &str, lines: &[Line]) {
-        said_header(ui, name, lines);
+        let column = ui.max_rect().x_range();
+        let x = egui::Rangef::new(column.min - 8.0, column.max + 8.0);
+        let under_header = ui.painter().add(egui::Shape::Noop);
+        let header_top = said_header(ui, name, lines);
         egui::Frame::new().inner_margin(Margin { left: TEXT_X as i8, ..Margin::ZERO }).show(ui, |ui| {
-            for line in lines {
+            for (i, line) in lines.iter().enumerate() {
                 let top = ui.cursor().top();
-                match self.view.and_then(|view| line.changeable(view, self.files)) {
-                    Some((rights, picked)) => changeable(ui, rights, picked, self.action, |ui| {
-                        show_line(ui, line, self.files, self.cache, self.net);
-                    }),
-                    None => show_line(ui, line, self.files, self.cache, self.net),
+                let editing = self.editing.as_deref_mut().filter(|e| e.target.shown_by(line));
+                if let Some(editing) = editing {
+                    if let Some(outcome) = editor(ui, editing, self.keys) {
+                        *self.outcome = Some(outcome);
+                    }
+                    if let LineKind::File(file) = &line.kind {
+                        ui.add_space(10.0);
+                        self.files.chat_attachment(ui, self.net, file);
+                    }
+                } else {
+                    match self.view.and_then(|view| line.changeable(view, self.files)) {
+                        Some((rights, picked)) => {
+                            let slot = if i == 0 { under_header } else { ui.painter().add(egui::Shape::Noop) };
+                            let band = Band { x, top: (i == 0).then_some(header_top - 4.0), slot };
+                            changeable(ui, band, rights, picked, self.action, |ui| {
+                                show_line(ui, line, self.files, self.cache, self.net);
+                            });
+                        }
+                        None => show_line(ui, line, self.files, self.cache, self.net),
+                    }
                 }
                 if self.anchor.is_some() && line.message_id() == self.anchor {
                     let shown = Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
@@ -771,26 +831,47 @@ fn show_line(
     cache: &mut egui_commonmark::CommonMarkCache,
     net: &crate::net::Net,
 ) {
-    if let LineKind::File(file) = &line.kind {
-        if files.reads(file.channel) {
-            if !line.body.text.is_empty() {
-                line.body.show(ui, cache);
-                ui.add_space(4.0);
+    let edited = line.edited.as_deref();
+    match &line.kind {
+        LineKind::File(file) => {
+            if !files.reads(file.channel) {
+                return;
             }
-            files.chat_attachment(ui, net, file);
+            if line.body.text.is_empty() {
+                files.chat_attachment(ui, net, file);
+                if let Some(edited) = edited {
+                    ui.add_space(2.0);
+                    ui.label(RichText::new(edited).size(11.0).color(theme::TEXT_FAINT));
+                }
+            } else {
+                line.body.show(ui, cache, edited);
+                ui.add_space(4.0);
+                files.chat_attachment(ui, net, file);
+            }
         }
-    } else {
-        line.body.show(ui, cache);
-        if let Some(url) = &line.body.link {
-            files.linked_image(ui, url);
+        LineKind::Msg { post, .. } if post.text.is_none() => unreadable(ui, &line.body.text),
+        _ => {
+            line.body.show(ui, cache, edited);
+            if let Some(url) = &line.body.link {
+                files.linked_image(ui, url);
+            }
         }
-    }
-    if let Some(edited) = &line.edited {
-        ui.label(RichText::new(edited).size(11.0).color(theme::TEXT_FAINT));
     }
 }
 
-fn said_header(ui: &mut egui::Ui, name: &str, lines: &[Line]) {
+/// A message sealed for an identity other than this one.
+fn unreadable(ui: &mut egui::Ui, text: &str) {
+    let font = FontId::proportional(13.0);
+    let galley = ui.painter().layout(text.to_owned(), font, theme::TEXT_FAINT, ui.available_width() - 20.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), galley.size().y), Sense::hover());
+    let first_row = galley.rows.first().map_or(rect.height(), |row| row.rect().height());
+    let icon = Rect::from_center_size(egui::pos2(rect.left() + 6.0, rect.top() + first_row / 2.0), vec2(12.0, 12.0));
+    icons::paint(ui.painter(), icon, Icon::Lock, theme::TEXT_FAINT);
+    ui.painter().galley(egui::pos2(rect.left() + 20.0, rect.top()), galley, theme::TEXT_FAINT);
+}
+
+/// Draws the sender's name and picture; returns the top of the name.
+fn said_header(ui: &mut egui::Ui, name: &str, lines: &[Line]) -> f32 {
     let width = ui.available_width();
     let color = theme::avatar_color(name);
     let p = ui.painter();
@@ -808,6 +889,7 @@ fn said_header(ui: &mut egui::Ui, name: &str, lines: &[Line]) {
         p.galley(egui::pos2(x, top), header, color);
         p.galley(time_pos, time, theme::TEXT_FAINT);
     }
+    rect.top()
 }
 
 fn note(ui: &mut egui::Ui, line: &Line) {
@@ -847,7 +929,7 @@ mod tests {
     }
 
     fn post(author: Identity) -> Post {
-        Post { id: 0, author, mine: false, chat: t7_proto::Chat::Server, text: String::new() }
+        Post { id: 0, author, mine: false, chat: t7_proto::Chat::Server, text: Some(String::new()) }
     }
 
     fn shape(lines: &[Line]) -> Vec<(&'static str, usize)> {

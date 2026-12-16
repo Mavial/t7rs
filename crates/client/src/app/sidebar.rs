@@ -244,81 +244,53 @@ impl App {
 
     fn banner_slot(&mut self, ui: &mut egui::Ui) {
         let Some(banner) = self.banner() else { return };
-        let (fill, icon, icon_color, (headline, detail), (label, primary)) = match &banner {
-            Banner::UpdateReady(version) => (
-                theme::ACCENT_BG,
-                Icon::Update,
-                theme::ACCENT_TEXT,
-                (format!("T7 {version} is ready"), None),
-                ("Restart", true),
-            ),
-            Banner::Lost(why) => (
-                theme::RED.gamma_multiply(0.12),
-                Icon::Warning,
-                theme::RED,
-                (why.headline.clone(), Some(why.detail.clone())),
-                ("Reconnect", false),
-            ),
-            Banner::WhatsNew => (
-                theme::ACCENT_BG,
-                Icon::Star,
-                theme::ACCENT_TEXT,
-                (format!("Updated to T7\u{a0}{}", self.version), None),
-                ("What's new", true),
-            ),
-        };
-        let close_w = if matches!(banner, Banner::WhatsNew) { 22.0 } else { 0.0 };
         let (mut clicked, mut closed) = (false, false);
         let outer = egui::Frame::new().inner_margin(Margin { left: 8, right: 8, top: 2, bottom: 8 });
         egui::Panel::bottom("banner").frame(outer).show_separator_line(false).show(ui, |ui| {
-            let frame = egui::Frame::new()
-                .fill(fill)
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(10, 8));
-            frame.show(ui, |ui| {
+            let (fill, icon, icon_color, (headline, detail), (label, primary, tip)) = match &banner {
+                Banner::UpdateReady(version) => (
+                    theme::ACCENT_BG,
+                    Icon::Update,
+                    theme::ACCENT_TEXT,
+                    (format!("T7 {version} is ready"), None),
+                    ("Restart", true, "T7 restarts with the update and reconnects."),
+                ),
+                Banner::Lost(why) => (
+                    theme::RED.gamma_multiply(0.12),
+                    Icon::Warning,
+                    theme::RED,
+                    (why.headline.clone(), Some(why.detail.clone())),
+                    ("Reconnect", false, "Connect to this server again"),
+                ),
+                Banner::WhatsNew => {
+                    (clicked, closed) = whats_new_banner(ui, self.version);
+                    return;
+                }
+            };
+            banner_frame(fill).show(ui, |ui| {
                 let width = ui.available_width();
                 let label_w = |text: &str| {
                     ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(12.5), theme::TEXT).size().x
                 };
                 let button_w = label_w("Reconnect").max(label_w(label)) + 20.0;
-                let text_w = width - 14.0 - 8.0 - 8.0 - button_w - close_w;
+                let text_w = width - BANNER_TEXT_X - 8.0 - button_w;
                 let p = ui.painter();
                 let headline = p.layout(headline, FontId::proportional(12.5), theme::TEXT, text_w);
                 let detail = detail.map(|d| p.layout(d, FontId::proportional(11.5), theme::TEXT_DIM, text_w));
                 let text_h = headline.size().y + detail.as_ref().map_or(0.0, |d| d.size().y + 1.0);
-                let (rect, _) = ui.allocate_exact_size(vec2(width, text_h.max(24.0)), Sense::hover());
-                let icon_rect =
-                    egui::Rect::from_center_size(egui::pos2(rect.left() + 7.0, rect.center().y), vec2(14.0, 14.0));
-                icons::paint(ui.painter(), icon_rect, icon, icon_color);
-                let mut text_pos = egui::pos2(rect.left() + 22.0, rect.center().y - text_h / 2.0);
+                let (rect, _) = ui.allocate_exact_size(vec2(width, text_h.max(BANNER_ROW_H)), Sense::hover());
+                banner_icon(ui, rect, icon, icon_color);
+                let mut text_pos = egui::pos2(rect.left() + BANNER_TEXT_X, rect.center().y - text_h / 2.0);
                 let headline_h = headline.size().y;
                 ui.painter().galley(text_pos, headline, theme::TEXT);
                 if let Some(detail) = detail {
                     text_pos.y += headline_h + 1.0;
                     ui.painter().galley(text_pos, detail, theme::TEXT_DIM);
                 }
-                let right = rect.right() - close_w;
-                let slot = egui::Rect::from_min_max(
-                    egui::pos2(right - button_w, rect.top()),
-                    egui::pos2(right, rect.bottom()),
-                );
+                let slot =
+                    egui::Rect::from_min_max(egui::pos2(rect.right() - button_w, rect.top()), rect.right_bottom());
                 let button = if primary { Btn::primary(label) } else { Btn::secondary(label) };
-                clicked = ui
-                    .put(slot, button.small())
-                    .on_hover_text(match &banner {
-                        Banner::UpdateReady(_) => "T7 restarts with the update and reconnects.",
-                        Banner::Lost(_) => "Connect to this server again",
-                        Banner::WhatsNew => "What changed in this version",
-                    })
-                    .clicked();
-                if close_w > 0.0 {
-                    let close =
-                        egui::Rect::from_center_size(egui::pos2(rect.right() - 7.0, rect.center().y), vec2(18.0, 18.0));
-                    let resp = ui.interact(close, ui.scope_id().with("close"), Sense::click());
-                    let color = if resp.hovered() { theme::TEXT } else { theme::TEXT_DIM };
-                    icons::paint(ui.painter(), close.shrink(4.0), Icon::Cross, color);
-                    closed = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Close").clicked();
-                }
+                clicked = ui.put(slot, button.small()).on_hover_text(tip).clicked();
             });
         });
         match banner {
@@ -569,4 +541,47 @@ fn server_menu(ui: &mut egui::Ui, view: Option<&ServerView>, address: &str) -> O
     let leave = if view.is_some() { "Disconnect" } else { "Cancel" };
     item(ui, Item::new(Icon::Power, leave).danger(), ServerAction::Disconnect);
     picked
+}
+
+/// Height of a banner's row: its small button's, and the one line of text beside it.
+const BANNER_ROW_H: f32 = 24.0;
+/// Where a banner's text starts, right of its icon.
+const BANNER_TEXT_X: f32 = 22.0;
+
+fn banner_frame(fill: egui::Color32) -> egui::Frame {
+    egui::Frame::new().fill(fill).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(10, 8))
+}
+
+fn banner_icon(ui: &egui::Ui, row: egui::Rect, icon: Icon, color: egui::Color32) {
+    let rect = egui::Rect::from_center_size(egui::pos2(row.left() + 7.0, row.center().y), vec2(14.0, 14.0));
+    icons::paint(ui.painter(), rect, icon, color);
+}
+
+/// The offer of the notes after an update, as one line the size of the
+/// update banner's. All of it opens the notes but its ✕, which puts the
+/// offer away. Returns whether each was clicked.
+fn whats_new_banner(ui: &mut egui::Ui, version: &str) -> (bool, bool) {
+    let frame = banner_frame(theme::ACCENT_BG);
+    let size = vec2(ui.available_width(), BANNER_ROW_H + frame.inner_margin.sum().y);
+    let whole = egui::Rect::from_min_size(ui.available_rect_before_wrap().min, size);
+    let open = ui.interact(whole, ui.scope_id().with("whats-new"), Sense::click());
+    let fill = if open.hovered() { theme::ACCENT_BG_HOVER } else { theme::ACCENT_BG };
+    let mut closed = false;
+    frame.fill(fill).show(ui, |ui| {
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), BANNER_ROW_H), Sense::hover());
+        banner_icon(ui, row, Icon::Star, theme::ACCENT_TEXT);
+        let close = egui::Rect::from_center_size(egui::pos2(row.right() - 7.0, row.center().y), vec2(18.0, 18.0));
+        let text_w = close.left() - 8.0 - (row.left() + BANNER_TEXT_X);
+        let text =
+            truncated(ui, &format!("What's new in T7 {version}"), FontId::proportional(12.5), theme::TEXT, text_w);
+        let pos = egui::pos2(row.left() + BANNER_TEXT_X, row.center().y - text.size().y / 2.0);
+        ui.painter().galley(pos, text, theme::TEXT);
+        let resp = ui.interact(close, ui.scope_id().with("close"), Sense::click());
+        let color = if resp.hovered() { theme::TEXT } else { theme::TEXT_DIM };
+        icons::paint(ui.painter(), close.shrink(4.0), Icon::Cross, color);
+        closed = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Close").clicked();
+    });
+    let clicked = open.clicked();
+    open.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("See what changed");
+    (clicked, closed)
 }

@@ -20,14 +20,14 @@ use t7_proto::{BanInfo, Content, Edited, Message, PROTOCOL_VERSION, S2C, TextTar
 use super::channel_dialog::FormTab;
 use super::chat::{Backlog, Line, LineKind, TabKind};
 use super::outdated::Outdated;
-use super::posts::{Owned, Post, PostDialog};
+use super::posts::{Editing, Owned, Post};
 use super::server_settings::{Pick, SettingsTab};
 use super::sharing::Watching;
 use super::shelf::Card;
 use super::sidebar::Banner;
 use super::voice::SettingsPage;
 use super::*;
-use crate::settings::Recent;
+use crate::settings::{Notice, Recent, Severity};
 use crate::update::{Release, Status, Updater};
 
 fn channel(id: u32, parent: Option<u32>, name: &str, order: u32) -> ChannelInfo {
@@ -142,8 +142,15 @@ fn poke(from: u32, name: &str, message: &str, time: &str) -> PokeAlert {
 /// A message in `chat`, which the server numbered `id`.
 fn kept(chat: Chat, time: &str, id: u64, from: u32, name: &str, text: &str) -> Line {
     let author = Identity([from as u8; 32]);
-    let post = Post { id, author, mine: from == 1, chat, text: text.into() };
+    let post = Post { id, author, mine: from == 1, chat, text: Some(text.into()) };
     line(time, LineKind::Msg { name: name.into(), post }, text)
+}
+
+/// A private message from Marta, sealed for an identity other than Santi's.
+fn sealed_elsewhere(time: &str, id: u64) -> Line {
+    let marta = Identity([2; 32]);
+    let post = Post { id, author: marta, mine: false, chat: Chat::Private(marta), text: None };
+    line(time, LineKind::Msg { name: "Marta".into(), post }, history::UNREADABLE)
 }
 
 /// A message in Games.
@@ -247,7 +254,15 @@ fn connected(ctx: &egui::Context) -> App {
              week and get everyone's availability sorted before Thursday",
         ),
     ];
-    app.tabs[1].lines[2].edit("two minutes, grabbing a drink".into(), None);
+    app.tabs[1].lines[2].edit(Some("two minutes, grabbing a drink".into()), None);
+    app
+}
+
+/// Santi editing "two minutes, grabbing a drink" in place.
+fn editing_message(mut app: App) -> App {
+    let mut editing = Editing::new(Owned::Message(post_of(&app, 2)));
+    editing.text.push_str(" and some snacks");
+    app.editing = Some(editing);
     app
 }
 
@@ -321,6 +336,43 @@ fn settings_on(ctx: &egui::Context, page: SettingsPage) -> App {
 
 type Scene = (&'static str, (u32, u32), fn(&egui::Context) -> App);
 
+/// Started after setting aside a settings file T7 couldn't read, with or
+/// without the identity in it.
+fn set_aside(mut app: App, kept: bool) -> App {
+    let notice = if kept {
+        "T7 couldn't read its settings and started fresh. The old file is settings.toml.broken. Your identity was kept."
+    } else {
+        "T7 couldn't read its settings and started fresh. The old file is settings.toml.broken. To stay the same \
+         person, copy identity_key from it into the new settings file."
+    };
+    let severity = if kept { Severity::Warning } else { Severity::Error };
+    app.tell(Notice { text: notice.into(), severity });
+    app
+}
+
+/// Settings → About in a build that updates itself.
+fn about_with_updates(ctx: &egui::Context) -> App {
+    let mut app = settings_on(ctx, SettingsPage::About);
+    app.updater = Updater::showing(Status::UpToDate);
+    app
+}
+
+/// What's new with two versions' notes, the newer one not seen yet.
+fn two_versions_of_notes(ctx: &egui::Context) -> App {
+    const NOTES: &str = "## 0.12.0 (2026-12-20)\n\n### New\n\n\
+        - **Edit and delete.** Hover a message and click the pencil to edit it right where it is.\n\
+        - **What's new.** These notes, shown once after each update.\n\n\
+        ### Changed\n\n\
+        - Only you can read `settings.toml`.\n\n\
+        ## 0.11.0 (2026-11-28)\n\n### New\n\n\
+        - **Screen sharing.** Share a screen or a window with your channel.\n\
+        - **Sound packs.** Put WAV files in the `sounds` folder to replace T7's chimes.\n";
+    let mut app = connected(ctx);
+    let entries = t7_proto::changelog::parse(NOTES).expect("the notes read");
+    app.whats_new = Some(whats_new::Dialog::new(&entries, &entries[..1]));
+    app
+}
+
 fn attachment_thread(ctx: &egui::Context) -> App {
     use t7_proto::files::{Attachment, ChannelFile, Cursor, Event};
     let mut capture = Canvas::new((860, 480), connected, 1.0);
@@ -376,11 +428,8 @@ const SCENES: &[Scene] = &[
         let mut app = connected(ctx);
         app.active_tab = 2;
         app.tabs[2].backlog = Backlog::Loading;
-        let unreadable = "This message can't be read: it was sealed for another identity.";
-        app.tabs[2].lines = vec![
-            private("20:02", 40, 2, "Marta", unreadable),
-            private("20:21", 41, 2, "Marta", "come help in Ranked?"),
-        ];
+        app.tabs[2].lines =
+            vec![sealed_elsewhere("20:02", 40), private("20:21", 41, 2, "Marta", "come help in Ranked?")];
         app
     }),
     ("71-needs-newer-ready", (1100, 720), |ctx| {
@@ -408,29 +457,34 @@ const SCENES: &[Scene] = &[
         app.open_whats_new();
         app
     }),
-    ("70-settings-set-aside", (1100, 720), |ctx| {
-        let mut app = App::new(ctx, santi(), None, Arc::new(|| {}));
-        let notice = "T7 couldn't read its settings and started fresh. The old file is settings.toml.broken. \
-                      Your identity was kept.";
-        app.tell(notice.into());
-        app
-    }),
-    ("61-edit-message", (1100, 720), |ctx| {
-        let mut app = connected(ctx);
-        let text = "two minutes, grabbing a drink".into();
-        app.post_dialog = Some(PostDialog::EditMessage { post: post_of(&app, 2), text, focused: false });
-        app
-    }),
+    ("78-whats-new-two-versions", (1100, 720), two_versions_of_notes),
+    ("79-whats-new-two-versions-small", (760, 480), two_versions_of_notes),
+    ("70-settings-set-aside", (1100, 720), |ctx| set_aside(App::new(ctx, santi(), None, Arc::new(|| {})), true)),
+    ("70-settings-set-aside-small", (760, 480), |ctx| set_aside(App::new(ctx, santi(), None, Arc::new(|| {})), true)),
+    ("70-settings-set-aside-join", (1100, 720), |ctx| set_aside(disconnected(ctx), false)),
+    ("70-settings-set-aside-join-small", (760, 480), |ctx| set_aside(disconnected(ctx), false)),
+    ("61-edit-message", (1100, 720), |ctx| editing_message(connected(ctx))),
+    ("61-edit-message-small", (760, 480), |ctx| editing_message(connected(ctx))),
     ("62-edit-file", (1100, 820), |ctx| {
         let mut app = attachment_thread(ctx);
-        let file = shared_file(&app);
-        let (name, caption) = (file.attachment.name.clone(), file.attachment.caption.clone());
-        app.post_dialog = Some(PostDialog::EditFile { file, name, caption, focused: false });
+        app.editing = Some(Editing::new(Owned::File(shared_file(&app))));
         app
     }),
     ("63-delete-file", (1100, 820), |ctx| {
         let mut app = attachment_thread(ctx);
-        app.post_dialog = Some(PostDialog::Delete(Owned::File(shared_file(&app))));
+        app.deleting = Some(Owned::File(shared_file(&app)));
+        app
+    }),
+    ("63-delete-message", (1100, 720), |ctx| {
+        let mut app = connected(ctx);
+        app.deleting = Some(Owned::Message(post_of(&app, 5)));
+        app
+    }),
+    ("64-file-detail-edit", (1100, 820), |ctx| {
+        let mut app = attachment_thread(ctx);
+        let file = shared_file(&app);
+        app.files.open_detail(file.clone());
+        app.editing = Some(Editing::new(Owned::File(file)));
         app
     }),
     ("64-file-detail", (1100, 820), |ctx| {
@@ -454,6 +508,8 @@ const SCENES: &[Scene] = &[
     ("41-settings-notifications", (1100, 720), |ctx| settings_on(ctx, SettingsPage::Notifications)),
     ("42-settings-sharing", (1100, 720), |ctx| settings_on(ctx, SettingsPage::Sharing)),
     ("43-settings-about", (1100, 720), |ctx| settings_on(ctx, SettingsPage::About)),
+    ("43-settings-about-updates", (1100, 720), about_with_updates),
+    ("43-settings-about-updates-small", (760, 480), about_with_updates),
     ("44-settings-push-to-talk", (1100, 720), |ctx| {
         let mut app = settings_on(ctx, SettingsPage::Voice);
         app.settings.audio.mode = audio::TxMode::PushToTalk;
@@ -838,10 +894,10 @@ const MENUS: &[Menu] = &[
         steps: &[press(437.0, 312.0, RIGHT), release(437.0, 312.0, RIGHT), hover(470.0, 330.0)],
     },
     Menu {
-        name: "67-message-more",
+        name: "67-message-toolbar",
         size: (1100, 720),
         make: connected,
-        steps: &[hover(600.0, 470.0), press(1066.0, 466.0, LEFT), release(1066.0, 466.0, LEFT), hover(990.0, 500.0)],
+        steps: &[hover(600.0, 312.0), hover(1064.0, 283.0)],
     },
     Menu {
         name: "35-drag-member",
@@ -951,11 +1007,14 @@ fn snapshots() {
     let dir = std::env::var_os("T7_SNAPSHOT_DIR")
         .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/snapshots"), PathBuf::from);
     std::fs::create_dir_all(&dir).expect("snapshot dir");
+    // 2 matches a Retina display, where misalignment of a pixel shows.
+    let scale = std::env::var("T7_SNAPSHOT_SCALE").map_or(1.0, |s| s.parse().expect("T7_SNAPSHOT_SCALE is a number"));
     let scenes = SCENES.iter().map(|&(name, size, make)| (name, size, make, &[][..]));
     let menus = MENUS.iter().map(|m| (m.name, m.size, m.make, m.steps));
     for (name, size, make, steps) in scenes.chain(menus) {
         if picked_by_t7_snapshot(name, "") {
-            render(name, size, make, steps, 1.0, &dir);
+            let pixels = ((size.0 as f32 * scale) as u32, (size.1 as f32 * scale) as u32);
+            render(name, pixels, make, steps, scale, &dir);
         }
     }
 }
@@ -1009,6 +1068,34 @@ fn click(canvas: &mut Canvas, frame: &mut usize, text: &str) {
         }
     });
     click_at(canvas, frame, pos.unwrap_or_else(|| panic!("missing visible control: {text}")));
+}
+
+/// Taps the topmost control that shows `text`: the move, press and release
+/// arrive in one frame, as a trackpad tap or a quick click often does.
+fn tap(canvas: &mut Canvas, frame: &mut usize, text: &str) {
+    let mut pos = None;
+    canvas.draw_observing(canvas.input(*frame), |shapes| {
+        for shape in shapes {
+            if let egui::Shape::Text(t) = &shape.shape
+                && t.galley.text() == text
+            {
+                pos = Some(t.pos + t.galley.size() / 2.0);
+            }
+        }
+    });
+    let pos = pos.unwrap_or_else(|| panic!("missing visible control: {text}"));
+    let mut raw = canvas.input(*frame);
+    *frame += 1;
+    raw.events.push(egui::Event::PointerMoved(pos));
+    for pressed in [true, false] {
+        raw.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        });
+    }
+    canvas.draw(raw);
 }
 
 fn click_at(canvas: &mut Canvas, frame: &mut usize, pos: egui::Pos2) {
@@ -1407,13 +1494,13 @@ fn kept_messages_arrive_merge_change_and_go_in_every_tab() {
         let post = app.tabs.iter().flat_map(|tab| &tab.lines).filter_map(Line::post).find(|post| post.id == id)?;
         Some((post.mine, post.chat, post.text.clone()))
     };
-    assert_eq!(post(&app, 90), Some((false, Chat::Channel(2), "frist".into())));
+    assert_eq!(post(&app, 90), Some((false, Chat::Channel(2), Some("frist".into()))));
     assert_eq!(post(&app, 91).map(|p| p.0), Some(true));
-    assert_eq!(post(&app, 92), Some((false, Chat::Private(marta.identity()), "psst".into())), "opened");
+    assert_eq!(post(&app, 92), Some((false, Chat::Private(marta.identity()), Some("psst".into()))), "opened");
 
     app.on_message(S2C::TextEdited { id: 90, content: text("**first**"), by: Some("Santi".into()) });
     assert_eq!(find(&app, 90), Some(("**first**".into(), Some("edited by Santi".into()))));
-    assert_eq!(post(&app, 90).map(|p| p.2), Some("**first**".into()), "editing starts from what was written");
+    assert_eq!(post(&app, 90).map(|p| p.2), Some(Some("**first**".into())), "editing starts from what was written");
     app.on_message(S2C::TextEdited { id: 92, content: seal("psst!", [4; 24]), by: None });
     assert_eq!(find(&app, 92), Some(("psst!".into(), Some("edited".into()))));
 
@@ -1430,6 +1517,10 @@ fn kept_messages_arrive_merge_change_and_go_in_every_tab() {
     assert_eq!(ids.iter().filter(|&&id| id == 90).count(), 1);
     assert_eq!(find(&app, 80), Some(("earlier".into(), Some("edited by Kenji".into()))));
     assert!(find(&app, 81).unwrap().0.contains("can't be read"), "sealed for another pair");
+    let view = app.view.as_ref().unwrap();
+    let rights = |id| posts::Rights::of_post(view, &post_of(&app, id));
+    assert!(rights(90).edit, "a moderator may edit Marta's message");
+    assert!(!rights(81).edit && rights(81).delete, "but not one nobody here can read, only delete it");
     assert_eq!(app.tabs[1].backlog, Backlog::Partial);
     app.on_message(S2C::History {
         chat: Chat::Channel(7),
@@ -1449,7 +1540,7 @@ fn kept_messages_arrive_merge_change_and_go_in_every_tab() {
     app.act_on_post(posts::PostAction::Edit(Owned::Message(post_of(&app, 92))));
     app.on_message(S2C::TextDeleted { id: 92 });
     assert_eq!(find(&app, 92), None);
-    assert!(app.post_dialog.is_none(), "a dialog about a deleted message closes");
+    assert!(app.editing.is_none(), "editing a deleted message stops");
     assert!(find(&app, 90).is_some() && find(&app, 91).is_some());
 
     let mut app = attachment_thread(&ctx);
@@ -1467,10 +1558,11 @@ fn kept_messages_arrive_merge_change_and_go_in_every_tab() {
             .collect()
     };
     assert_eq!(files(&app)[0], ("layout.png".into(), "The new layout.".into()));
-    app.post_dialog = Some(PostDialog::Delete(Owned::File(file.clone())));
+    app.editing = Some(Editing::new(Owned::File(file.clone())));
+    app.deleting = Some(Owned::File(file.clone()));
     app.file_event(Event::Deleted { channel: file.channel, id: file.attachment.key.id });
     assert_eq!(files(&app).len(), 2);
-    assert!(app.post_dialog.is_none(), "a dialog about a deleted file closes");
+    assert!(app.editing.is_none() && app.deleting.is_none(), "nothing stays open about a deleted file");
 }
 
 /// Santi's app with real identity keys for Santi, Marta and Kenji, a private
@@ -1549,7 +1641,8 @@ fn an_edit_or_a_reused_id_cant_move_words_between_chats() {
 
 #[test]
 fn the_settings_notice_reaches_the_server_tab() {
-    let notice = "T7 couldn't read its settings and started fresh. The old file is settings.toml.broken.";
+    let text = "T7 couldn't read its settings and started fresh. The old file is settings.toml.broken.";
+    let notice = Notice { text: text.into(), severity: Severity::Warning };
     let welcome = || {
         let lobby = ChannelInfo { default: true, ..channel(1, None, "Lobby", 0) };
         let info = ServerInfo { name: "Friday Night".into(), welcome: String::new(), max_clients: 32 };
@@ -1573,39 +1666,87 @@ fn the_settings_notice_reaches_the_server_tab() {
     let settings = Settings { nickname: "Santi".into(), ..Default::default() };
     let launch = Launch { address: address.into(), nickname: None };
     let mut app = App::new(&ctx, settings, Some(launch), Arc::new(|| {}));
-    app.tell(notice.into());
+    app.tell(notice.clone());
     app.on_message(welcome());
-    assert_eq!(errors(&app), [notice], "started with a server address");
+    assert_eq!(errors(&app), [text], "started with a server address");
 
     let mut app = disconnected(&ctx);
-    app.tell(notice.into());
+    app.tell(notice);
     app.connect(address.into(), "Santi".into(), String::new());
     app.on_message(welcome());
-    assert_eq!(errors(&app), [notice], "connected from the start screen");
+    assert_eq!(errors(&app), [text], "connected from the start screen");
     app.connect(address.into(), "Santi".into(), String::new());
     app.on_message(welcome());
     assert!(errors(&app).is_empty(), "shown once");
 }
 
+/// Types `text` into whatever has the keyboard.
+fn type_text(canvas: &mut Canvas, frame: &mut usize, text: &str) {
+    let mut raw = canvas.input(*frame);
+    *frame += 1;
+    raw.events.push(egui::Event::Text(text.into()));
+    canvas.draw(raw);
+}
+
 #[test]
-fn command_enter_saves_an_edit_without_adding_a_line() {
+fn a_message_is_edited_where_it_is() {
     use egui::{Key, Modifiers};
     let mut canvas = Canvas::new((760, 480), connected, 1.0);
-    let post = post_of(&canvas.app, 2);
-    canvas.app.post_dialog = Some(PostDialog::EditMessage { post, text: "draft".into(), focused: false });
-    for frame in 0..3 {
-        canvas.draw(canvas.input(frame));
+    for minute in 0..30 {
+        canvas.app.tabs[1].lines.push(line(&format!("20:{minute:02}"), LineKind::System, "Someone joined Games"));
     }
-    let mut frame = 3;
-    let mut raw = canvas.input(frame);
+    canvas.app.focus_input = true;
+    let mut frame = 0;
+    for _ in 0..3 {
+        canvas.draw(canvas.input(frame));
+        frame += 1;
+    }
+    let sent = |canvas: &Canvas| std::mem::take(&mut *canvas.app.net.said.lock().unwrap());
+    sent(&canvas);
+
+    press_key(&mut canvas, &mut frame, Key::ArrowUp, Modifiers::NONE);
+    let editing = canvas.app.editing.as_ref().expect("Up in an empty message box edits your last message");
+    assert!(editing.target.is_message(2));
+    canvas.draw(canvas.input(frame));
     frame += 1;
-    raw.events.push(egui::Event::Text("!".into()));
-    canvas.draw(raw);
+    let editor = canvas.ctx.read_response(egui::Id::unique(key_bindings::EDITOR)).expect("edited in the chat");
+    assert_eq!(editor.interact_rect, editor.rect, "scrolled into view");
+    type_text(&mut canvas, &mut frame, "!");
+    press_key(&mut canvas, &mut frame, Key::Enter, Modifiers::SHIFT);
+    type_text(&mut canvas, &mut frame, "back soon");
+    let text = canvas.app.editing.as_ref().map(|e| e.text.as_str());
+    assert_eq!(text, Some("two minutes, grabbing a drink!\nback soon"), "Shift-Enter adds a line");
+    assert_eq!(sent(&canvas), []);
+
     press_key(&mut canvas, &mut frame, Key::Enter, Modifiers::NONE);
-    let Some(PostDialog::EditMessage { text, .. }) = &canvas.app.post_dialog else { panic!("the dialog stays open") };
-    assert_eq!(text, "draft!\n", "Enter adds a line");
-    press_key(&mut canvas, &mut frame, Key::Enter, Modifiers::COMMAND);
-    assert!(canvas.app.post_dialog.is_none(), "Command-Enter saves");
+    assert!(canvas.app.editing.is_none(), "Enter saves");
+    let content = Content::Text("two minutes, grabbing a drink!\nback soon".into());
+    assert_eq!(sent(&canvas), [C2S::EditText { id: 2, content }]);
+    assert!(canvas.app.input.is_empty(), "nothing went into the message box");
+
+    canvas.draw(canvas.input(frame));
+    frame += 1;
+    press_key(&mut canvas, &mut frame, Key::ArrowUp, Modifiers::NONE);
+    canvas.draw(canvas.input(frame));
+    frame += 1;
+    type_text(&mut canvas, &mut frame, " nope");
+    press_key(&mut canvas, &mut frame, Key::Escape, Modifiers::NONE);
+    assert!(canvas.app.editing.is_none(), "Escape cancels");
+    assert_eq!(sent(&canvas), [], "and sends nothing");
+    canvas.draw(canvas.input(frame));
+    let composer = canvas.ctx.memory(egui::Memory::focused);
+    assert_eq!(composer, Some(egui::Id::unique(key_bindings::COMPOSER)), "the message box has the keys again");
+}
+
+#[test]
+fn emptying_a_message_asks_to_delete_it() {
+    let mut app = connected(&egui::Context::default());
+    app.editing = Some(Editing::new(Owned::Message(post_of(&app, 2))));
+    app.editing.as_mut().unwrap().text = "  ".into();
+    app.save_edit();
+    assert!(app.editing.is_none());
+    assert!(app.deleting.as_ref().is_some_and(|target| target.is_message(2)));
+    assert!(app.net.said.lock().unwrap().is_empty(), "nothing goes before you confirm");
 }
 
 fn post_of(app: &App, id: u64) -> Post {
@@ -1760,12 +1901,15 @@ fn background_shortcuts_toggle_without_a_frame_and_follow_the_settings() {
     assert_eq!(canvas.app.hotkeys.state(Action::ToggleMic), &State::Off);
 }
 
+/// The banner offering the notes, after an update to 0.12.0.
+const BANNER: &str = "What's new in T7 0.12.0";
+
 #[test]
 fn whats_new_opens_from_the_banner_and_from_about() {
     let mut frame = 0;
     let mut canvas = Canvas::new((1100, 720), |ctx| updated(connected(ctx)), 1.0);
     tick(&mut canvas, &mut frame, None);
-    click(&mut canvas, &mut frame, "What's new");
+    click(&mut canvas, &mut frame, BANNER);
     assert!(canvas.app.whats_new.is_some(), "the banner opens it");
     assert_eq!(canvas.app.settings.notes_seen.as_deref(), Some("0.12.0"));
     assert!(canvas.app.banner().is_none());
@@ -1783,6 +1927,71 @@ fn whats_new_opens_from_the_banner_and_from_about() {
     assert!(canvas.app.whats_new.is_none() && canvas.app.settings_dialog.is_some(), "back in Settings");
 }
 
+/// Where the topmost text `text` is drawn this frame, if it is.
+fn text_at(canvas: &mut Canvas, frame: &mut usize, text: &str) -> Option<egui::Pos2> {
+    let mut pos = None;
+    canvas.draw_observing(canvas.input(*frame), |shapes| {
+        for shape in shapes {
+            if let egui::Shape::Text(t) = &shape.shape
+                && t.galley.text() == text
+            {
+                pos = Some(t.pos);
+            }
+        }
+    });
+    *frame += 1;
+    pos
+}
+
+#[test]
+fn whats_new_holds_still_from_the_first_frame_it_shows() {
+    let opened: fn(&egui::Context) -> App = |ctx| {
+        let mut app = updated(connected(ctx));
+        app.open_whats_new();
+        app
+    };
+    for (size, make) in [((1100, 720), opened), ((760, 480), opened), ((760, 480), two_versions_of_notes)] {
+        let mut frame = 0;
+        let mut canvas = Canvas::new(size, make, 1.0);
+        let shown: Vec<_> = (0..6).filter_map(|_| text_at(&mut canvas, &mut frame, "Close")).collect();
+        assert!(shown.len() >= 5, "{size:?}: Close shows by the second frame, but showed in {} of 6", shown.len());
+        assert!(shown.windows(2).all(|w| w[0] == w[1]), "{size:?}: Close moved: {shown:?}");
+    }
+}
+
+#[test]
+fn all_of_the_banner_opens_the_notes() {
+    let mut frame = 0;
+    let mut canvas = Canvas::new((1100, 720), |ctx| updated(connected(ctx)), 1.0);
+    tick(&mut canvas, &mut frame, None);
+    let text = text_at(&mut canvas, &mut frame, BANNER).expect("the banner");
+    // Its star, left of the text.
+    click_at(&mut canvas, &mut frame, text + vec2(-15.0, 7.0));
+    assert!(canvas.app.whats_new.is_some());
+}
+
+#[test]
+fn whats_new_tapped_open_in_settings_shows_on_top() {
+    let mut frame = 0;
+    let mut canvas = Canvas::new((1100, 720), |ctx| updated(connected(ctx)), 1.0);
+    tick(&mut canvas, &mut frame, None);
+    tap(&mut canvas, &mut frame, BANNER);
+    tick(&mut canvas, &mut frame, None);
+    tap(&mut canvas, &mut frame, "Close");
+    assert!(canvas.app.whats_new.is_none());
+
+    // Opened from the banner first, the notes sit below a Settings opened
+    // later, unless only one of the two is drawn.
+    let page = settings_on(&canvas.ctx, SettingsPage::About).settings_dialog;
+    canvas.app.settings_dialog = page;
+    tick(&mut canvas, &mut frame, None);
+    tap(&mut canvas, &mut frame, "What's new");
+    tick(&mut canvas, &mut frame, None);
+    tap(&mut canvas, &mut frame, "Close");
+    assert!(canvas.app.whats_new.is_none(), "its Close button is on top and takes the tap");
+    assert!(canvas.app.settings_dialog.is_some(), "back in Settings");
+}
+
 #[test]
 fn ignoring_the_banner_keeps_the_offer_and_closing_it_ends_it() {
     let mut canvas = Canvas::new((1100, 720), |ctx| updated(connected(ctx)), 1.0);
@@ -1791,11 +2000,11 @@ fn ignoring_the_banner_keeps_the_offer_and_closing_it_ends_it() {
     let (mut button, mut close) = (None, None);
     canvas.draw_observing(canvas.input(frame), |shapes| {
         button = shapes.iter().find_map(|shape| match &shape.shape {
-            egui::Shape::Text(t) if t.galley.text() == "What's new" => Some(t.pos + t.galley.size() / 2.0),
+            egui::Shape::Text(t) if t.galley.text() == BANNER => Some(t.pos + t.galley.size() / 2.0),
             _ => None,
         });
         let row = button.expect("the banner");
-        // The ✕ is the strokes right of the button, on its line.
+        // The ✕ is the strokes right of the text, on its line.
         close = shapes.iter().find_map(|shape| match &shape.shape {
             egui::Shape::Path(p) if p.points.len() == 2 && p.points[0].x > row.x + 30.0 => {
                 let center = egui::Rect::from_two_pos(p.points[0], p.points[1]).center();
