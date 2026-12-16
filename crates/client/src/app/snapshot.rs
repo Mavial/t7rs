@@ -1889,12 +1889,15 @@ fn background_shortcuts_toggle_without_a_frame_and_follow_the_settings() {
     assert_eq!(canvas.app.hotkeys.state(Action::ToggleMic), &State::Off);
 }
 
+/// The banner offering the notes, after an update to 0.12.0.
+const BANNER: &str = "What's new in T7 0.12.0";
+
 #[test]
 fn whats_new_opens_from_the_banner_and_from_about() {
     let mut frame = 0;
     let mut canvas = Canvas::new((1100, 720), |ctx| updated(connected(ctx)), 1.0);
     tick(&mut canvas, &mut frame, None);
-    click(&mut canvas, &mut frame, "What's new");
+    click(&mut canvas, &mut frame, BANNER);
     assert!(canvas.app.whats_new.is_some(), "the banner opens it");
     assert_eq!(canvas.app.settings.notes_seen.as_deref(), Some("0.12.0"));
     assert!(canvas.app.banner().is_none());
@@ -1945,11 +1948,22 @@ fn whats_new_holds_still_from_the_first_frame_it_shows() {
 }
 
 #[test]
+fn all_of_the_banner_opens_the_notes() {
+    let mut frame = 0;
+    let mut canvas = Canvas::new((1100, 720), |ctx| updated(connected(ctx)), 1.0);
+    tick(&mut canvas, &mut frame, None);
+    let text = text_at(&mut canvas, &mut frame, BANNER).expect("the banner");
+    // Its star, left of the text.
+    click_at(&mut canvas, &mut frame, text + vec2(-15.0, 7.0));
+    assert!(canvas.app.whats_new.is_some());
+}
+
+#[test]
 fn whats_new_tapped_open_in_settings_shows_on_top() {
     let mut frame = 0;
     let mut canvas = Canvas::new((1100, 720), |ctx| updated(connected(ctx)), 1.0);
     tick(&mut canvas, &mut frame, None);
-    tap(&mut canvas, &mut frame, "What's new");
+    tap(&mut canvas, &mut frame, BANNER);
     tick(&mut canvas, &mut frame, None);
     tap(&mut canvas, &mut frame, "Close");
     assert!(canvas.app.whats_new.is_none());
@@ -1974,11 +1988,11 @@ fn ignoring_the_banner_keeps_the_offer_and_closing_it_ends_it() {
     let (mut button, mut close) = (None, None);
     canvas.draw_observing(canvas.input(frame), |shapes| {
         button = shapes.iter().find_map(|shape| match &shape.shape {
-            egui::Shape::Text(t) if t.galley.text() == "What's new" => Some(t.pos + t.galley.size() / 2.0),
+            egui::Shape::Text(t) if t.galley.text() == BANNER => Some(t.pos + t.galley.size() / 2.0),
             _ => None,
         });
         let row = button.expect("the banner");
-        // The ✕ is the strokes right of the button, on its line.
+        // The ✕ is the strokes right of the text, on its line.
         close = shapes.iter().find_map(|shape| match &shape.shape {
             egui::Shape::Path(p) if p.points.len() == 2 && p.points[0].x > row.x + 30.0 => {
                 let center = egui::Rect::from_two_pos(p.points[0], p.points[1]).center();
