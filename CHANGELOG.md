@@ -2,7 +2,7 @@
 
 What changed in each version of T7, newest first. T7 shows a version's notes once after it updates to it. Find them again in Settings → About.
 
-## 0.12.0
+## 0.12.0 (2026-12-16)
 
 ### New
 
