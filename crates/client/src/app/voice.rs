@@ -210,6 +210,11 @@ impl App {
     }
 
     pub(super) fn settings_dialog(&mut self, ctx: &egui::Context) {
+        // What's new opens from About. Drawing both would leave the notes
+        // under Settings when a tap's press and release share a frame.
+        if self.whats_new.is_some() {
+            return;
+        }
         let speech = self.my_speech();
         let Some(dlg) = &mut self.settings_dialog else { return };
         let mut a: AudioSettings = self.settings.audio.clone();
