@@ -34,7 +34,7 @@ use t7_proto::{C2S, ChannelId, ClientId, ClientStatus, Speech};
 use crate::bindings::Action;
 use crate::hotkey::{Target, Want};
 use crate::net::{Net, ServerKey, SessionId};
-use crate::settings::Settings;
+use crate::settings::{Notice, Settings};
 use crate::sounds::{Pack, Resolved, Sound};
 use crate::{audio, sounds, theme};
 use channel_dialog::ChannelDialog;
@@ -91,7 +91,7 @@ pub struct App {
     last_error: Option<String>,
     /// Something to know about T7 itself: shown on the start screens, and
     /// once in the Server tab when a server welcomes you.
-    notice: Option<String>,
+    notice: Option<Notice>,
     voice: Voice,
     settings_dialog: Option<SettingsDialog>,
     poke_form: Option<PokeForm>,
@@ -393,7 +393,7 @@ impl App {
 
     /// Shows `notice` on the start screens, then once in the Server tab when
     /// a server welcomes the person.
-    pub fn tell(&mut self, notice: String) {
+    pub fn tell(&mut self, notice: Notice) {
         self.notice = Some(notice);
     }
 

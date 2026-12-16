@@ -57,6 +57,22 @@ pub struct Recent {
     pub server_name: String,
 }
 
+/// What T7 tells the person when it couldn't read their settings file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub text: String,
+    pub severity: Severity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    /// Worth knowing, but nothing was lost: the identity was kept.
+    Warning,
+    /// Something is lost or stuck until the person acts: the identity wasn't
+    /// carried over, or nothing will be saved.
+    Error,
+}
+
 /// Remembers what is on disk so `save` only writes when something changed.
 pub struct Store {
     path: Option<PathBuf>,
@@ -67,7 +83,7 @@ impl Store {
     /// `profile` selects a separate settings file, e.g. to run two clients on
     /// one machine. The notice, if any, tells the person their settings file
     /// couldn't be read.
-    pub fn open(profile: Option<&str>) -> (Self, Settings, Option<String>) {
+    pub fn open(profile: Option<&str>) -> (Self, Settings, Option<Notice>) {
         let file = match profile {
             Some(p) => format!("settings-{p}.toml"),
             None => "settings.toml".to_owned(),
@@ -81,7 +97,7 @@ impl Store {
     /// The settings in `path`. A file that can't be read is set aside, never
     /// overwritten, and its identity key carried over if it can be found:
     /// losing the key means losing your roles and private messages.
-    fn at(path: PathBuf) -> (Self, Settings, Option<String>) {
+    fn at(path: PathBuf) -> (Self, Settings, Option<Notice>) {
         keep_private(&path);
         let unreadable = match std::fs::read_to_string(&path) {
             Ok(text) => match toml::from_str::<Settings>(&text) {
@@ -97,22 +113,24 @@ impl Store {
         tracing::warn!("can't read the settings in {}: {why}", path.display());
         let kept = identity_key.is_some();
         let settings = Settings { identity_key, ..Settings::default() };
-        let (path, notice) = match set_aside(&path) {
+        let (path, text, severity) = match set_aside(&path) {
             Ok(aside) => {
                 let name = aside.file_name().unwrap_or_default().to_string_lossy();
-                let key = if kept {
-                    "Your identity was kept."
+                let (key, severity) = if kept {
+                    ("Your identity was kept.", Severity::Warning)
                 } else {
-                    "To stay the same person, copy identity_key from it into the new settings file."
+                    ("To stay the same person, copy identity_key from it into the new settings file.", Severity::Error)
                 };
-                (Some(path), format!("T7 couldn't read its settings and started fresh. The old file is {name}. {key}"))
+                let text = format!("T7 couldn't read its settings and started fresh. The old file is {name}. {key}");
+                (Some(path), text, severity)
             }
             Err(e) => {
                 tracing::warn!("can't move {} aside: {e}", path.display());
-                (None, format!("T7 couldn't read its settings in {} and won't change them.", path.display()))
+                let text = format!("T7 couldn't read its settings in {} and won't change them.", path.display());
+                (None, text, Severity::Error)
             }
         };
-        (Self { path, saved: Settings::default() }, settings, Some(notice))
+        (Self { path, saved: Settings::default() }, settings, Some(Notice { text, severity }))
     }
 
     pub fn save(&mut self, settings: &Settings) {
@@ -221,7 +239,9 @@ mod tests {
 
         let (mut store, settings, notice) = Store::at(path.clone());
         assert_eq!(settings.identity_key, Some(key.clone()));
-        assert!(notice.unwrap().contains("settings.toml.broken. Your identity was kept."));
+        let notice = notice.expect("a notice");
+        assert!(notice.text.contains("settings.toml.broken. Your identity was kept."));
+        assert_eq!(notice.severity, Severity::Warning, "nothing to do about it");
         let aside = dir.path().join("settings.toml.broken");
         assert_eq!(std::fs::read_to_string(&aside).unwrap(), damaged(&key), "the old file is untouched");
 
@@ -240,7 +260,9 @@ mod tests {
 
         let (_, settings, notice) = Store::at(path.clone());
         assert_eq!(settings, Settings::default());
-        assert!(notice.unwrap().contains("settings.toml.broken-2. To stay the same person, copy identity_key"));
+        let notice = notice.expect("a notice");
+        assert!(notice.text.contains("settings.toml.broken-2. To stay the same person, copy identity_key"));
+        assert_eq!(notice.severity, Severity::Error, "the identity is the person's to bring back");
         assert_eq!(std::fs::read_to_string(dir.path().join("settings.toml.broken")).unwrap(), "earlier");
         assert!(!path.exists());
     }

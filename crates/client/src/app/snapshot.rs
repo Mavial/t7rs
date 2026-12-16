@@ -27,7 +27,7 @@ use super::shelf::Card;
 use super::sidebar::Banner;
 use super::voice::SettingsPage;
 use super::*;
-use crate::settings::Recent;
+use crate::settings::{Notice, Recent, Severity};
 use crate::update::{Release, Status, Updater};
 
 fn channel(id: u32, parent: Option<u32>, name: &str, order: u32) -> ChannelInfo {
@@ -336,6 +336,20 @@ fn settings_on(ctx: &egui::Context, page: SettingsPage) -> App {
 
 type Scene = (&'static str, (u32, u32), fn(&egui::Context) -> App);
 
+/// Started after setting aside a settings file T7 couldn't read, with or
+/// without the identity in it.
+fn set_aside(mut app: App, kept: bool) -> App {
+    let notice = if kept {
+        "T7 couldn't read its settings and started fresh. The old file is settings.toml.broken. Your identity was kept."
+    } else {
+        "T7 couldn't read its settings and started fresh. The old file is settings.toml.broken. To stay the same \
+         person, copy identity_key from it into the new settings file."
+    };
+    let severity = if kept { Severity::Warning } else { Severity::Error };
+    app.tell(Notice { text: notice.into(), severity });
+    app
+}
+
 /// Settings → About in a build that updates itself.
 fn about_with_updates(ctx: &egui::Context) -> App {
     let mut app = settings_on(ctx, SettingsPage::About);
@@ -445,13 +459,10 @@ const SCENES: &[Scene] = &[
     }),
     ("78-whats-new-two-versions", (1100, 720), two_versions_of_notes),
     ("79-whats-new-two-versions-small", (760, 480), two_versions_of_notes),
-    ("70-settings-set-aside", (1100, 720), |ctx| {
-        let mut app = App::new(ctx, santi(), None, Arc::new(|| {}));
-        let notice = "T7 couldn't read its settings and started fresh. The old file is settings.toml.broken. \
-                      Your identity was kept.";
-        app.tell(notice.into());
-        app
-    }),
+    ("70-settings-set-aside", (1100, 720), |ctx| set_aside(App::new(ctx, santi(), None, Arc::new(|| {})), true)),
+    ("70-settings-set-aside-small", (760, 480), |ctx| set_aside(App::new(ctx, santi(), None, Arc::new(|| {})), true)),
+    ("70-settings-set-aside-join", (1100, 720), |ctx| set_aside(disconnected(ctx), false)),
+    ("70-settings-set-aside-join-small", (760, 480), |ctx| set_aside(disconnected(ctx), false)),
     ("61-edit-message", (1100, 720), |ctx| editing_message(connected(ctx))),
     ("61-edit-message-small", (760, 480), |ctx| editing_message(connected(ctx))),
     ("62-edit-file", (1100, 820), |ctx| {
@@ -1630,7 +1641,8 @@ fn an_edit_or_a_reused_id_cant_move_words_between_chats() {
 
 #[test]
 fn the_settings_notice_reaches_the_server_tab() {
-    let notice = "T7 couldn't read its settings and started fresh. The old file is settings.toml.broken.";
+    let text = "T7 couldn't read its settings and started fresh. The old file is settings.toml.broken.";
+    let notice = Notice { text: text.into(), severity: Severity::Warning };
     let welcome = || {
         let lobby = ChannelInfo { default: true, ..channel(1, None, "Lobby", 0) };
         let info = ServerInfo { name: "Friday Night".into(), welcome: String::new(), max_clients: 32 };
@@ -1654,15 +1666,15 @@ fn the_settings_notice_reaches_the_server_tab() {
     let settings = Settings { nickname: "Santi".into(), ..Default::default() };
     let launch = Launch { address: address.into(), nickname: None };
     let mut app = App::new(&ctx, settings, Some(launch), Arc::new(|| {}));
-    app.tell(notice.into());
+    app.tell(notice.clone());
     app.on_message(welcome());
-    assert_eq!(errors(&app), [notice], "started with a server address");
+    assert_eq!(errors(&app), [text], "started with a server address");
 
     let mut app = disconnected(&ctx);
-    app.tell(notice.into());
+    app.tell(notice);
     app.connect(address.into(), "Santi".into(), String::new());
     app.on_message(welcome());
-    assert_eq!(errors(&app), [notice], "connected from the start screen");
+    assert_eq!(errors(&app), [text], "connected from the start screen");
     app.connect(address.into(), "Santi".into(), String::new());
     app.on_message(welcome());
     assert!(errors(&app).is_empty(), "shown once");
