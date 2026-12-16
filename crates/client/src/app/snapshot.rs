@@ -1889,10 +1889,7 @@ fn whats_new_opens_from_the_banner_and_from_about() {
     assert!(canvas.app.whats_new.is_some(), "the banner opens it");
     assert_eq!(canvas.app.settings.notes_seen.as_deref(), Some("0.12.0"));
     assert!(canvas.app.banner().is_none());
-    // A new window takes a few frames to find its size.
-    for _ in 0..3 {
-        tick(&mut canvas, &mut frame, None);
-    }
+    tick(&mut canvas, &mut frame, None);
     click(&mut canvas, &mut frame, "Close");
     assert!(canvas.app.whats_new.is_none());
 
@@ -1901,11 +1898,41 @@ fn whats_new_opens_from_the_banner_and_from_about() {
     click(&mut canvas, &mut frame, "What's new");
     assert!(canvas.app.whats_new.is_some(), "Settings → About opens it");
     assert_eq!(canvas.app.settings.notes_seen.as_deref(), Some("0.12.0"));
-    for _ in 0..3 {
-        tick(&mut canvas, &mut frame, None);
-    }
+    tick(&mut canvas, &mut frame, None);
     click(&mut canvas, &mut frame, "Close");
     assert!(canvas.app.whats_new.is_none() && canvas.app.settings_dialog.is_some(), "back in Settings");
+}
+
+/// Where the topmost text `text` is drawn this frame, if it is.
+fn text_at(canvas: &mut Canvas, frame: &mut usize, text: &str) -> Option<egui::Pos2> {
+    let mut pos = None;
+    canvas.draw_observing(canvas.input(*frame), |shapes| {
+        for shape in shapes {
+            if let egui::Shape::Text(t) = &shape.shape
+                && t.galley.text() == text
+            {
+                pos = Some(t.pos);
+            }
+        }
+    });
+    *frame += 1;
+    pos
+}
+
+#[test]
+fn whats_new_holds_still_from_the_first_frame_it_shows() {
+    let opened: fn(&egui::Context) -> App = |ctx| {
+        let mut app = updated(connected(ctx));
+        app.open_whats_new();
+        app
+    };
+    for (size, make) in [((1100, 720), opened), ((760, 480), opened), ((760, 480), two_versions_of_notes)] {
+        let mut frame = 0;
+        let mut canvas = Canvas::new(size, make, 1.0);
+        let shown: Vec<_> = (0..6).filter_map(|_| text_at(&mut canvas, &mut frame, "Close")).collect();
+        assert!(shown.len() >= 5, "{size:?}: Close shows by the second frame, but showed in {} of 6", shown.len());
+        assert!(shown.windows(2).all(|w| w[0] == w[1]), "{size:?}: Close moved: {shown:?}");
+    }
 }
 
 #[test]
