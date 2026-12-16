@@ -1,3 +1,4 @@
+use egui::vec2;
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use egui_extras::syntax_highlighting::{CodeTheme, highlight};
 use htmd::element_handler::{HandlerResult, Handlers};
@@ -114,7 +115,11 @@ impl Body {
         Self { text, link, rich, render_blocks }
     }
 
-    pub fn show(&self, ui: &mut egui::Ui, cache: &mut CommonMarkCache) {
+    /// Draws the text, with `edited` after its last line in small type.
+    pub fn show(&self, ui: &mut egui::Ui, cache: &mut CommonMarkCache, edited: Option<&str>) {
+        let note = |ui: &egui::Ui, edited: &str| {
+            ui.painter().layout_no_wrap(edited.to_owned(), egui::FontId::proportional(11.0), theme::TEXT_FAINT)
+        };
         if self.rich {
             ui.scope(|ui| {
                 ui.style_mut().interaction.selectable_labels = true;
@@ -122,10 +127,27 @@ impl Body {
                 ui.style_mut().url_in_tooltip = true;
                 CommonMarkViewer::new().render_html_fn(self.render_blocks.as_deref()).show(ui, cache, &self.text);
             });
+            if let Some(edited) = edited {
+                let galley = note(ui, edited);
+                let (rect, _) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
+                ui.painter().galley(rect.min, galley, theme::TEXT_FAINT);
+            }
+            return;
+        }
+        let width = ui.available_width();
+        let text = ui.painter().layout(self.text.clone(), egui::FontId::proportional(14.0), theme::TEXT, width);
+        let label = ui.add(egui::Label::new(text.clone()).selectable(true));
+        let Some(edited) = edited else { return };
+        let galley = note(ui, edited);
+        const GAP: f32 = 6.0;
+        let last = text.rows.last().map(egui::epaint::text::PlacedRow::rect);
+        if let Some(row) = last.filter(|row| row.right() + GAP + galley.size().x <= width) {
+            // On the last line's baseline, as near as two sizes allow.
+            let pos = label.rect.min + vec2(row.right() + GAP, row.bottom() - galley.size().y - 1.5);
+            ui.painter().galley(pos, galley, theme::TEXT_FAINT);
         } else {
-            ui.add(
-                egui::Label::new(egui::RichText::new(&self.text).size(14.0).color(theme::TEXT)).selectable(true).wrap(),
-            );
+            let (rect, _) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
+            ui.painter().galley(rect.min, galley, theme::TEXT_FAINT);
         }
     }
 }

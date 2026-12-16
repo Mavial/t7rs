@@ -61,7 +61,7 @@ impl App {
         self.ping = None;
         self.voice.disconnected();
         self.files = super::files::Files::default();
-        self.post_dialog = None;
+        (self.editing, self.deleting) = (None, None);
         self.tabs[1].lines.retain(|line| !matches!(line.kind, LineKind::File(_)));
         let was_connected = matches!(was, Conn::Connected { .. });
         match (&reason, was_connected) {
@@ -168,8 +168,11 @@ impl App {
                 for tab in &mut self.tabs {
                     tab.lines.retain(|line| line.message_id() != Some(id));
                 }
-                if self.post_dialog.as_ref().is_some_and(|dialog| dialog.is_about_message(id)) {
-                    self.post_dialog = None;
+                if self.deleting.as_ref().is_some_and(|target| target.is_message(id)) {
+                    self.deleting = None;
+                }
+                if self.editing.as_ref().is_some_and(|editing| editing.target.is_message(id)) {
+                    self.editing = None;
                 }
             }
             S2C::ClientKicked { id, by, from_server, reason } => self.on_kicked(id, by, from_server, &reason),
@@ -216,7 +219,7 @@ impl App {
         self.conn = Conn::Connected { server: server_key, login };
         self.voice.connected();
         self.tabs = base_tabs();
-        self.post_dialog = None;
+        (self.editing, self.deleting) = (None, None);
         self.active_tab = 1;
         self.sync_channel_tab_title();
         if let Some(channel) = self.view.as_ref().and_then(ServerView::my_channel) {

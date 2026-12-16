@@ -20,7 +20,7 @@ use t7_proto::{BanInfo, Content, Edited, Message, PROTOCOL_VERSION, S2C, TextTar
 use super::channel_dialog::FormTab;
 use super::chat::{Backlog, Line, LineKind, TabKind};
 use super::outdated::Outdated;
-use super::posts::{Owned, Post, PostDialog};
+use super::posts::{Editing, Owned, Post};
 use super::server_settings::{Pick, SettingsTab};
 use super::sharing::Watching;
 use super::shelf::Card;
@@ -142,8 +142,15 @@ fn poke(from: u32, name: &str, message: &str, time: &str) -> PokeAlert {
 /// A message in `chat`, which the server numbered `id`.
 fn kept(chat: Chat, time: &str, id: u64, from: u32, name: &str, text: &str) -> Line {
     let author = Identity([from as u8; 32]);
-    let post = Post { id, author, mine: from == 1, chat, text: text.into() };
+    let post = Post { id, author, mine: from == 1, chat, text: Some(text.into()) };
     line(time, LineKind::Msg { name: name.into(), post }, text)
+}
+
+/// A private message from Marta, sealed for an identity other than Santi's.
+fn sealed_elsewhere(time: &str, id: u64) -> Line {
+    let marta = Identity([2; 32]);
+    let post = Post { id, author: marta, mine: false, chat: Chat::Private(marta), text: None };
+    line(time, LineKind::Msg { name: "Marta".into(), post }, history::UNREADABLE)
 }
 
 /// A message in Games.
@@ -247,7 +254,15 @@ fn connected(ctx: &egui::Context) -> App {
              week and get everyone's availability sorted before Thursday",
         ),
     ];
-    app.tabs[1].lines[2].edit("two minutes, grabbing a drink".into(), None);
+    app.tabs[1].lines[2].edit(Some("two minutes, grabbing a drink".into()), None);
+    app
+}
+
+/// Santi editing "two minutes, grabbing a drink" in place.
+fn editing_message(mut app: App) -> App {
+    let mut editing = Editing::new(Owned::Message(post_of(&app, 2)));
+    editing.text.push_str(" and some snacks");
+    app.editing = Some(editing);
     app
 }
 
@@ -376,11 +391,8 @@ const SCENES: &[Scene] = &[
         let mut app = connected(ctx);
         app.active_tab = 2;
         app.tabs[2].backlog = Backlog::Loading;
-        let unreadable = "This message can't be read: it was sealed for another identity.";
-        app.tabs[2].lines = vec![
-            private("20:02", 40, 2, "Marta", unreadable),
-            private("20:21", 41, 2, "Marta", "come help in Ranked?"),
-        ];
+        app.tabs[2].lines =
+            vec![sealed_elsewhere("20:02", 40), private("20:21", 41, 2, "Marta", "come help in Ranked?")];
         app
     }),
     ("71-needs-newer-ready", (1100, 720), |ctx| {
@@ -415,22 +427,28 @@ const SCENES: &[Scene] = &[
         app.tell(notice.into());
         app
     }),
-    ("61-edit-message", (1100, 720), |ctx| {
-        let mut app = connected(ctx);
-        let text = "two minutes, grabbing a drink".into();
-        app.post_dialog = Some(PostDialog::EditMessage { post: post_of(&app, 2), text, focused: false });
-        app
-    }),
+    ("61-edit-message", (1100, 720), |ctx| editing_message(connected(ctx))),
+    ("61-edit-message-small", (760, 480), |ctx| editing_message(connected(ctx))),
     ("62-edit-file", (1100, 820), |ctx| {
         let mut app = attachment_thread(ctx);
-        let file = shared_file(&app);
-        let (name, caption) = (file.attachment.name.clone(), file.attachment.caption.clone());
-        app.post_dialog = Some(PostDialog::EditFile { file, name, caption, focused: false });
+        app.editing = Some(Editing::new(Owned::File(shared_file(&app))));
         app
     }),
     ("63-delete-file", (1100, 820), |ctx| {
         let mut app = attachment_thread(ctx);
-        app.post_dialog = Some(PostDialog::Delete(Owned::File(shared_file(&app))));
+        app.deleting = Some(Owned::File(shared_file(&app)));
+        app
+    }),
+    ("63-delete-message", (1100, 720), |ctx| {
+        let mut app = connected(ctx);
+        app.deleting = Some(Owned::Message(post_of(&app, 5)));
+        app
+    }),
+    ("64-file-detail-edit", (1100, 820), |ctx| {
+        let mut app = attachment_thread(ctx);
+        let file = shared_file(&app);
+        app.files.open_detail(file.clone());
+        app.editing = Some(Editing::new(Owned::File(file)));
         app
     }),
     ("64-file-detail", (1100, 820), |ctx| {
@@ -838,10 +856,10 @@ const MENUS: &[Menu] = &[
         steps: &[press(437.0, 312.0, RIGHT), release(437.0, 312.0, RIGHT), hover(470.0, 330.0)],
     },
     Menu {
-        name: "67-message-more",
+        name: "67-message-toolbar",
         size: (1100, 720),
         make: connected,
-        steps: &[hover(600.0, 470.0), press(1066.0, 466.0, LEFT), release(1066.0, 466.0, LEFT), hover(990.0, 500.0)],
+        steps: &[hover(600.0, 312.0), hover(1064.0, 283.0)],
     },
     Menu {
         name: "35-drag-member",
@@ -1438,13 +1456,13 @@ fn kept_messages_arrive_merge_change_and_go_in_every_tab() {
         let post = app.tabs.iter().flat_map(|tab| &tab.lines).filter_map(Line::post).find(|post| post.id == id)?;
         Some((post.mine, post.chat, post.text.clone()))
     };
-    assert_eq!(post(&app, 90), Some((false, Chat::Channel(2), "frist".into())));
+    assert_eq!(post(&app, 90), Some((false, Chat::Channel(2), Some("frist".into()))));
     assert_eq!(post(&app, 91).map(|p| p.0), Some(true));
-    assert_eq!(post(&app, 92), Some((false, Chat::Private(marta.identity()), "psst".into())), "opened");
+    assert_eq!(post(&app, 92), Some((false, Chat::Private(marta.identity()), Some("psst".into()))), "opened");
 
     app.on_message(S2C::TextEdited { id: 90, content: text("**first**"), by: Some("Santi".into()) });
     assert_eq!(find(&app, 90), Some(("**first**".into(), Some("edited by Santi".into()))));
-    assert_eq!(post(&app, 90).map(|p| p.2), Some("**first**".into()), "editing starts from what was written");
+    assert_eq!(post(&app, 90).map(|p| p.2), Some(Some("**first**".into())), "editing starts from what was written");
     app.on_message(S2C::TextEdited { id: 92, content: seal("psst!", [4; 24]), by: None });
     assert_eq!(find(&app, 92), Some(("psst!".into(), Some("edited".into()))));
 
@@ -1461,6 +1479,10 @@ fn kept_messages_arrive_merge_change_and_go_in_every_tab() {
     assert_eq!(ids.iter().filter(|&&id| id == 90).count(), 1);
     assert_eq!(find(&app, 80), Some(("earlier".into(), Some("edited by Kenji".into()))));
     assert!(find(&app, 81).unwrap().0.contains("can't be read"), "sealed for another pair");
+    let view = app.view.as_ref().unwrap();
+    let rights = |id| posts::Rights::of_post(view, &post_of(&app, id));
+    assert!(rights(90).edit, "a moderator may edit Marta's message");
+    assert!(!rights(81).edit && rights(81).delete, "but not one nobody here can read, only delete it");
     assert_eq!(app.tabs[1].backlog, Backlog::Partial);
     app.on_message(S2C::History {
         chat: Chat::Channel(7),
@@ -1480,7 +1502,7 @@ fn kept_messages_arrive_merge_change_and_go_in_every_tab() {
     app.act_on_post(posts::PostAction::Edit(Owned::Message(post_of(&app, 92))));
     app.on_message(S2C::TextDeleted { id: 92 });
     assert_eq!(find(&app, 92), None);
-    assert!(app.post_dialog.is_none(), "a dialog about a deleted message closes");
+    assert!(app.editing.is_none(), "editing a deleted message stops");
     assert!(find(&app, 90).is_some() && find(&app, 91).is_some());
 
     let mut app = attachment_thread(&ctx);
@@ -1498,10 +1520,11 @@ fn kept_messages_arrive_merge_change_and_go_in_every_tab() {
             .collect()
     };
     assert_eq!(files(&app)[0], ("layout.png".into(), "The new layout.".into()));
-    app.post_dialog = Some(PostDialog::Delete(Owned::File(file.clone())));
+    app.editing = Some(Editing::new(Owned::File(file.clone())));
+    app.deleting = Some(Owned::File(file.clone()));
     app.file_event(Event::Deleted { channel: file.channel, id: file.attachment.key.id });
     assert_eq!(files(&app).len(), 2);
-    assert!(app.post_dialog.is_none(), "a dialog about a deleted file closes");
+    assert!(app.editing.is_none() && app.deleting.is_none(), "nothing stays open about a deleted file");
 }
 
 /// Santi's app with real identity keys for Santi, Marta and Kenji, a private
@@ -1618,25 +1641,73 @@ fn the_settings_notice_reaches_the_server_tab() {
     assert!(errors(&app).is_empty(), "shown once");
 }
 
+/// Types `text` into whatever has the keyboard.
+fn type_text(canvas: &mut Canvas, frame: &mut usize, text: &str) {
+    let mut raw = canvas.input(*frame);
+    *frame += 1;
+    raw.events.push(egui::Event::Text(text.into()));
+    canvas.draw(raw);
+}
+
 #[test]
-fn command_enter_saves_an_edit_without_adding_a_line() {
+fn a_message_is_edited_where_it_is() {
     use egui::{Key, Modifiers};
     let mut canvas = Canvas::new((760, 480), connected, 1.0);
-    let post = post_of(&canvas.app, 2);
-    canvas.app.post_dialog = Some(PostDialog::EditMessage { post, text: "draft".into(), focused: false });
-    for frame in 0..3 {
-        canvas.draw(canvas.input(frame));
+    for minute in 0..30 {
+        canvas.app.tabs[1].lines.push(line(&format!("20:{minute:02}"), LineKind::System, "Someone joined Games"));
     }
-    let mut frame = 3;
-    let mut raw = canvas.input(frame);
+    canvas.app.focus_input = true;
+    let mut frame = 0;
+    for _ in 0..3 {
+        canvas.draw(canvas.input(frame));
+        frame += 1;
+    }
+    let sent = |canvas: &Canvas| std::mem::take(&mut *canvas.app.net.said.lock().unwrap());
+    sent(&canvas);
+
+    press_key(&mut canvas, &mut frame, Key::ArrowUp, Modifiers::NONE);
+    let editing = canvas.app.editing.as_ref().expect("Up in an empty message box edits your last message");
+    assert!(editing.target.is_message(2));
+    canvas.draw(canvas.input(frame));
     frame += 1;
-    raw.events.push(egui::Event::Text("!".into()));
-    canvas.draw(raw);
+    let editor = canvas.ctx.read_response(egui::Id::unique(key_bindings::EDITOR)).expect("edited in the chat");
+    assert_eq!(editor.interact_rect, editor.rect, "scrolled into view");
+    type_text(&mut canvas, &mut frame, "!");
+    press_key(&mut canvas, &mut frame, Key::Enter, Modifiers::SHIFT);
+    type_text(&mut canvas, &mut frame, "back soon");
+    let text = canvas.app.editing.as_ref().map(|e| e.text.as_str());
+    assert_eq!(text, Some("two minutes, grabbing a drink!\nback soon"), "Shift-Enter adds a line");
+    assert_eq!(sent(&canvas), []);
+
     press_key(&mut canvas, &mut frame, Key::Enter, Modifiers::NONE);
-    let Some(PostDialog::EditMessage { text, .. }) = &canvas.app.post_dialog else { panic!("the dialog stays open") };
-    assert_eq!(text, "draft!\n", "Enter adds a line");
-    press_key(&mut canvas, &mut frame, Key::Enter, Modifiers::COMMAND);
-    assert!(canvas.app.post_dialog.is_none(), "Command-Enter saves");
+    assert!(canvas.app.editing.is_none(), "Enter saves");
+    let content = Content::Text("two minutes, grabbing a drink!\nback soon".into());
+    assert_eq!(sent(&canvas), [C2S::EditText { id: 2, content }]);
+    assert!(canvas.app.input.is_empty(), "nothing went into the message box");
+
+    canvas.draw(canvas.input(frame));
+    frame += 1;
+    press_key(&mut canvas, &mut frame, Key::ArrowUp, Modifiers::NONE);
+    canvas.draw(canvas.input(frame));
+    frame += 1;
+    type_text(&mut canvas, &mut frame, " nope");
+    press_key(&mut canvas, &mut frame, Key::Escape, Modifiers::NONE);
+    assert!(canvas.app.editing.is_none(), "Escape cancels");
+    assert_eq!(sent(&canvas), [], "and sends nothing");
+    canvas.draw(canvas.input(frame));
+    let composer = canvas.ctx.memory(egui::Memory::focused);
+    assert_eq!(composer, Some(egui::Id::unique(key_bindings::COMPOSER)), "the message box has the keys again");
+}
+
+#[test]
+fn emptying_a_message_asks_to_delete_it() {
+    let mut app = connected(&egui::Context::default());
+    app.editing = Some(Editing::new(Owned::Message(post_of(&app, 2))));
+    app.editing.as_mut().unwrap().text = "  ".into();
+    app.save_edit();
+    assert!(app.editing.is_none());
+    assert!(app.deleting.as_ref().is_some_and(|target| target.is_message(2)));
+    assert!(app.net.said.lock().unwrap().is_empty(), "nothing goes before you confirm");
 }
 
 fn post_of(app: &App, id: u64) -> Post {
@@ -1800,7 +1871,10 @@ fn whats_new_opens_from_the_banner_and_from_about() {
     assert!(canvas.app.whats_new.is_some(), "the banner opens it");
     assert_eq!(canvas.app.settings.notes_seen.as_deref(), Some("0.12.0"));
     assert!(canvas.app.banner().is_none());
-    tick(&mut canvas, &mut frame, None);
+    // A new window takes a few frames to find its size.
+    for _ in 0..3 {
+        tick(&mut canvas, &mut frame, None);
+    }
     click(&mut canvas, &mut frame, "Close");
     assert!(canvas.app.whats_new.is_none());
 
@@ -1809,7 +1883,9 @@ fn whats_new_opens_from_the_banner_and_from_about() {
     click(&mut canvas, &mut frame, "What's new");
     assert!(canvas.app.whats_new.is_some(), "Settings → About opens it");
     assert_eq!(canvas.app.settings.notes_seen.as_deref(), Some("0.12.0"));
-    tick(&mut canvas, &mut frame, None);
+    for _ in 0..3 {
+        tick(&mut canvas, &mut frame, None);
+    }
     click(&mut canvas, &mut frame, "Close");
     assert!(canvas.app.whats_new.is_none() && canvas.app.settings_dialog.is_some(), "back in Settings");
 }

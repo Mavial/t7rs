@@ -41,7 +41,7 @@ use channel_dialog::ChannelDialog;
 use chat::{Tab, base_tabs};
 use connect::{CertChange, ConnectForm};
 use moderation::{Moderation, PokeAlert, PokeForm};
-use posts::PostDialog;
+use posts::{Editing, Owned};
 use server_settings::ServerSettings;
 use voice::{SettingsDialog, Voice};
 
@@ -99,7 +99,10 @@ pub struct App {
     sound_pack: Pack,
     channel_dialog: Option<ChannelDialog>,
     moderation: Option<Moderation>,
-    post_dialog: Option<PostDialog>,
+    /// A post being changed in place.
+    editing: Option<Editing>,
+    /// A post waiting for you to confirm deleting it.
+    deleting: Option<Owned>,
     server_settings: Option<ServerSettings>,
     /// Who kicked us off the server and why, for when the connection closes.
     kicked: Option<Lost>,
@@ -163,7 +166,8 @@ impl App {
             sound_pack: Pack::BuiltIn,
             channel_dialog: None,
             moderation: None,
-            post_dialog: None,
+            editing: None,
+            deleting: None,
             server_settings: None,
             kicked: None,
             cert_change: None,
@@ -368,7 +372,7 @@ impl App {
         self.poke_card(&ctx);
         self.channel_dialog(&ctx);
         self.file_detail(&ctx);
-        self.post_dialog(&ctx);
+        self.delete_dialog(&ctx);
         self.cert_change_dialog(&ctx);
         self.outdated_dialog(&ctx);
         self.whats_new_dialog(&ctx);

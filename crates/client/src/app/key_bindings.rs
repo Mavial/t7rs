@@ -65,6 +65,9 @@ struct Context {
     composer: bool,
     send_button: bool,
     code: bool,
+    /// A post's text or name is being edited in the chat: the keys that
+    /// send a message save it, and the dismiss key cancels it.
+    editing: bool,
 }
 
 impl Context {
@@ -86,6 +89,9 @@ impl Context {
 
 pub(super) const COMPOSER: &str = "chat-composer";
 pub(super) const SEND_BUTTON: &str = "chat-send";
+/// The text of a post being edited, and a file's name.
+pub(super) const EDITOR: &str = "post-editor";
+pub(super) const EDITOR_NAME: &str = "post-editor-name";
 
 impl App {
     pub(crate) fn capturing_binding(&self) -> bool {
@@ -108,8 +114,8 @@ impl App {
                 self.moderation.as_ref().map(super::Moderation::submit_action)
             } else if is("channel-dialog") {
                 self.channel_dialog.as_ref().and_then(super::ChannelDialog::submit_action)
-            } else if is("post-dialog") {
-                self.post_dialog.as_ref().and_then(super::PostDialog::submit_action)
+            } else if is("file-detail") && self.files.editing_detail(self.editing.as_ref()) {
+                Some(Action::SaveEdit)
             } else if is("server-settings") {
                 self.server_settings.as_ref().and_then(|s| s.role_submit_action(ctx))
             } else {
@@ -118,21 +124,33 @@ impl App {
             return Context { form, dismiss: !egui::Popup::is_any_open(ctx), ..Default::default() };
         }
 
-        let id = egui::Id::unique(COMPOSER);
         let focus = ctx.memory(egui::Memory::focused);
         let connected = matches!(self.conn, Conn::Connected { .. });
-        let composer = connected && focus == Some(id);
+        let editing = connected && self.editing.is_some() && focus.is_some_and(is_editor);
+        let composer = connected && (focus == Some(egui::Id::unique(COMPOSER)) || editing);
         let send_button = connected && focus == Some(egui::Id::unique(SEND_BUTTON));
-        let cursor = egui::TextEdit::load_state(ctx, id)
-            .and_then(|s| s.cursor.char_range())
-            .map_or(usize::MAX, |r| r.primary.index.into());
+        let (draft, cursor) = self.typed(ctx);
         Context {
             form: self.first_run().then_some(Action::FirstConnect),
+            dismiss: editing && !egui::Popup::is_any_open(ctx),
             composer,
             send_button,
-            code: (composer || send_button) && super::markdown::in_fenced_code(&self.input, cursor),
-            ..Default::default()
+            code: (composer || send_button) && super::markdown::in_fenced_code(draft, cursor),
+            editing,
         }
+    }
+
+    /// The chat text being written, in the message box or an edited post,
+    /// and where its caret is.
+    fn typed(&self, ctx: &egui::Context) -> (&str, usize) {
+        let (draft, id) = match &self.editing {
+            Some(editing) if ctx.memory(|m| m.has_focus(egui::Id::unique(EDITOR))) => (&editing.text, EDITOR),
+            _ => (&self.input, COMPOSER),
+        };
+        let cursor = egui::TextEdit::load_state(ctx, egui::Id::unique(id))
+            .and_then(|s| s.cursor.char_range())
+            .map_or(usize::MAX, |r| r.primary.index.into());
+        (draft, cursor)
     }
 
     pub(crate) fn prepare_input(
@@ -194,6 +212,12 @@ impl App {
                             Action::ChatNewline | Action::CodeNewline => Some(Event::Paste("\n".into())),
                             Action::ChatIndent | Action::CodeIndent => Some(Event::Paste("\t".into())),
                             Action::ChatPaste if !repeat => clipboard().map(|event| self.chat_paste(ctx, event)),
+                            Action::SendChat | Action::SendCode if context.editing => {
+                                if !repeat {
+                                    self.pressed.insert(Action::SaveEdit);
+                                }
+                                None
+                            }
                             _ => {
                                 if !repeat {
                                     self.pressed.insert(action);
@@ -222,9 +246,8 @@ impl App {
 
     fn chat_paste(&self, ctx: &egui::Context, event: Event) -> Event {
         if let Event::Paste(text) = &event {
-            let range = egui::TextEdit::load_state(ctx, egui::Id::unique(COMPOSER)).and_then(|s| s.cursor.char_range());
-            let inside_code =
-                range.is_some_and(|r| super::markdown::in_code(&self.input, r.as_sorted_char_range().start.into()));
+            let (draft, cursor) = self.typed(ctx);
+            let inside_code = super::markdown::in_code(draft, cursor);
             if !inside_code && let Some(markdown) = super::markdown::rich_paste(text) {
                 return Event::Paste(markdown);
             }
@@ -273,6 +296,10 @@ impl App {
             self.voice.shared.finish_binding_capture();
         }
     }
+}
+
+fn is_editor(id: egui::Id) -> bool {
+    id == egui::Id::unique(EDITOR) || id == egui::Id::unique(EDITOR_NAME)
 }
 
 pub(super) fn modal_closed<T>(modal: &egui::ModalResponse<T>, dismiss: bool) -> bool {

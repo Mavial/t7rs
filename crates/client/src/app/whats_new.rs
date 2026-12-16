@@ -90,7 +90,7 @@ impl App {
                         }
                     });
                     ui.add_space(2.0);
-                    note.body.show(ui, &mut self.markdown_cache);
+                    note.body.show(ui, &mut self.markdown_cache, None);
                 }
             });
             dialog_footer(ui, |ui| close = ui.add(Btn::secondary("Close")).clicked());
