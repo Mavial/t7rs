@@ -336,6 +336,13 @@ fn settings_on(ctx: &egui::Context, page: SettingsPage) -> App {
 
 type Scene = (&'static str, (u32, u32), fn(&egui::Context) -> App);
 
+/// Settings → About in a build that updates itself.
+fn about_with_updates(ctx: &egui::Context) -> App {
+    let mut app = settings_on(ctx, SettingsPage::About);
+    app.updater = Updater::showing(Status::UpToDate);
+    app
+}
+
 /// What's new with two versions' notes, the newer one not seen yet.
 fn two_versions_of_notes(ctx: &egui::Context) -> App {
     const NOTES: &str = "## 0.12.0 (2026-12-20)\n\n### New\n\n\
@@ -490,6 +497,8 @@ const SCENES: &[Scene] = &[
     ("41-settings-notifications", (1100, 720), |ctx| settings_on(ctx, SettingsPage::Notifications)),
     ("42-settings-sharing", (1100, 720), |ctx| settings_on(ctx, SettingsPage::Sharing)),
     ("43-settings-about", (1100, 720), |ctx| settings_on(ctx, SettingsPage::About)),
+    ("43-settings-about-updates", (1100, 720), about_with_updates),
+    ("43-settings-about-updates-small", (760, 480), about_with_updates),
     ("44-settings-push-to-talk", (1100, 720), |ctx| {
         let mut app = settings_on(ctx, SettingsPage::Voice);
         app.settings.audio.mode = audio::TxMode::PushToTalk;

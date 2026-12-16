@@ -11,7 +11,8 @@ use super::chat::LineKind;
 use super::key_bindings::{Capture, bindings_page, modal_closed};
 use super::sharing::QUALITIES;
 use super::widgets::{
-    SLIDER_VALUE_W, Unit, described_switch, dialog_header, hint, list_row, row, row_hint, section, slider, value_box,
+    ROW_TEXT, SLIDER_VALUE_W, Unit, described_switch, dialog_header, hint, link, list_row, row, row_hint, section,
+    slider, value_box,
 };
 use super::{App, Conn};
 use crate::audio::{AudioSettings, TxMode, VoiceSink};
@@ -482,10 +483,7 @@ fn sharing_page(ui: &mut egui::Ui, quality: &mut Quality) {
 
 /// Returns whether What's new was clicked.
 fn about_page(ui: &mut egui::Ui, updater: &Updater) -> bool {
-    let whats_new = row(ui, "Version", |ui| {
-        ui.label(RichText::new(crate::update::VERSION).color(theme::TEXT));
-        ui.add(Btn::secondary("What's new").small()).clicked()
-    });
+    let whats_new = row(ui, "Version", |ui| value_and_link(ui, crate::update::VERSION, "What's new"));
     if !updater.enabled() {
         row_hint(ui, "This build doesn't update itself.");
         return whats_new;
@@ -498,10 +496,16 @@ fn about_page(ui: &mut egui::Ui, updater: &Updater) -> bool {
             Status::Ready(r) => format!("{} is ready, restart to update", r.version),
             Status::Failed(e) => e,
         };
-        ui.label(RichText::new(state).color(theme::TEXT));
-        if ui.add(Btn::secondary("Check now").small()).clicked() {
+        if value_and_link(ui, &state, "Check now") {
             updater.check_now();
         }
     });
     whats_new
+}
+
+/// A row's value, then an action on it as a link. Returns whether it was clicked.
+fn value_and_link(ui: &mut egui::Ui, value: &str, action: &str) -> bool {
+    ui.spacing_mut().item_spacing.x = 12.0;
+    ui.label(RichText::new(value).size(ROW_TEXT).color(theme::TEXT));
+    link(ui, action, ROW_TEXT).clicked()
 }
