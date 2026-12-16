@@ -951,11 +951,14 @@ fn snapshots() {
     let dir = std::env::var_os("T7_SNAPSHOT_DIR")
         .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/snapshots"), PathBuf::from);
     std::fs::create_dir_all(&dir).expect("snapshot dir");
+    // 2 matches a Retina display, where misalignment of a pixel shows.
+    let scale = std::env::var("T7_SNAPSHOT_SCALE").map_or(1.0, |s| s.parse().expect("T7_SNAPSHOT_SCALE is a number"));
     let scenes = SCENES.iter().map(|&(name, size, make)| (name, size, make, &[][..]));
     let menus = MENUS.iter().map(|m| (m.name, m.size, m.make, m.steps));
     for (name, size, make, steps) in scenes.chain(menus) {
         if picked_by_t7_snapshot(name, "") {
-            render(name, size, make, steps, 1.0, &dir);
+            let pixels = ((size.0 as f32 * scale) as u32, (size.1 as f32 * scale) as u32);
+            render(name, pixels, make, steps, scale, &dir);
         }
     }
 }
