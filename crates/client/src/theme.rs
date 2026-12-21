@@ -94,6 +94,8 @@ fn theme() -> &'static Theme {
         (c.text_muted, c.icon_muted) = (rgb(TEXT_DIM), rgb(TEXT_DIM));
         (c.text_faint, c.icon_faint) = (rgb(TEXT_FAINT), rgb(TEXT_FAINT));
         (c.bg_accent, c.text_accent, c.icon_accent) = (rgb(ACCENT), rgb(ACCENT_TEXT), rgb(ACCENT_TEXT));
+        // The focused field's ring is the light accent, as it always was.
+        c.border_focus = rgb(ACCENT_TEXT);
         // A dialog's main button is T7's blue, as it always was.
         (c.bg_icon_button_contrast, c.submit_fg) = (rgb(ACCENT), Color::WHITE);
         // A dialog dims the window behind it as far as T7's dialogs always did.

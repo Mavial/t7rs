@@ -150,7 +150,7 @@ impl App {
     pub(super) fn open_kick(&mut self, target: ClientId, from_server: bool) {
         let Some(name) = self.view.as_ref().and_then(|v| v.nickname(target)) else { return };
         let name = name.to_owned();
-        let reason = rune::TextEdit::default();
+        let reason = widgets::with_caret(rune::TextEdit::default());
         self.moderation = Some(Moderation::Kick { target, name, from_server, reason });
     }
 
@@ -158,13 +158,13 @@ impl App {
         let Some(name) = self.view.as_ref().and_then(|v| v.nickname(target)) else { return };
         let name = name.to_owned();
         let length = BAN_LENGTHS[1].duration_secs;
-        let reason = rune::TextEdit::default();
+        let reason = widgets::with_caret(rune::TextEdit::default());
         self.moderation = Some(Moderation::Ban { target, name, reason, length, include_ip: true });
     }
 
     pub(super) fn open_poke(&mut self, target: ClientId) {
         let Some(name) = self.view.as_ref().and_then(|v| v.nickname(target)) else { return };
-        let message = rune::TextEdit::default();
+        let message = widgets::with_caret(rune::TextEdit::default());
         self.poke_form = Some(PokeForm { target, name: name.to_owned(), message });
     }
 
@@ -234,7 +234,6 @@ fn reason_field(reason: &rune::TextEdit) -> El {
             Some(Moderation::Kick { reason, .. } | Moderation::Ban { reason, .. }) => Some(reason),
             None => None,
         })
-        .autofocus()
         .build(kit())
         .key("dialog-moderation-reason");
     widgets::field("Reason", input)
@@ -249,7 +248,6 @@ pub(super) fn poke_dialog(app: &App, ui: &mut Ui) {
         .max_len(t7_proto::MAX_POKE_LEN)
         .width(None)
         .on_edit_opt(|app: &mut App| app.poke_form.as_mut().map(|form| &mut form.message))
-        .autofocus()
         .build(kit())
         .key("dialog-poke-message");
     widgets::dialog(kind, &format!("Poke {}", form.name))

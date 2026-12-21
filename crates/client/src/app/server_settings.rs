@@ -373,9 +373,7 @@ fn new_role(app: &App, s: &ServerSettings) -> El {
             .on_press(|app: &mut App| {
                 if let Some(settings) = settings_mut(app) {
                     // The field takes the caret as it replaces the button.
-                    let mut name = rune::TextEdit::default();
-                    name.focused = true;
-                    settings.adding_role = Some(name);
+                    settings.adding_role = Some(widgets::with_caret(rune::TextEdit::default()));
                 }
             })
             .build(kit())

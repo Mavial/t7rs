@@ -3,7 +3,7 @@
 //! as one app: text in T7's sizes, T7's icons on kit buttons, one dialog
 //! shell, one avatar, one status dot.
 
-use rune::{Color, El, col, el, row, text};
+use rune::{Color, El, TextEdit, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Dialog, IconButton, IconButtonVariant, MenuItem};
 
 use super::App;
@@ -34,6 +34,15 @@ pub(super) fn heading(s: impl Into<String>) -> El {
 /// Starts a group of settings or menu entries: a small caps label.
 pub(super) fn section(title: &str) -> El {
     text(title.to_uppercase()).font(theme::text().small.lh(14.0)).color(kit().c.text_faint).mt(space::LG)
+}
+
+/// `edit` with the caret in it. A dialog opens its first field this way:
+/// the field takes the keys and wears the focus ring from the first frame.
+/// (`.autofocus()` moves the keys but leaves the ring off until something
+/// else redraws the window.)
+pub(super) fn with_caret(mut edit: TextEdit) -> TextEdit {
+    edit.focused = true;
+    edit
 }
 
 /// The label above a field.

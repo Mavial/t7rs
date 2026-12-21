@@ -241,3 +241,45 @@ impl App {
         self.menu = None;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use t7_proto::S2C;
+    use t7_proto::perms::{ChannelPerms, Perm, Permissions, Perms};
+
+    use super::super::harness::{DT, LARGE, connected, ringed, runtime, settle};
+    use super::*;
+
+    #[test]
+    fn a_dialog_opens_with_its_first_field_ringed() {
+        type Open = fn(&mut App);
+        let dialogs: [(Open, &str); 7] = [
+            (|app| app.open_kick(4, false), "dialog-moderation-reason"),
+            (|app| app.open_ban(4), "dialog-moderation-reason"),
+            (|app| app.open_poke(4), "dialog-poke-message"),
+            (|app| app.open_create_channel(Some(2)), "channel-name"),
+            (|app| app.open_edit_channel(2), "channel-name"),
+            (
+                |app| {
+                    // Santi may skip passwords; someone who may only join is asked for one.
+                    let joiner = ChannelPerms { perms: Perms::of(&[Perm::View, Perm::Join]), rename: false };
+                    let permissions = Permissions { server: Perms::NONE, channels: [(4, joiner)].into() };
+                    app.view.as_mut().expect("connected").apply(&S2C::Permissions(permissions));
+                    app.join_channel(4);
+                },
+                "dialog-channel-password",
+            ),
+            (|app| app.open_claim_ownership(), "dialog-channel-token"),
+        ];
+        for (open, field) in dialogs {
+            let mut rt = runtime(connected(), LARGE);
+            settle(&mut rt);
+            rt.update(move |app: &mut App, _| open(app));
+            // Frames as the window draws them: nothing else asks for a rebuild.
+            for _ in 0..10 {
+                rt.frame(DT);
+            }
+            assert!(ringed(&rt, field), "{field} has the caret and shows it with the focus ring");
+        }
+    }
+}
