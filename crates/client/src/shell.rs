@@ -20,7 +20,6 @@ pub const MIN_SIZE: (f32, f32) = (760.0, 480.0);
 struct Shell {
     window: Option<WindowHandle>,
     focused: bool,
-    title: String,
 }
 
 thread_local! {
@@ -70,19 +69,18 @@ fn poll(app: &mut App, _now: f64, tx: &mut Tx) -> bool {
     if let Some(delay) = app.take_wake_in() {
         tx.wake_after(delay);
     }
-    let title = app.title();
-    SHELL.with_borrow_mut(|shell| {
-        if title != shell.title {
-            tx.set_title(title.clone());
-            shell.title = title;
-        }
-        if app.take_attention()
-            && !shell.focused
-            && let Some(window) = &shell.window
-        {
-            window.request_attention(Some(rune::Attention::Informational));
-        }
-    });
+    if let Some(title) = app.take_title_change() {
+        tx.set_title(title);
+    }
+    if app.take_attention() {
+        SHELL.with_borrow(|shell| {
+            if !shell.focused
+                && let Some(window) = &shell.window
+            {
+                window.request_attention(Some(rune::Attention::Informational));
+            }
+        });
+    }
     app.save_settings();
     if app.take_quit() {
         tx.quit();

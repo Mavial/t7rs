@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use t7_proto::Speech;
+use t7_proto::{ClientId, Speech};
 
 use super::chat::LineKind;
 use super::key_bindings::Capture;
@@ -28,12 +28,23 @@ pub(super) struct Voice {
     seen: Option<Instant>,
     rtt: Option<Duration>,
     connected_at: Option<Instant>,
+    /// What the window last showed: transmitting, who speaks, blocked.
+    shown: (bool, Vec<ClientId>, bool),
 }
 
 impl Voice {
     pub(super) fn new(settings: AudioSettings, playback: Arc<audio::Playback>, sink: VoiceSink) -> Self {
         let shared = audio::Shared::new(settings);
-        Self { shared, playback, sink, engine: None, seen: None, rtt: None, connected_at: None }
+        Self {
+            shared,
+            playback,
+            sink,
+            engine: None,
+            seen: None,
+            rtt: None,
+            connected_at: None,
+            shown: Default::default(),
+        }
     }
 
     /// Starts waiting for the first UDP pong of a new connection.
@@ -162,7 +173,8 @@ impl App {
     }
 
     /// Keeps the audio engine and its shared state in line with the app state.
-    /// True while talking indicators or an error need showing.
+    /// True when what the window shows of voice changed: who talks, whether
+    /// voice gets through, or a new error.
     pub(super) fn drive_audio(&mut self) -> bool {
         self.drive_audio_status();
         let v = &mut self.voice;
@@ -177,8 +189,14 @@ impl App {
             v.playback.clear_effects();
         }
         // Talking rings fade out without any input event, so poll while anyone talks.
-        let talking = v.shared.transmitting() || !v.playback.speaking().is_empty();
+        let mut speaking = v.playback.speaking();
+        speaking.sort_unstable();
+        let transmitting = v.shared.transmitting();
+        let talking = transmitting || !speaking.is_empty();
         let unreachable = connected && !v.reachable();
+        let shown = (transmitting, speaking, v.blocked());
+        let changed = shown != v.shown;
+        v.shown = shown;
         let error = v.shared.take_error();
         if finishing && !connected {
             self.wake_after(Duration::from_millis(200));
@@ -193,7 +211,7 @@ impl App {
             let tab = self.active_tab;
             self.push(tab, LineKind::Error, err.clone());
         }
-        talking || unreachable || error.is_some()
+        changed || error.is_some()
     }
 }
 

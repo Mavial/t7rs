@@ -127,6 +127,8 @@ pub struct App {
     wake_in: Option<Duration>,
     /// Pixels per point on the window's screen.
     scale: f32,
+    /// The title the window was last given.
+    shown_title: String,
     share_picker: Option<share_picker::Picker>,
     share_sources: fn() -> crate::screen::PickerSources,
     shelf: shelf::Shelf,
@@ -198,6 +200,7 @@ impl App {
             waker,
             wake_in: None,
             scale: 1.0,
+            shown_title: String::new(),
             share_picker: None,
             share_sources: crate::screen::picker_sources,
             shelf: shelf::Shelf::new(),
@@ -448,6 +451,15 @@ impl App {
             Some(v) => format!("{} — T7", v.info.name),
             None => "T7".to_owned(),
         }
+    }
+
+    /// The window's title, when it changed since the last call.
+    pub fn take_title_change(&mut self) -> Option<String> {
+        let title = self.title();
+        (title != self.shown_title).then(|| {
+            self.shown_title.clone_from(&title);
+            title
+        })
     }
 
     /// Shows `notice` on the start screens, then once in the Server tab when
