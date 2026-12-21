@@ -20,6 +20,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "640520839402b30ab448e
     "embedded-fonts",
     "metal-backend",
     "metal-wgsl-compiler",
+    "native-file-dialog",
     "partial-damage",
     "png",
     "retained-paint",
