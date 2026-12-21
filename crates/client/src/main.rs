@@ -9,7 +9,6 @@ mod bindings;
 mod brand;
 mod channel_drop;
 mod dsp;
-mod file_dialog;
 mod file_transfer;
 mod hotkey;
 mod icons;

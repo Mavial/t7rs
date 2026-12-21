@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use rune::{El, col, el};
+use rune::{El, FileDialogFilesResult, FileDialogOptions, FileDialogResult, Tx, col, el};
 use t7_proto::files::{self, ChannelFile, Command, Cursor, Event, FileId, GB, MAX_LIMIT, valid_name};
 use t7_proto::model::ServerView;
 use t7_proto::{C2S, ChannelId};
@@ -16,11 +16,11 @@ use super::posts::Editing;
 use super::root::{DialogKind, Ui};
 use super::widgets;
 use crate::file_transfer::{self, Cancel, Download, Operation, Outcome, Source, Task, Update};
+use crate::image_preview;
 use crate::image_preview::ImageSize;
 use crate::net::Net;
 use crate::rgba::Image;
 use crate::theme::space;
-use crate::{file_dialog, image_preview};
 
 const MAX_STAGED: usize = 4;
 const MAX_TEXTURES: usize = 16;
@@ -137,9 +137,7 @@ impl Default for Workers {
 }
 
 enum WorkerResult {
-    Pick(ChannelId, Result<Vec<Result<Staged, String>>, String>),
     Paste(u64, Result<Vec<u8>, String>),
-    Save(ChannelFile, Result<Option<PathBuf>, String>),
     Image(PreviewKey, Result<Option<Image>, String>),
 }
 
@@ -372,15 +370,25 @@ impl Files {
         });
     }
 
-    pub fn pick(&mut self, wake: &crate::Wake) {
+    /// Asks the system's file dialog for files to attach.
+    pub fn pick(&mut self, tx: &mut Tx) {
         let Some(channel) = self.channel.filter(|_| self.can_post() && !self.dialog) else { return };
         self.dialog = true;
-        self.worker(wake, move || {
-            WorkerResult::Pick(
-                channel,
-                file_dialog::pick(MAX_STAGED).map(|paths| paths.into_iter().map(stage_file).collect()),
-            )
+        let options = FileDialogOptions { title: "Attach files".into(), ..FileDialogOptions::default() };
+        tx.open_files(options, move |app: &mut App, picked: FileDialogFilesResult, _| {
+            app.files.picked(channel, picked);
         });
+    }
+
+    fn picked(&mut self, channel: ChannelId, picked: FileDialogFilesResult) {
+        self.dialog = false;
+        if self.channel != Some(channel) || !self.can_post() {
+            return;
+        }
+        match picked {
+            Ok(paths) => paths.into_iter().flatten().take(MAX_STAGED + 1).for_each(|path| self.stage(stage_file(path))),
+            Err(error) => self.error(error.to_string()),
+        }
     }
 
     pub fn paste(&mut self, wake: &crate::Wake, image: Image) {
@@ -405,12 +413,34 @@ impl Files {
         self.worker(wake, move || WorkerResult::Paste(id, image_preview::clipboard_png(&image)));
     }
 
-    fn saving(&mut self, wake: &crate::Wake, file: ChannelFile) {
+    /// Asks the system's save dialog where `file` goes, then downloads it there.
+    fn save(&mut self, tx: &mut Tx, file: ChannelFile) {
+        if self.dialog || self.downloading.is_some() {
+            return;
+        }
         self.dialog = true;
-        self.worker(wake, move || {
-            let path = file_dialog::save(&file.attachment.name);
-            WorkerResult::Save(file, path)
+        let options = FileDialogOptions {
+            title: "Save file".into(),
+            file_name: Some(file.attachment.name.clone()),
+            ..FileDialogOptions::default()
+        };
+        tx.save_file(options, move |app: &mut App, path: FileDialogResult, _| {
+            app.files.save_to(file, path, &app.net);
         });
+    }
+
+    fn save_to(&mut self, file: ChannelFile, path: FileDialogResult, net: &Net) {
+        self.dialog = false;
+        match path {
+            Ok(Some(path)) if self.reads(file.channel) && self.downloading.is_none() => {
+                let ChannelFile { channel, attachment: a } = file;
+                let op = Operation::Download { file: a.key.id, size: a.size, target: Download::Save(path) };
+                self.downloading = Some(self.start(net, channel, a.name, a.size, op));
+            }
+            Ok(Some(_)) => self.error("This file is unavailable".into()),
+            Ok(None) => {}
+            Err(error) => self.error(error.to_string()),
+        }
     }
 
     fn stage(&mut self, file: Result<Staged, String>) {
@@ -530,15 +560,6 @@ impl Files {
         while let Ok(result) = self.workers.rx.try_recv() {
             changed = true;
             match result {
-                WorkerResult::Pick(channel, result) => {
-                    self.dialog = false;
-                    if self.channel == Some(channel) && self.can_post() {
-                        match result {
-                            Ok(files) => files.into_iter().for_each(|file| self.stage(file)),
-                            Err(error) => self.error(error),
-                        }
-                    }
-                }
                 WorkerResult::Paste(id, result) => {
                     let Some(index) = self
                         .staged
@@ -561,19 +582,6 @@ impl Files {
                                     .unwrap_or_else(|| format!("{} exceeds this server's per-file limit", file.name)),
                             );
                         }
-                    }
-                }
-                WorkerResult::Save(file, result) => {
-                    self.dialog = false;
-                    match result {
-                        Ok(Some(path)) if self.reads(file.channel) && self.downloading.is_none() => {
-                            let ChannelFile { channel, attachment: a } = file;
-                            let op = Operation::Download { file: a.key.id, size: a.size, target: Download::Save(path) };
-                            self.downloading = Some(self.start(net, channel, a.name, a.size, op));
-                        }
-                        Ok(Some(_)) => self.error("This file is unavailable".into()),
-                        Ok(None) => {}
-                        Err(error) => self.error(error),
                     }
                 }
                 WorkerResult::Image(key, Ok(None)) => self.track_image(key, Preview::NotImage),
