@@ -1280,4 +1280,28 @@ mod tests {
         settle(&mut rt);
         assert_eq!(entries(&rt).len(), 11, "the owner gets every entry");
     }
+
+    /// Someone the server says joined fades into the tree, as they would
+    /// after a click: Rune mounts changes no input caused at once unless
+    /// the poll that applied them asks for motion.
+    #[test]
+    fn someone_the_server_says_joined_fades_in() {
+        let mut app = connected();
+        let (server, events) = std::sync::mpsc::channel();
+        app.net.rx = events;
+        let mut rt = runtime(app, LARGE);
+        settle(&mut rt);
+        assert!(rt.find("user-77").is_none());
+
+        let joined = super::super::harness::client(77, "Noor", 1, t7_proto::ClientStatus::default());
+        server.send(crate::net::NetEvent::Message(rt.state.session, S2C::ClientJoined(joined))).unwrap();
+        (rt.state.wake)();
+        rt.frame(DT);
+        rt.frame(DT);
+        let row = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("user-77")).expect("Noor's row");
+        assert!(row.opacity < 0.99, "still fading in two frames later: opacity {}", row.opacity);
+        settle(&mut rt);
+        let row = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("user-77")).expect("Noor's row");
+        assert!(row.opacity > 0.99, "and then fully there: opacity {}", row.opacity);
+    }
 }

@@ -66,6 +66,12 @@ fn spec() -> AppSpec<App> {
 fn poll(app: &mut App, _now: f64, tx: &mut Tx) -> bool {
     app.set_scale(tx.scale());
     let changed = app.pump() | app.sync_screens_window(tx);
+    if changed {
+        // What the server, the audio or a worker changed has no input behind
+        // it, and Rune mounts such changes at once. Ask for the motion a
+        // click would get, so people, messages and files arrive and leave.
+        tx.animated();
+    }
     if let Some(delay) = app.take_wake_in() {
         tx.wake_after(delay);
     }
