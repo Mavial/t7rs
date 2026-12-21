@@ -41,12 +41,18 @@ struct Context {
     /// A post's text or name is being edited in the chat: the keys that
     /// send a message save it, and the dismiss key cancels it.
     editing: bool,
+    /// The edited post is a file and its name has the keys.
+    name: bool,
 }
 
 impl Context {
     fn accepts(&self, action: Action) -> bool {
         if self.send_button && matches!(action, Action::SendChat | Action::SendCode) {
             return self.code == (action == Action::SendCode);
+        }
+        if self.name && matches!(action.scope(), Scope::Composer | Scope::Chat | Scope::Code) {
+            // A file's name is one line of plain text that pastes its own way.
+            return action == Action::SendChat;
         }
         match action.scope() {
             Scope::Main => true,
@@ -121,14 +127,16 @@ impl App {
         let editing = connected && self.editing.is_some() && matches!(focused, Some(EDITOR | EDITOR_NAME));
         let composer = connected && (focused == Some(COMPOSER) || editing);
         let send_button = connected && focused == Some(SEND_BUTTON);
+        let name = editing && focused == Some(EDITOR_NAME);
         let (draft, caret) = self.typed(focused);
         Context {
             form: self.first_run().then_some(Action::FirstConnect),
             dismiss: editing,
             composer,
             send_button,
-            code: (composer || send_button) && markdown::in_fenced_code(draft, caret),
+            code: !name && (composer || send_button) && markdown::in_fenced_code(draft, caret),
             editing,
+            name,
         }
     }
 
@@ -201,11 +209,15 @@ impl App {
         true
     }
 
-    /// A paste the platform delivered to the composer or an edited post
-    /// (its menu, or its key when the paste binding is elsewhere): a picture
-    /// is staged and formatted text arrives as Markdown, as through the
-    /// binding. False leaves plain text to the field.
+    /// A paste the platform delivered to the composer or an edited post,
+    /// such as from its menu: a picture is staged and formatted text arrives
+    /// as Markdown, as through the binding. Once chat paste is moved off the
+    /// system's paste key, that key pastes plain text. False leaves plain
+    /// text to the field.
     pub(super) fn platform_paste(&mut self, content: &rune::ClipboardContent, editor: bool) -> bool {
+        if !self.settings.bindings.uses_platform_paste() {
+            return false;
+        }
         if !editor && self.paste_picture(content) {
             return true;
         }
@@ -340,7 +352,37 @@ mod tests {
 
         rt.paste_content(ClipboardContent::new("bold").with_html("<b>bold</b>"));
         rt.frame(DT);
-        assert_eq!(rt.state.input.text, "plain custom **bold**", "the platform's paste keeps formatting too");
+        assert_eq!(rt.state.input.text, "plain custom bold", "the system's paste inserts plain text");
+    }
+
+    /// Renaming a file where it sits in the chat: the paste key and the
+    /// keys that add lines work on the name, and the message being written
+    /// underneath is left alone.
+    #[test]
+    fn a_file_name_being_edited_keeps_its_own_paste() {
+        let mut app = harness::attachment_thread();
+        app.input.insert("Draft");
+        app.input.focused = false;
+        let file = super::super::posts::Owned::File(harness::shared_file(&app));
+        app.editing = Some(super::super::posts::Editing::new(file));
+        let mut rt = harness::runtime(app, harness::FILES);
+        harness::settle(&mut rt);
+        harness::click(&mut rt, EDITOR_NAME);
+        let name = |rt: &Rt| rt.state.editing.as_ref().map_or_else(String::new, |editing| editing.name.text.clone());
+        let before = name(&rt);
+
+        harness::press(&mut rt, RuneKey::Text("v".into()), RuneMods::CMD);
+        for read in rt.take_clipboard_read_requests() {
+            rt.complete_clipboard_read(read.id, ClipboardContent::new("pasted"));
+        }
+        harness::press(&mut rt, RuneKey::Enter, RuneMods::SHIFT);
+        rt.frame(DT);
+        assert_eq!(rt.state.input.text, "Draft", "the message being written is left alone");
+
+        rt.paste("-v2");
+        rt.frame(DT);
+        assert!(name(&rt).ends_with("-v2"), "the name takes the paste: {:?} was {before:?}", name(&rt));
+        assert_eq!(rt.state.input.text, "Draft");
     }
 
     /// Frames until `condition` holds, as the window would draw them.
@@ -404,6 +446,7 @@ mod tests {
         viewer.frame(DT);
         let copied = viewer.take_copy_request();
         assert_eq!(copied.as_deref(), Some("for i in range(10):\n    print(i)\n"));
+
         server.abort();
     }
 

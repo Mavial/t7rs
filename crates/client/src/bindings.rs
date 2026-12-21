@@ -360,6 +360,13 @@ impl Bindings {
     pub fn reset(&mut self, action: Action, hold: &mut Option<PttKey>) -> Result<(), String> {
         self.set(action, hold, action.default_chord().map(Binding::Chord))
     }
+
+    /// Whether chat paste still sits on the system's paste key. Moving it
+    /// takes formatted text and pictures with it, so the system's paste
+    /// inserts plain text.
+    pub fn uses_platform_paste(&self) -> bool {
+        self.chord(Action::ChatPaste) == Action::ChatPaste.default_chord()
+    }
 }
 
 #[cfg(test)]
