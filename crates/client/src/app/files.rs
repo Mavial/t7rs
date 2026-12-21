@@ -1783,7 +1783,155 @@ fn edit_detail(editing: &Editing, ui: &mut Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::harness::{self, DT, LARGE, Rt, click, settle};
+    use rune::{Cx, Env, Runtime};
     use t7_proto::{Identity, files::Attachment};
+
+    /// A file `name` posted by Marta in `channel`.
+    fn posted(channel: ChannelId, n: u8, name: &str) -> ChannelFile {
+        ChannelFile {
+            channel,
+            attachment: Attachment {
+                key: Cursor { posted_ms: 1_700_000_000_000 + u64::from(n), id: [n; 16] },
+                author: Identity([1; 32]),
+                nickname: "Marta".into(),
+                name: name.into(),
+                size: 106_500,
+                caption: "Here’s the channel layout.".into(),
+            },
+        }
+    }
+
+    /// Connected, in Games, where this client may read and post files.
+    fn with_files() -> (App, ChannelId) {
+        let mut app = harness::connected();
+        let channel = app.view.as_ref().and_then(ServerView::my_channel).expect("in a channel");
+        app.file_event(Event::Ready { limit: GB, key: [0; 32] });
+        app.file_event(Event::Access { readable: vec![channel], can_post_here: true });
+        app.files_joined(channel);
+        (app, channel)
+    }
+
+    /// Frames until `done`, pumping the app as the shell's poll does.
+    fn until(rt: &mut Rt, done: impl Fn(&App) -> bool) {
+        let started = Instant::now();
+        while !done(&rt.state) {
+            assert!(started.elapsed() < Duration::from_secs(10), "timed out");
+            std::thread::sleep(Duration::from_millis(5));
+            rt.update(|app: &mut App, _| {
+                app.poll_file_workers();
+            });
+            rt.frame(DT);
+        }
+        settle(rt);
+    }
+
+    fn rect(rt: &Rt, key: &str) -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .unwrap_or_else(|| panic!("no element keyed {key}"))
+            .rect
+    }
+
+    /// Only the composer's staged files, as the composer places them.
+    fn staged_view(app: &App, cx: &mut Cx<App>) -> El {
+        let mut layer = Vec::new();
+        let mut ui = Ui { cx, layer: &mut layer };
+        let body = col().w_full().h_full().padding(space::XL).children(staged(app, &mut ui));
+        rune_kit::root(body, layer)
+    }
+
+    fn filled(w: usize, h: usize, rgb: [u8; 3]) -> Image {
+        Image { size: [w, h], pixels: vec![[rgb[0], rgb[1], rgb[2], 255]; w * h] }
+    }
+
+    #[test]
+    fn pasted_images_wait_above_the_message_until_removed() {
+        let (app, _) = with_files();
+        let mut rt = Runtime::new(app, staged_view, LARGE, Env::new(true, 1.0));
+        rt.frame(0.0);
+        let wake = rt.state.wake.clone();
+        rt.state.files.paste(&wake, filled(640, 240, [21, 215, 93]));
+        rt.state.files.paste(&wake, filled(80, 240, [38, 102, 212]));
+        assert!(rt.state.files.preparing_image(), "a pasted image is prepared off the UI thread");
+        until(&mut rt, |app| !app.files.preparing_image());
+        assert!(rt.state.files.staged.iter().all(|file| file.size > 0), "both are ready to send");
+
+        let (first, second) = (rect(&rt, "staged-0"), rect(&rt, "staged-1"));
+        assert!(second[0] >= first[0] + first[2], "the tiles sit side by side: {first:?} {second:?}");
+        assert!((first[1] - second[1]).abs() < 1.0);
+
+        click(&mut rt, "staged-0-remove");
+        settle(&mut rt);
+        assert!(rt.state.files.has_staged());
+        assert_eq!(rt.state.files.staged.len(), 1);
+        click(&mut rt, "staged-0-remove");
+        settle(&mut rt);
+        assert!(!rt.state.files.has_staged());
+    }
+
+    #[test]
+    fn picking_a_file_in_the_library_shows_its_post() {
+        let (mut app, channel) = with_files();
+        let file = posted(channel, 7, "channel-layout.png");
+        app.files.open_library(&app.net);
+        let (request, _) = app.files.library.pending.expect("asked for the first page");
+        app.file_event(Event::Page { request, files: vec![file.clone()], next: None });
+        app.active_tab = 0;
+        let mut rt = harness::runtime(app, LARGE);
+        settle(&mut rt);
+        assert!(harness::shows(&rt, "channel-layout.png"));
+        assert!(!rt.state.tabs[1].lines.iter().any(|line| matches!(&line.kind, LineKind::File(f) if *f == file)));
+
+        click(&mut rt, &key::file(&file));
+        settle(&mut rt);
+        assert_eq!(rt.state.files.detail.as_ref(), Some(&file));
+        click(&mut rt, "file-detail-show");
+        settle(&mut rt);
+
+        let app = &rt.state;
+        assert!(!app.files.library_open && app.files.detail.is_none());
+        assert_eq!(app.active_tab, 1, "the channel's tab");
+        assert!(app.tabs[1].lines.iter().any(|line| matches!(&line.kind, LineKind::File(f) if *f == file)));
+        let scrolling = app.files.scroll_to == Some(file.attachment.key.id);
+        assert!(
+            scrolling || rt.find(&key::file(&file)).is_some(),
+            "the post is on screen, or scrolls there once shown"
+        );
+    }
+
+    #[test]
+    fn the_system_dialogs_attach_files_and_choose_where_one_is_saved() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let paths: Vec<PathBuf> = ["notes.pdf", "clip.mp4"].map(|name| dir.path().join(name)).into();
+        for path in &paths {
+            std::fs::write(path, b"t7").expect("write");
+        }
+        let (mut app, channel) = with_files();
+        let file = posted(channel, 9, "channel-layout.png");
+        app.files.open_detail(file.clone());
+        let mut rt = harness::runtime(app, LARGE);
+        settle(&mut rt);
+
+        click(&mut rt, "file-detail-save");
+        let (_, options) = rt.file_dialog().expect("the save dialog is open");
+        assert_eq!(options.file_name.as_deref(), Some("channel-layout.png"));
+        let target = dir.path().join("saved.png");
+        rt.resolve_file_dialog(Some(target)).expect("answered");
+        settle(&mut rt);
+        let downloading = rt.state.files.downloading.as_ref().expect("the download started");
+        assert_eq!(downloading.name, "channel-layout.png");
+        assert!(rt.state.files.detail.is_none());
+
+        click(&mut rt, "files-attach");
+        assert!(rt.file_dialog_multiple(), "several files at once");
+        rt.resolve_file_dialog_files(Some(paths)).expect("answered");
+        settle(&mut rt);
+        let staged: Vec<_> = rt.state.files.staged.iter().map(|file| (file.name.as_str(), file.size)).collect();
+        assert_eq!(staged, [("notes.pdf", 2), ("clip.mp4", 2)]);
+        assert!(!rt.state.files.dialog);
+    }
 
     #[test]
     fn a_live_post_keeps_older_pages_and_the_next_cursor() {
