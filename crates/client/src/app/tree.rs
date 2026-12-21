@@ -1137,3 +1137,154 @@ fn hovered(rows: &[(ChannelRow, bool)], [px, py]: [f32; 2], ui: &Ui) -> Option<H
         })
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use t7_proto::perms::{ChannelPerms, Perm, Permissions, Perms};
+    use t7_proto::{C2S, S2C};
+
+    use super::super::harness::{DT, LARGE, center, connected, right_click, runtime, settle};
+    use super::{App, Outcome, Zone};
+    use crate::channel_drop;
+
+    /// Presses on `from`, drags to the middle of `to` and lets go there, as a
+    /// hand would: a few steps, a frame after each.
+    fn drag(rt: &mut super::super::harness::Rt, from: &str, to: &str) {
+        let (fx, fy) = center(rt, from);
+        let (tx, ty) = center(rt, to);
+        rt.pointer_move(fx, fy);
+        rt.frame(DT);
+        rt.pointer_down(fx, fy);
+        rt.frame(DT);
+        for i in 1..=10 {
+            let t = i as f32 / 10.0;
+            rt.pointer_move(fx + (tx - fx) * t, fy + (ty - fy) * t);
+            rt.frame(DT);
+        }
+        rt.pointer_up(tx, ty);
+        rt.frame(DT);
+    }
+
+    fn said(rt: &super::super::harness::Rt) -> Vec<C2S> {
+        rt.state.net.said.lock().unwrap().clone()
+    }
+
+    /// The connected scene, but this client may only do `server` on the
+    /// server and `channel` in every channel.
+    fn allowed(server: &[Perm], channel: &[Perm]) -> App {
+        let mut app = connected();
+        let view = app.view.as_mut().expect("connected");
+        let perms = ChannelPerms { perms: Perms::of(channel), rename: false };
+        let channels = view.channels.keys().map(|&id| (id, perms)).collect();
+        view.apply(&S2C::Permissions(Permissions { server: Perms::of(server), channels }));
+        app
+    }
+
+    #[test]
+    fn dragging_someone_onto_a_channel_moves_them_there() {
+        let mut rt = runtime(connected(), LARGE);
+        settle(&mut rt);
+        drag(&mut rt, "user-5", "channel-1");
+        assert!(
+            said(&rt).contains(&C2S::MoveMember { target: 5, channel: 1 }),
+            "Priya dropped on the Lobby asks the server to move her there; sent {:?}",
+            said(&rt)
+        );
+    }
+
+    #[test]
+    fn dragging_someone_without_the_right_to_move_them_sends_nothing() {
+        let mut rt = runtime(allowed(&[Perm::View], &[Perm::View, Perm::Join]), LARGE);
+        settle(&mut rt);
+        drag(&mut rt, "user-5", "channel-1");
+        assert!(
+            !said(&rt).iter().any(|m| matches!(m, C2S::MoveMember { .. })),
+            "only someone who may move people drags them; sent {:?}",
+            said(&rt)
+        );
+    }
+
+    #[test]
+    fn dragging_a_channel_into_another_sends_the_move_the_rules_allow() {
+        let mut rt = runtime(connected(), LARGE);
+        settle(&mut rt);
+        let channels = rt.state.view.as_ref().expect("connected").channels.clone();
+        let Outcome::Move(to) = channel_drop::drop_target(&channels, 6, 2, Zone::Into) else {
+            panic!("the rules let Music go into Games");
+        };
+        assert_eq!(to.parent, Some(2));
+        drag(&mut rt, "channel-6", "channel-2");
+        assert!(
+            said(&rt).contains(&C2S::MoveChannel { id: 6, parent: to.parent, position: to.position }),
+            "Music dropped on the middle of Games goes into it; sent {:?}",
+            said(&rt)
+        );
+    }
+
+    #[test]
+    fn dragging_a_channel_into_its_own_sub_channel_sends_nothing() {
+        let mut rt = runtime(connected(), LARGE);
+        settle(&mut rt);
+        drag(&mut rt, "channel-2", "channel-3");
+        assert!(
+            !said(&rt).iter().any(|m| matches!(m, C2S::MoveChannel { .. })),
+            "Games can't go inside Ranked, its own sub-channel; sent {:?}",
+            said(&rt)
+        );
+    }
+
+    /// The entries of a person's menu on screen, by key.
+    fn entries(rt: &super::super::harness::Rt) -> Vec<&'static str> {
+        const ALL: [&str; 11] = [
+            "menu-user-watch",
+            "menu-user-message",
+            "menu-user-poke",
+            "menu-user-move-to",
+            "menu-user-roles",
+            "menu-user-server-mute",
+            "menu-user-moderator",
+            "menu-user-kick-channel",
+            "menu-user-kick-server",
+            "menu-user-ban",
+            "menu-user-volume",
+        ];
+        ALL.into_iter().filter(|key| rt.find(key).is_some()).collect()
+    }
+
+    #[test]
+    fn a_persons_menu_offers_only_what_the_viewer_may_do() {
+        let mut rt = runtime(allowed(&[Perm::View], &[Perm::View, Perm::Join, Perm::Speak]), LARGE);
+        settle(&mut rt);
+        right_click(&mut rt, "user-2");
+        settle(&mut rt);
+        assert_eq!(
+            entries(&rt),
+            ["menu-user-watch", "menu-user-message", "menu-user-poke", "menu-user-volume"],
+            "a member without moderation rights gets no moderation entries"
+        );
+        assert!(!super::super::harness::shows(&rt, "Moderation"));
+
+        let mut rt = runtime(allowed(&[Perm::View], &[Perm::View, Perm::Join, Perm::Kick, Perm::MuteMembers]), LARGE);
+        settle(&mut rt);
+        right_click(&mut rt, "user-2");
+        settle(&mut rt);
+        assert_eq!(
+            entries(&rt),
+            [
+                "menu-user-watch",
+                "menu-user-message",
+                "menu-user-poke",
+                "menu-user-server-mute",
+                "menu-user-kick-channel",
+                "menu-user-volume",
+            ],
+            "kicking and muting in the channel doesn't grant kicking from the server, banning, moving or roles"
+        );
+
+        let mut rt = runtime(connected(), LARGE);
+        settle(&mut rt);
+        right_click(&mut rt, "user-2");
+        settle(&mut rt);
+        assert_eq!(entries(&rt).len(), 11, "the owner gets every entry");
+    }
+}
