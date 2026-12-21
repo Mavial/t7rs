@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use rune::{El, Tx, col, text};
+use rune::{Color, El, TextStyle, Tx, col, el, text};
 use rune_kit::{IconButton, IconButtonVariant, Placement, Popover, SegmentedControl};
 use t7_proto::model::ServerView;
 use t7_proto::{C2S, ClientId, MAX_WATCHED, Speech};
@@ -262,12 +262,30 @@ pub(super) fn share_button(app: &App, ui: &mut Ui) -> El {
         .build(kit(), ui.layer)
 }
 
+/// LIVE in white on red, or WATCHING in a red outline once you watch it. The
+/// one badge changes colour, so starting to watch reads as a change of state.
+pub(super) fn live_badge(watching: bool) -> El {
+    let red = theme::red();
+    let (label, fill, ink) = if watching { ("WATCHING", red.alpha(0.0), red) } else { ("LIVE", red, Color::WHITE) };
+    el().h(14.0)
+        .px(4.0)
+        .radius(3.0)
+        .fill(fill)
+        .border(1.0, red)
+        .center()
+        .child(text(label).font(TextStyle::new(9.5, 600.0)).color(ink))
+}
+
 impl App {
     /// Opens, updates or closes the Screens window to match what is watched,
     /// on every poll. True when a screen's first picture or a new size
     /// arrived, which the window lays out; Rune repaints the rest itself.
     pub(crate) fn sync_screens_window(&mut self, tx: &mut Tx) -> bool {
         self.shelf.window.sync(!self.watching.is_empty(), tx);
+        if self.shelf.take_moved() {
+            // Cards come and go with what others do, not with your input.
+            tx.animated();
+        }
         self.watching.iter().fold(false, |news, w| w.frames.take_news() | news)
     }
 
