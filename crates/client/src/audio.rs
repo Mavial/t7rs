@@ -651,8 +651,8 @@ fn key_down_global(vk: u16) -> bool {
 }
 
 /// A middle or side mouse button, wherever the pointer is. Rune reports these
-/// buttons' presses in the window but not their releases. A key's state on a
-/// Mac would need the Input Monitoring permission, so keys stay in-window.
+/// buttons' presses in the window but not their releases. Keys are left to the
+/// window on a Mac, as they always were.
 #[cfg(target_os = "macos")]
 fn key_down_global(vk: u16) -> bool {
     #[link(name = "CoreGraphics", kind = "framework")]
@@ -679,11 +679,11 @@ fn key_down_global(_vk: u16) -> bool {
 mod tests {
     use super::*;
 
-    /// The Mac's button state links and reads; a key's isn't read at all.
+    /// The Mac's button state links and reads; a key's is left to the window.
     #[test]
     #[cfg(target_os = "macos")]
     fn a_mac_reads_mouse_buttons_but_not_keys() {
-        assert!(!key_down_global(0x41), "a key needs Input Monitoring, so it is never read");
+        assert!(!key_down_global(0x41), "a key is never read here");
         for vk in [0x04, 0x05, 0x06] {
             assert!(!key_down_global(vk), "no mouse button is held during the tests");
         }
