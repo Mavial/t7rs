@@ -367,7 +367,12 @@ mod tests {
         app.editing = Some(super::super::posts::Editing::new(file));
         let mut rt = harness::runtime(app, harness::FILES);
         harness::settle(&mut rt);
-        harness::click(&mut rt, EDITOR_NAME);
+        // Where the name sits depends on the platform's fonts, so the test
+        // puts the caret there as the file's own dialog does.
+        rt.update(|_: &mut App, tx: &mut Tx| tx.focus(EDITOR_NAME, false));
+        rt.frame(DT);
+        let in_name = rt.elements().iter().any(|e| e.focused && e.path.contains(EDITOR_NAME));
+        assert!(in_name, "the file's name has the caret");
         let name = |rt: &Rt| rt.state.editing.as_ref().map_or_else(String::new, |editing| editing.name.text.clone());
         let before = name(&rt);
 
