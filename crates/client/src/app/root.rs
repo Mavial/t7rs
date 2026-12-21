@@ -44,10 +44,11 @@ fn main_pane(app: &App, ui: &mut Ui) -> El {
     if let Some(library) = files::library(app, ui) {
         return pane.child(library);
     }
-    pane.child(shelf::shelf(app, ui))
-        .children(files::drawer(app, ui))
-        .child(chat::chat_log(app, ui))
-        .child(chat::composer(app, ui))
+    // The channel's files sit beside the chat and its composer.
+    let chat = col().key("chat-column").grow(1.0).min_w(0.0).h_full().min_h(0.0);
+    let chat = chat.child(chat::chat_log(app, ui)).child(chat::composer(app, ui));
+    let beside = row().key("chat-and-files").w_full().grow(1.0).min_h(0.0).child(chat).children(files::drawer(app, ui));
+    pane.child(shelf::shelf(app, ui)).child(beside)
 }
 
 /// The dialogs, bottom to top. The incoming-poke cards sit between the

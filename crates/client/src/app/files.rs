@@ -199,6 +199,13 @@ impl Files {
     }
 
     #[cfg(test)]
+    pub(super) fn seed_recent(&mut self, files: &[ChannelFile]) {
+        for file in files {
+            self.remember_recent(file);
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn open_detail(&mut self, file: ChannelFile) {
         self.detail = Some(file);
     }
@@ -977,17 +984,18 @@ pub(super) fn limit_in_gb(size: u64) -> String {
 const CHAT_IMAGE: (f32, f32) = (480.0, 300.0);
 /// The biggest a linked picture shows under its message.
 const LINK_IMAGE: (f32, f32) = (410.0, 200.0);
-/// The width of a video's or a document's tile in the chat.
+/// The widest a video's or a document's tile gets in the chat.
 const TILE_W: f32 = 320.0;
 const STAGED_TILE: f32 = 68.0;
-const DRAWER_CARD_W: f32 = 236.0;
+/// The narrowest and widest the channel's files panel gets.
+const DRAWER_W: (f32, f32) = (174.0, 246.0);
 
 /// How a file comes into a list or the chat: it rises a little as it fades in.
 fn arrive() -> Transition {
     Transition::offset(0.0, 6.0).combined(Transition::opacity())
 }
 
-/// A quiet band under the header: transfers and the channel's files.
+/// A quiet band under the header for the file transfers.
 fn tray(key: &str) -> El {
     col()
         .key(key)
@@ -1074,9 +1082,14 @@ fn opens(element: El, file: &ChannelFile) -> El {
 }
 
 /// A file in the All files library: thumbnail, name, size, who and when.
-fn library_row(files: &Files, file: &ChannelFile) -> El {
+/// A file in a list: its picture or kind, its name, its size and who posted
+/// it, and in the library the day.
+fn file_row(files: &Files, file: &ChannelFile, dated: bool) -> El {
     let a = &file.attachment;
-    let meta = format!("{} · {} · {}", size_label(a.size), a.nickname, posted_date(file));
+    let mut meta = format!("{} · {}", size_label(a.size), a.nickname);
+    if dated {
+        meta = format!("{meta} · {}", posted_date(file));
+    }
     let row = row()
         .key(key::file(file))
         .w_full()
@@ -1092,26 +1105,6 @@ fn library_row(files: &Files, file: &ChannelFile) -> El {
         .child(widgets::icon(Icon::ChevronRight, 12.0, kit().c.text_faint).group_opacity(0.35, 1.0))
         .transition(arrive());
     wants_picture(opens(row, file), file, ImageSize::Thumbnail)
-}
-
-/// A file in the channel's tray: a small card.
-fn drawer_card(files: &Files, file: &ChannelFile) -> El {
-    let a = &file.attachment;
-    let card = row()
-        .key(key::file(file))
-        .w(DRAWER_CARD_W)
-        .h(52.0)
-        .px(space::SM)
-        .gap(space::MD)
-        .items_center()
-        .radius(RADIUS)
-        .fill(kit().c.layer_01)
-        .hover_fill(kit().c.layer_02)
-        .press_scale(0.98)
-        .child(thumb(files, file, 36.0))
-        .child(name_over(&a.name, format!("{} · {}", size_label(a.size), a.nickname)))
-        .transition(arrive());
-    wants_picture(opens(card, file), file, ImageSize::Thumbnail)
 }
 
 /// The file buttons at the right of the pane header: attach, the channel's
@@ -1299,7 +1292,7 @@ pub(super) fn library(app: &App, ui: &mut Ui) -> Option<El> {
                         .pt(space::LG)
                         .pb(space::XS),
                 )
-                .children(rows.iter().map(|file| library_row(files, file))),
+                .children(rows.iter().map(|file| file_row(files, file, true))),
         )
     });
     let more = list.next.is_some().then(|| {
@@ -1343,12 +1336,13 @@ pub(super) fn library(app: &App, ui: &mut Ui) -> Option<El> {
 }
 
 /// The channel's files, in a tray above its chat.
-pub(super) fn drawer(app: &App, _ui: &mut Ui) -> Option<El> {
+pub(super) fn drawer(app: &App, ui: &mut Ui) -> Option<El> {
     let files = &app.files;
     let view = app.view.as_ref()?;
     if !files.drawer_open || app.tabs[app.active_tab].kind != TabKind::Channel {
         return None;
     }
+    let c = &kit().c;
     let channel = files.channel.and_then(|id| view.channels.get(&id));
     let unlock = channel
         .filter(|ch| ch.has_password && !files.reads(ch.id) && view.may_in(ch.id, t7_proto::perms::Perm::Join))
@@ -1363,24 +1357,20 @@ pub(super) fn drawer(app: &App, _ui: &mut Ui) -> Option<El> {
         .w_full()
         .gap(space::SM)
         .items_center()
-        .child(widgets::icon(Icon::File, 14.0, kit().c.text_accent))
-        .child(text("Channel files").font(theme::text().strong).color(kit().c.text_base))
-        .children(channel.map(|ch| small(ch.name.clone(), kit().c.text_muted).truncate().shrink().min_w(0.0)))
-        .child(el().grow(1.0))
-        .children(unlock)
-        .child(
-            ghost("View all files")
-                .on_press(|app: &mut App| app.files.open_library(&app.net))
-                .build(kit())
-                .key("files-view-all"),
-        )
+        .child(text("Channel files").font(theme::text().strong).color(c.text_base).truncate().grow(1.0).min_w(0.0))
         .child(
             widgets::icon_button(Icon::Cross, "Close files")
                 .on_press(|app: &mut App| app.files.drawer_open = false)
                 .build(kit())
                 .key("files-drawer-close"),
         );
-    let body = if files.recent.is_empty() {
+    let actions = col().items_start().gap(space::XS).children(unlock).child(
+        ghost("View all files")
+            .on_press(|app: &mut App| app.files.open_library(&app.net))
+            .build(kit())
+            .key("files-view-all"),
+    );
+    let list = if files.recent.is_empty() {
         let hint = if files.recent_request.is_some() {
             "Loading files…"
         } else if files.channel.is_some_and(|id| files.reads(id)) {
@@ -1390,21 +1380,39 @@ pub(super) fn drawer(app: &App, _ui: &mut Ui) -> Option<El> {
         };
         row()
             .key("files-drawer-hint")
-            .h(52.0)
+            .w_full()
             .gap(space::SM)
             .items_center()
             .children(files.recent_request.is_some().then(|| Spinner::new().build(kit())))
-            .child(widgets::muted(hint))
+            .child(widgets::muted(hint).wrap().grow(1.0).min_w(0.0))
     } else {
-        row()
-            .key("files-drawer-cards")
+        col()
+            .key("files-drawer-list")
             .w_full()
-            .gap(space::SM)
-            .scroll_x()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(space::XXS)
+            .scroll(ScrollSpec::default())
             .scroll_edge_fade(24.0)
-            .children(files.recent.iter().map(|file| drawer_card(files, file)))
+            .children(files.recent.iter().map(|file| file_row(files, file, false)))
     };
-    Some(tray("files-drawer").child(header).child(body))
+    // A third of the pane, as egui's side panel took.
+    let width = ui.cx.layout("main-pane").map_or(DRAWER_W.1, |[_, _, w, _]| (w * 0.34).clamp(DRAWER_W.0, DRAWER_W.1));
+    let drawer = col()
+        .key("files-drawer")
+        .w(width)
+        .h_full()
+        .min_h(0.0)
+        .padding(space::LG)
+        .gap(space::SM)
+        .fill(c.layer_01)
+        .border_sides([0.0, 0.0, 0.0, 1.0], c.border_base)
+        .child(header)
+        .children(channel.map(|ch| small(ch.name.clone(), c.text_muted).truncate().w_full()))
+        .child(actions)
+        .child(list)
+        .transition(Transition::offset(8.0, 0.0).combined(Transition::opacity()));
+    Some(drawer)
 }
 
 /// A file post's attachment in the chat: its picture, a video's player
@@ -1457,7 +1465,8 @@ fn chat_picture(files: &Files, file: &ChannelFile, pixels: &Pixels) -> El {
 fn document_tile(file: &ChannelFile, detail: String) -> El {
     let a = &file.attachment;
     let tile = row()
-        .w(TILE_W)
+        .w_full()
+        .max_w(TILE_W)
         .h(46.0)
         .px(space::MD)
         .gap(space::MD)
@@ -1521,7 +1530,8 @@ fn video_tile(files: &Files, file: &ChannelFile, poster: Option<&Pixels>) -> El 
         .child(small(size_label(a.size), kit().c.text_muted));
     let footer = opens(footer, file).label(format!("File details for {}", a.name));
     col()
-        .w(TILE_W)
+        .w_full()
+        .max_w(TILE_W)
         .radius(DIALOG_RADIUS - 4.0)
         .clip_rounded(DIALOG_RADIUS - 4.0)
         .fill(kit().c.layer_01)
@@ -1996,5 +2006,23 @@ mod tests {
         rt.frame(DT);
         assert!(rt.state.editing.is_none(), "a click outside leaves the edit");
         assert!(rt.state.files.detail.is_none(), "and closes the file");
+    }
+
+    /// The channel's files open in a panel beside the chat and its
+    /// composer, as egui's side panel did, not in a band above them.
+    #[test]
+    fn the_channel_files_sit_beside_the_chat() {
+        let mut app = harness::attachment_thread();
+        app.files.seed_recent(&[harness::shared_file(&app)]);
+        app.files.drawer_open = true;
+        let mut rt = harness::runtime(app, LARGE);
+        settle(&mut rt);
+        let drawer = rect(&rt, "files-drawer");
+        assert!((174.0..=246.0).contains(&drawer[2]), "a third of the pane: {drawer:?}");
+        for part in ["chat-log", "composer-area"] {
+            let [x, y, w, h] = rect(&rt, part);
+            assert!(x + w <= drawer[0] + 0.5, "{part} ends where the files begin: {:?} {drawer:?}", [x, y, w, h]);
+            assert!(y < drawer[1] + drawer[3] && drawer[1] < y + h, "{part} sits beside the files");
+        }
     }
 }
