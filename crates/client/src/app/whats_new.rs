@@ -4,10 +4,13 @@
 use std::sync::LazyLock;
 
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use rune::El;
 use t7_proto::changelog::{self, Entry};
 use t7_proto::update::parse_version;
 
 use super::App;
+use super::root::{DialogKind, Ui};
+use super::widgets;
 
 /// Built into T7, so no server or `latest.json` can change them.
 static CHANGELOG: LazyLock<Vec<Entry<'static>>> = LazyLock::new(|| {
@@ -189,6 +192,17 @@ impl App {
             self.settings.notes_seen = Some(self.version.to_owned());
         }
     }
+}
+
+/// The release notes. U2 stub; S4 draws them.
+pub(super) fn whats_new_dialog(_app: &App, ui: &mut Ui) {
+    widgets::stub_dialog(DialogKind::WhatsNew, "What's new", None, ui);
+}
+
+/// The sidebar's "what's new" banner, while this version's notes are unseen.
+/// U2 stub; S4 draws it and S1 places it.
+pub(super) fn banner(_app: &App, _ui: &mut Ui) -> Option<El> {
+    None
 }
 
 #[cfg(test)]

@@ -8,6 +8,8 @@ use t7_proto::{C2S, Chat, Content, Identity, MessageId};
 
 use super::App;
 use super::chat::{Line, LineKind};
+use super::root::{DialogKind, Ui};
+use super::widgets;
 
 /// A message the server keeps.
 #[derive(Clone, Debug)]
@@ -212,6 +214,11 @@ impl App {
             None => self.push(self.active_tab, LineKind::Error, super::history::CANT_SEAL),
         }
     }
+}
+
+/// Asks before a post or file is deleted for everyone. U2 stub; S2 draws it.
+pub(super) fn delete_dialog(_app: &App, ui: &mut Ui) {
+    widgets::stub_dialog(DialogKind::DeletePost, "Delete this message?", None, ui);
 }
 
 #[cfg(test)]

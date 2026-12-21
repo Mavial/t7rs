@@ -1,6 +1,6 @@
 use super::App;
 use crate::audio::PttKey;
-use crate::bindings::{Action, Binding, Chord, Scope};
+use crate::bindings::{Action, Binding, Chord};
 use crate::keys::{Input, Key, Mods};
 
 use crate::ptt;
@@ -55,48 +55,9 @@ impl Capture {
     }
 }
 
-#[derive(Default)]
-struct Context {
-    form: Option<Action>,
-    dismiss: bool,
-    composer: bool,
-    send_button: bool,
-    code: bool,
-    /// A post's text or name is being edited in the chat: the keys that
-    /// send a message save it, and the dismiss key cancels it.
-    editing: bool,
-}
-
-impl Context {
-    fn accepts(&self, action: Action) -> bool {
-        if self.send_button && matches!(action, Action::SendChat | Action::SendCode) {
-            return self.code == (action == Action::SendCode);
-        }
-        match action.scope() {
-            Scope::Main => true,
-            Scope::Dialog => self.dismiss,
-            Scope::FirstRun | Scope::Form(_) => self.form == Some(action),
-            Scope::Composer => self.composer,
-            Scope::Chat => self.composer && !self.code,
-            Scope::Code => self.composer && self.code,
-            Scope::Viewer | Scope::Hold | Scope::Capture => false,
-        }
-    }
-}
-
-pub(super) const COMPOSER: &str = "chat-composer";
-pub(super) const SEND_BUTTON: &str = "chat-send";
-/// The text of a post being edited, and a file's name.
-pub(super) const EDITOR: &str = "post-editor";
-pub(super) const EDITOR_NAME: &str = "post-editor-name";
-
 impl App {
     pub(crate) fn capturing_binding(&self) -> bool {
         self.settings_dialog.as_ref().is_some_and(|dlg| dlg.capture.is_some())
-    }
-
-    pub(crate) fn clipboard_shortcuts(&self) -> bool {
-        !self.capturing_binding() && self.captured_keys.is_empty()
     }
 
     /// Feeds one key event to the binding being recorded. The shell sends every

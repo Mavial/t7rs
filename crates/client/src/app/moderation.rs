@@ -1,13 +1,17 @@
 //! Pokes, kicks and bans: the poke form and the card that shows pokes, and the
 //! dialogs that kick or ban someone.
 
+use rune::el;
 use t7_proto::model::ServerView;
 use t7_proto::{C2S, ChannelId, ClientId};
 
 use super::chat::LineKind;
+use super::root::{DialogKind, Ui};
+use super::widgets;
 use super::{App, Lost};
 use crate::bindings::Action;
 use crate::sounds::Sound;
+use crate::theme::space;
 
 pub(super) struct PokeForm {
     pub(super) target: ClientId,
@@ -203,6 +207,24 @@ impl App {
             CardAction::Reply(id) => self.open_private(id),
             CardAction::Join(channel) => self.join_channel(channel),
         }
+    }
+}
+
+/// Poking someone. U2 stub; S6 draws it.
+pub(super) fn poke_dialog(_app: &App, ui: &mut Ui) {
+    widgets::stub_dialog(DialogKind::Poke, "Poke", Some("Poke"), ui);
+}
+
+/// Kicking or banning someone. U2 stub; S6 draws it.
+pub(super) fn moderation_dialog(app: &App, ui: &mut Ui) {
+    let submit = app.moderation.as_ref().map(|m| m.submit_action().label());
+    widgets::stub_dialog(DialogKind::Moderation, "Moderate", submit, ui);
+}
+
+/// The cards for pokes that came in, over the window but not modal. U2 stub; S6 draws them.
+pub(super) fn poke_cards(app: &App, ui: &mut Ui) {
+    if !app.pokes.is_empty() {
+        ui.layer.push(el().padding(space::XL).child(widgets::stub("Poke cards (S6)")));
     }
 }
 

@@ -5,6 +5,8 @@ use t7_proto::perms::{Perm, RoleChange, RoleId};
 use t7_proto::{BanInfo, C2S};
 
 use super::App;
+use super::root::{DialogKind, Ui};
+use super::widgets;
 use crate::bindings::Action;
 
 /// A role being dragged to a new place in the list.
@@ -123,6 +125,11 @@ impl App {
             self.net.send(C2S::ChangeRoles(RoleChange::Rename { id, name: name.to_owned() }));
         }
     }
+}
+
+/// Roles, bans and the server's file limit. U2 stub; S6 draws it.
+pub(super) fn server_settings_dialog(_app: &App, ui: &mut Ui) {
+    widgets::stub_dialog(DialogKind::ServerSettings, "Server settings", None, ui);
 }
 
 #[cfg(test)]

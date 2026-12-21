@@ -12,14 +12,19 @@ mod markdown;
 mod moderation;
 mod outdated;
 mod posts;
+mod root;
 mod server_settings;
 mod share_picker;
 mod sharing;
 mod shelf;
+mod shortcuts;
 mod sidebar;
 mod tree;
 mod voice;
 mod whats_new;
+mod widgets;
+
+pub(crate) use root::view;
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
@@ -129,6 +134,10 @@ pub struct App {
     captured_keys: BTreeSet<crate::keys::Key>,
     local_ptt: crate::ptt::Held,
     hotkeys: crate::hotkey::Hotkeys,
+    /// The one menu open, by key.
+    menu: Option<root::OpenMenu>,
+    /// Where the settings are saved; none in tests.
+    store: Option<crate::settings::Store>,
 }
 
 impl App {
@@ -195,6 +204,8 @@ impl App {
             captured_keys: BTreeSet::new(),
             local_ptt: crate::ptt::Held::Up,
             hotkeys: crate::hotkey::Hotkeys::new(),
+            menu: None,
+            store: None,
         };
         app.sound_pack = Pack::open(app.settings.audio.sound_pack.as_deref());
         if let Some(l) = launch {
@@ -277,7 +288,9 @@ impl App {
         self.view.as_ref().and_then(|v| v.channels.get(&id)).map_or_else(|| "?".into(), |c| c.name.clone())
     }
 
-    fn shortcuts(&mut self) {
+    /// Runs the window shortcuts pressed since the last look; true when one ran.
+    fn shortcuts(&mut self) -> bool {
+        let ran = !self.pressed.is_empty();
         if self.pressed.remove(&Action::OpenConnect) && self.form.is_none() {
             self.open_connect_form();
         }
@@ -294,6 +307,7 @@ impl App {
         if self.pressed.remove(&Action::OpenSettings) && self.settings_dialog.is_none() {
             self.open_voice_settings();
         }
+        ran
     }
 }
 
@@ -361,6 +375,49 @@ fn manages(view: &ServerView, scope: Scope) -> bool {
 
 /// What the window shell needs from the app.
 impl App {
+    /// Saves the settings to `store` whenever they change, and on exit.
+    pub fn keep_settings_in(&mut self, store: crate::settings::Store) {
+        self.store = Some(store);
+    }
+
+    /// Writes the settings if they changed since the last save.
+    pub fn save_settings(&mut self) {
+        if let Some(store) = &mut self.store {
+            store.save(&self.settings);
+        }
+    }
+
+    pub fn set_scale(&mut self, scale: f32) {
+        self.scale = scale;
+    }
+
+    /// Everything that moves on its own: the network, screens, file workers,
+    /// audio, shortcuts pressed since the last look. True when anything the
+    /// window shows changed.
+    pub fn pump(&mut self) -> bool {
+        let mut changed = self.poll_network();
+        changed |= self.sync_screens();
+        changed |= self.poll_file_workers();
+        changed |= self.sync_shelf();
+        changed |= self.drive_audio();
+        changed |= self.shortcuts();
+        changed |= self.poll_share_picker();
+        changed |= self.close_stale_channel_dialog();
+        changed |= self.close_stale_moderation();
+        // The welcome screen shows the connect form until a server is saved.
+        if self.first_run() && self.form.is_none() {
+            self.open_connect_form();
+            changed = true;
+        }
+        // Reading a tab is what marks it read.
+        if self.shown_view().is_some() && !self.files.library_open {
+            let tab = &mut self.tabs[self.active_tab];
+            changed |= std::mem::take(&mut tab.unread) > 0;
+        }
+        changed |= self.sync_hotkeys();
+        changed
+    }
+
     /// Hands the app Rune's waker: every thread the app started wakes the UI through it.
     pub fn set_waker(&self, waker: rune::Waker) {
         let _ = self.waker.set(waker);

@@ -5,6 +5,8 @@ use t7_proto::model::ServerView;
 use t7_proto::perms::{Override, Perm, Perms, RoleId, Scope};
 use t7_proto::{C2S, ChannelId, ChannelKind, ChannelSettings, Identity, MAX_CHANNEL_DEPTH, PasswordChange};
 
+use super::root::{DialogKind, Ui};
+use super::widgets;
 use super::{App, manages};
 use crate::bindings::Action;
 
@@ -339,6 +341,19 @@ impl FormContext {
             kinds,
         }
     }
+}
+
+/// Create, edit, join with a password, delete, or claim ownership. U2 stub; S6 draws it.
+pub(super) fn channel_dialog(app: &App, ui: &mut Ui) {
+    let title = match &app.channel_dialog {
+        Some(ChannelDialog::Form(form)) if form.editing.is_some() => "Edit channel",
+        Some(ChannelDialog::Form(_)) => "Create channel",
+        Some(ChannelDialog::Password { .. }) => "Join channel",
+        Some(ChannelDialog::Delete { .. }) => "Delete channel",
+        Some(ChannelDialog::ClaimOwnership { .. }) | None => "Claim ownership",
+    };
+    let submit = app.channel_dialog.as_ref().and_then(ChannelDialog::submit_action).map(Action::label);
+    widgets::stub_dialog(DialogKind::Channel, title, submit, ui);
 }
 
 #[cfg(test)]

@@ -2,6 +2,35 @@
 
 include!("brand_mark.rs");
 
+/// The mark as an element `size` points square.
+pub fn logo(size: f32) -> rune::El {
+    rune::canvas_with(|[w, _], _| drawn(w / GRID as f32)).size(size, size)
+}
+
+/// The mark as a PNG `size` pixels square, for the window icon.
+pub fn png(size: u32) -> Vec<u8> {
+    let image = image::RgbaImage::from_raw(size, size, rasterize(size)).expect("one RGBA pixel per grid square");
+    let mut out = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut out, image::ImageFormat::Png).expect("PNG encodes in memory");
+    out.into_inner()
+}
+
+/// The mark drawn in points, `unit` points per grid step.
+fn drawn(unit: f32) -> rune::Shape {
+    MARK.iter().fold(rune::Shape::new(), |shape, k| {
+        let color = rune::Color::srgb(k.rgb());
+        let at = |v: u8| f32::from(v) * unit;
+        match *k {
+            Shape::Rect { x, y, w, h, radius, .. } => {
+                shape.rounded_rect([at(x), at(y), at(w), at(h)], at(radius), color)
+            }
+            Shape::Line { a, b, width, .. } => {
+                shape.line([at(a.0), at(a.1)], [at(b.0), at(b.1)], at(width), rune::LineCap::Round, color)
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4,8 +4,13 @@
 
 use std::time::Duration;
 
+use rune::{El, col, row};
+
 use super::chat::LineKind;
+use super::root::Ui;
+use super::widgets;
 use super::{App, Conn, Lost};
+use crate::theme::{kit, space};
 
 pub(super) const HEADER_H: f32 = 52.0;
 
@@ -134,3 +139,28 @@ fn address_in_menu(address: &str) -> Option<&str> {
 const BANNER_ROW_H: f32 = 24.0;
 /// Where a banner's text starts, right of its icon.
 const BANNER_TEXT_X: f32 = 22.0;
+
+/// The sidebar: the server header, you, the banners, and the channel tree or
+/// the saved servers. U2 stub; S1 draws it.
+pub(super) fn sidebar(app: &App, ui: &mut Ui) -> El {
+    let k = kit();
+    col()
+        .key("sidebar")
+        .w(280.0)
+        .h_full()
+        .min_h(0.0)
+        .fill(k.c.bg_base)
+        .padding(space::MD)
+        .gap(space::MD)
+        .child(
+            row()
+                .gap(space::MD)
+                .items_center()
+                .child(crate::brand::logo(24.0))
+                .child(widgets::heading(app.shown_view().map_or("T7", |view| view.info.name.as_str()))),
+        )
+        .child(widgets::stub("Sidebar (S1)"))
+        .children(super::whats_new::banner(app, ui))
+        .child(super::sharing::share_button(app, ui))
+        .children(app.shown_view().is_some().then(|| super::tree::channel_tree(app, ui)))
+}

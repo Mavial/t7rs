@@ -8,11 +8,11 @@ use t7_proto::Speech;
 
 use super::chat::LineKind;
 use super::key_bindings::Capture;
-
+use super::root::{DialogKind, Ui};
+use super::widgets;
 use super::{App, Conn};
 use crate::audio::{AudioSettings, VoiceSink};
 use crate::bindings::Action;
-
 use crate::{audio, settings, sounds};
 
 /// Voice is considered blocked when no UDP pong arrived for this long.
@@ -210,3 +210,8 @@ struct Level {
 }
 
 const BUILT_IN_PACK: &str = "T7 (built in)";
+
+/// Settings: voice, sounds, sharing, key bindings, about. U2 stub; S5 draws it.
+pub(super) fn settings_dialog(_app: &App, ui: &mut Ui) {
+    widgets::stub_dialog(DialogKind::Settings, "Settings", None, ui);
+}

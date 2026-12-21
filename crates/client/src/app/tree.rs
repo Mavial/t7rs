@@ -3,10 +3,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use rune::El;
 use t7_proto::model::ServerView;
 use t7_proto::perms::{Perm, RoleChange, RoleId, Scope};
 use t7_proto::{C2S, ChannelId, ChannelInfo, ChannelKind, ClientId, ClientInfo, Identity, MAX_CHANNEL_DEPTH, Speech};
 
+use super::root::Ui;
+use super::widgets;
 use super::{App, Conn, manages, sharing};
 use crate::channel_drop::DropTarget;
 
@@ -296,4 +299,9 @@ impl MemberRow<'_> {
 
 fn may_renumber_children(view: &ServerView, parent: Option<ChannelId>) -> bool {
     manages(view, Scope::within(parent))
+}
+
+/// The channels and who is in them. U2 stub; S1 draws it.
+pub(super) fn channel_tree(_app: &App, _ui: &mut Ui) -> El {
+    widgets::stub("Channel tree (S1)")
 }

@@ -1,14 +1,15 @@
 use std::sync::Arc;
 
+use rune::El;
 use t7_proto::model::ServerView;
 use t7_proto::{C2S, ClientId, MAX_WATCHED, Speech};
 
 use super::chat::LineKind;
+use super::root::Ui;
 use super::share_picker::Picker;
-
+use super::widgets;
 use super::{App, Conn};
 use crate::screen::{Quality, Share, Source};
-
 use crate::watch::{self, Frames, Stream};
 
 pub(super) const QUALITIES: [(Quality, &str); 3] =
@@ -192,5 +193,19 @@ impl App {
             self.stop_watching(sharer);
         }
         self.watching.len() != watched || self.sharing.as_ref().map(|s| s.state) != was_sharing
+    }
+}
+
+/// The sidebar's share button and its picker. U2 stub; S7 draws them and S1 places them.
+pub(super) fn share_button(_app: &App, _ui: &mut Ui) -> El {
+    widgets::stub("Share button (S7)")
+}
+
+impl App {
+    /// Opens, updates or closes the Screens window to match what is watched.
+    /// The shell calls it on every poll. U2 stub; S7 fills it.
+    #[expect(clippy::unused_self, reason = "U2 stub: S7 opens the Screens window here")]
+    pub(crate) fn sync_screens_window(&mut self, _tx: &mut rune::Tx) -> bool {
+        false
     }
 }

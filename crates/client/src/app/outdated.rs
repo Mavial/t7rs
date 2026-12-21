@@ -1,6 +1,9 @@
 //! When a server needs a newer T7: find a release that speaks its protocol,
 //! fetch it, and restart into it, connecting to that server.
 
+use super::App;
+use super::root::{DialogKind, Ui};
+use super::widgets;
 use crate::update::Status;
 
 /// A server refused this build as too old.
@@ -40,6 +43,11 @@ fn offer(enabled: bool, status: Status, min_protocol: u16) -> Offer {
 fn capitalized(text: &str) -> String {
     let mut chars = text.chars();
     chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
+}
+
+/// The server needs a newer T7. U2 stub; S4 draws it.
+pub(super) fn outdated_dialog(_app: &App, ui: &mut Ui) {
+    widgets::stub_dialog(DialogKind::Outdated, "Update T7", None, ui);
 }
 
 #[cfg(test)]

@@ -1,12 +1,15 @@
 //! Before you're on a server: joining one, the first-run form, connecting,
 //! the connect dialog, and the warning when a server's certificate changed.
 
+use rune::{El, col};
 use t7_proto::tls::Fingerprint;
 
+use super::root::{DialogKind, Ui};
+use super::widgets;
 use super::{App, Conn, Login};
 use crate::net::ServerKey;
-
 use crate::settings;
+use crate::theme::space;
 
 /// Width of the first-run form, the recent-server cards and the button above them.
 const FORM_W: f32 = 340.0;
@@ -131,4 +134,20 @@ impl App {
             self.net.disconnect();
         }
     }
+}
+
+/// The main pane before a server is joined: the welcome form, the saved
+/// servers, or the connecting spinner. U2 stub; S4 draws it.
+pub(super) fn start_screen(_app: &App, _ui: &mut Ui) -> El {
+    col().grow(1.0).min_h(0.0).padding(space::XL).child(widgets::stub("Start screen (S4)"))
+}
+
+/// The connect form over the window. U2 stub; S4 draws it.
+pub(super) fn connect_dialog(_app: &App, ui: &mut Ui) {
+    widgets::stub_dialog(DialogKind::Connect, "Connect to a server", Some("Connect"), ui);
+}
+
+/// A known server whose certificate changed. U2 stub; S4 draws it.
+pub(super) fn cert_change_dialog(_app: &App, ui: &mut Ui) {
+    widgets::stub_dialog(DialogKind::CertChange, "This server's identity changed", Some("Trust and connect"), ui);
 }

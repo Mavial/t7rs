@@ -3,6 +3,7 @@
 //! the box you type in.
 
 use chrono::{NaiveDate, NaiveDateTime, TimeDelta};
+use rune::{El, col, el};
 use t7_proto::files::ChannelFile;
 use t7_proto::model::ServerView;
 use t7_proto::{C2S, ClientId, Edited, Identity, MessageId, TextTarget};
@@ -10,7 +11,10 @@ use t7_proto::{C2S, ClientId, Edited, Identity, MessageId, TextTarget};
 use super::files::Files;
 use super::markdown::Body;
 use super::posts::{Picked, Post, Rights};
+use super::root::Ui;
+use super::widgets;
 use super::{App, Conn};
+use crate::theme::space;
 
 pub(super) const MAX_LINES: usize = 1000;
 const GROUP_GAP: TimeDelta = TimeDelta::minutes(5);
@@ -293,6 +297,21 @@ fn whereabouts(view: &ServerView, id: ClientId) -> String {
         parts.push("sharing their screen".to_owned());
     }
     parts.join(" · ")
+}
+
+/// The tabs over the chat, or the library's title. U2 stub; S2 draws it.
+pub(super) fn pane_header(_app: &App, _ui: &mut Ui) -> El {
+    el().grow(1.0).padding(space::MD).child(widgets::stub("Chat tabs (S2)"))
+}
+
+/// The messages of the open tab. U2 stub; S2 draws it.
+pub(super) fn chat_log(_app: &App, _ui: &mut Ui) -> El {
+    col().grow(1.0).min_h(0.0).padding(space::MD).child(widgets::stub("Chat log (S2)"))
+}
+
+/// Where messages are written. U2 stub; S2 draws it.
+pub(super) fn composer(_app: &App, _ui: &mut Ui) -> El {
+    el().w_full().padding(space::MD).child(widgets::stub("Composer (S2)"))
 }
 
 #[cfg(test)]

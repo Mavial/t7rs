@@ -4,6 +4,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use rune::{El, col, el};
 use t7_proto::files::{self, ChannelFile, Command, Cursor, Event, FileId, GB, MAX_LIMIT, valid_name};
 use t7_proto::model::ServerView;
 use t7_proto::{C2S, ChannelId};
@@ -12,10 +13,13 @@ use ureq::http::Uri;
 use super::App;
 use super::chat::{Line, LineKind};
 use super::posts::Editing;
+use super::root::{DialogKind, Ui};
+use super::widgets;
 use crate::file_transfer::{self, Cancel, Download, Operation, Outcome, Source, Task, Update};
 use crate::image_preview::ImageSize;
 use crate::net::Net;
 use crate::rgba::Image;
+use crate::theme::space;
 use crate::{file_dialog, image_preview};
 
 const MAX_STAGED: usize = 4;
@@ -45,7 +49,7 @@ pub(super) struct Files {
     downloading: Option<Active>,
     playing: Option<tempfile::TempPath>,
     previewing: Option<(u64, PreviewKey, Cancel)>,
-    detail: Option<ChannelFile>,
+    pub(super) detail: Option<ChannelFile>,
     jump: Option<ChannelFile>,
     scroll_to: Option<FileId>,
     dialog: bool,
@@ -710,7 +714,7 @@ impl App {
         changed
     }
 
-    fn close_file_detail(&mut self) {
+    pub(super) fn close_file_detail(&mut self) {
         if let Some(file) = self.files.detail.take() {
             self.files.previews.remove(&PreviewKey::File(file.channel, file.attachment.key.id, ImageSize::Expanded));
             if self.editing.as_ref().is_some_and(|editing| editing.target.is_file(file.attachment.key.id)) {
@@ -773,6 +777,35 @@ pub(super) fn limit_in_gb(size: u64) -> String {
     let fraction = size % GB;
     let whole = size / GB;
     if fraction == 0 { whole.to_string() } else { format!("{whole}.{fraction:09}").trim_end_matches('0').to_owned() }
+}
+
+/// The file buttons at the right of the pane header. U2 stub; S3 draws them.
+pub(super) fn header_tools(_app: &App, _ui: &mut Ui) -> El {
+    el().padding(space::MD).child(widgets::stub("File tools (S3)"))
+}
+
+/// Uploads and downloads in progress. U2 stub; S3 draws them.
+pub(super) fn transfers(_app: &App, _ui: &mut Ui) -> El {
+    el().w_full().px(space::MD).child(widgets::stub("Transfers (S3)"))
+}
+
+/// Every file on the server, in place of the chat while it is open. U2 stub; S3 draws it.
+pub(super) fn library(app: &App, _ui: &mut Ui) -> Option<El> {
+    let shown = app.files.library_open && app.view.is_some();
+    shown.then(|| col().grow(1.0).min_h(0.0).padding(space::MD).child(widgets::stub("Library (S3)")))
+}
+
+/// The channel's files above its chat. U2 stub; S3 draws it.
+pub(super) fn drawer(app: &App, _ui: &mut Ui) -> Option<El> {
+    let shown = app.files.drawer_open && app.view.is_some();
+    shown.then(|| el().w_full().px(space::MD).child(widgets::stub("Files drawer (S3)")))
+}
+
+/// One file, large, with what can be done to it. U2 stub; S3 draws it.
+pub(super) fn file_detail(app: &App, ui: &mut Ui) {
+    let editing = app.files.editing_detail(app.editing.as_ref());
+    let (title, submit) = if editing { ("Edit file", Some("Save")) } else { ("File", None) };
+    widgets::stub_dialog(DialogKind::FileDetail, title, submit, ui);
 }
 
 #[cfg(test)]

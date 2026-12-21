@@ -1,0 +1,186 @@
+//! The components every surface shares, built on rune-kit with T7's kit.
+//! Reach for these before building a look of your own, so the window reads
+//! as one app: text in T7's sizes, T7's icons on kit buttons, one dialog
+//! shell, one avatar, one status dot.
+
+use rune::{Color, El, col, el, row, text};
+use rune_kit::{Button, ButtonVariant, Dialog, IconButton, IconButtonVariant, MenuItem};
+
+use super::App;
+use super::root::{DialogKind, Ui};
+use crate::icons::{self, Icon};
+use crate::theme::{self, CONTROL_H, RADIUS, kit, space};
+
+/// Body text in the main ink.
+pub(super) fn label(s: impl Into<String>) -> El {
+    text(s.into()).font(theme::text().body).color(kit().c.text_base)
+}
+
+/// Body text that steps back: a row's detail, a dialog's explanation.
+pub(super) fn muted(s: impl Into<String>) -> El {
+    text(s.into()).font(theme::text().body).color(kit().c.text_muted)
+}
+
+/// A faint explanatory line under a control. It wraps.
+pub(super) fn hint(s: impl Into<String>) -> El {
+    text(s.into()).font(theme::text().small).color(kit().c.text_faint).wrap()
+}
+
+/// A dialog title or the pane header.
+pub(super) fn heading(s: impl Into<String>) -> El {
+    text(s.into()).font(theme::text().heading).color(kit().c.text_base)
+}
+
+/// Starts a group of settings or menu entries: a small caps label.
+pub(super) fn section(title: &str) -> El {
+    text(title.to_uppercase()).font(theme::text().small.lh(14.0)).color(kit().c.text_faint).mt(space::LG)
+}
+
+/// The label above a field.
+pub(super) fn field_label(s: impl Into<String>) -> El {
+    text(s.into()).font(theme::text().small).color(kit().c.text_muted)
+}
+
+/// A labelled field: the label, then the field (a built `TextInput`, `Select`, ...).
+pub(super) fn field(label: &str, field: El) -> El {
+    col().gap(space::XS).w_full().child(field_label(label)).child(field)
+}
+
+/// One of T7's icons, `size` points square.
+pub(super) fn icon(icon: Icon, size: f32, color: Color) -> El {
+    icons::icon(icon, size, color)
+}
+
+/// A square ghost button showing a T7 icon. `label` names it for screen
+/// readers and shows as its tooltip. Add `.on_press(..)`, then `.build(kit())`.
+pub(super) fn icon_button(icon: Icon, label: &str) -> IconButton {
+    IconButton::from_el_with(move |ink| icons::icon(icon, 16.0, ink))
+        .variant(IconButtonVariant::Ghost)
+        .label(label)
+        .help(label)
+}
+
+/// The main action of a dialog or form.
+pub(super) fn primary(label: &str) -> Button {
+    Button::new(label).variant(ButtonVariant::Submit)
+}
+
+pub(super) fn secondary(label: &str) -> Button {
+    Button::new(label).variant(ButtonVariant::Neutral)
+}
+
+/// An action that removes something for everyone.
+pub(super) fn danger(label: &str) -> Button {
+    Button::new(label).variant(ButtonVariant::Danger)
+}
+
+/// A round avatar: the person's colour and initial.
+pub(super) fn avatar(name: &str, size: f32) -> El {
+    let initial: String = name.chars().next().map_or_default(|c| c.to_uppercase().collect());
+    el().size(size, size)
+        .radius(size / 2.0)
+        .fill(theme::avatar_color(name))
+        .center()
+        .child(text(initial).font(rune::TextStyle::new(size * 0.55, 600.0)).color(theme::on_accent()))
+}
+
+/// An avatar with the green ring a talking person gets. The ring hugs the
+/// avatar with a hairline gap and fades in and out on the kit's spring.
+pub(super) fn talking_avatar(name: &str, size: f32, talking: bool) -> El {
+    const GAP: f32 = 1.0;
+    const RING: f32 = 1.5;
+    let ring = if talking { theme::green() } else { theme::green().alpha(0.0) };
+    let outer = size + 2.0 * (GAP + RING);
+    el().size(outer, outer).radius(outer / 2.0).border(RING, ring).center().child(avatar(name, size))
+}
+
+/// A small round status light.
+pub(super) fn dot(color: Color, size: f32) -> El {
+    el().size(size, size).radius(size / 2.0).fill(color)
+}
+
+/// A row in a list you pick from: label on the left, a faint note on the right.
+pub(super) fn list_row(label_text: &str, note: &str, picked: bool) -> El {
+    let c = &kit().c;
+    let fill = if picked { c.layer_03 } else { c.layer_03.alpha(0.0) };
+    row()
+        .w_full()
+        .h(CONTROL_H)
+        .px(10.0)
+        .gap(space::MD)
+        .items_center()
+        .radius(RADIUS)
+        .fill(fill)
+        .child(text(label_text.to_owned()).font(theme::text().body).color(if picked {
+            c.text_base
+        } else {
+            c.text_muted
+        }))
+        .child(el().grow(1.0))
+        .child(text(note.to_owned()).font(theme::text().small).color(c.text_faint))
+}
+
+/// A menu entry with a T7 icon in front.
+pub(super) fn menu_item(label: &str, icon: Option<Icon>) -> MenuItem {
+    let item = MenuItem::new(label);
+    match icon {
+        Some(icon) => item.lead(icons::icon(icon, 14.0, kit().c.icon_muted)),
+        None => item,
+    }
+}
+
+/// T7's dialog shell: the kit's dialog sized to its content, with padding,
+/// the title, and closing (Escape, the close button) wired to
+/// [`App::dismiss`]. Add `.description(..)`, `.child(..)` and
+/// `.footer(footer([..]))`, then `.build(kit(), ui.layer)`.
+pub(super) fn dialog(kind: DialogKind, title: &str) -> Dialog {
+    Dialog::new(kind.key(), title)
+        .open(true)
+        .fit()
+        .body_padded(true)
+        .width(kind.width())
+        .on_close(move |app: &mut App| app.dismiss(kind))
+}
+
+/// The right-aligned button row that ends a dialog: the main action last.
+pub(super) fn footer(buttons: impl IntoIterator<Item = El>) -> El {
+    row().w_full().gap(space::MD).justify_end().children(buttons)
+}
+
+/// The dialog's Cancel button, keyed `<dialog>-cancel`.
+pub(super) fn cancel(kind: DialogKind) -> El {
+    secondary("Cancel")
+        .on_press(move |app: &mut App| app.dismiss(kind))
+        .build(kit())
+        .key(format!("{}-cancel", kind.key()))
+}
+
+/// The dialog's main button, keyed `<dialog>-submit`: does what its submit
+/// shortcut does.
+pub(super) fn submit(kind: DialogKind, label: &str, ready: bool) -> El {
+    primary(label)
+        .disabled(!ready)
+        .on_press(move |app: &mut App| app.submit(kind))
+        .build(kit())
+        .key(format!("{}-submit", kind.key()))
+}
+
+/// Where a surface goes until its port lands: its name on a quiet panel, so
+/// the window composes and every scene shows which surface is missing.
+pub(super) fn stub(name: &str) -> El {
+    el().w_full()
+        .padding(space::MD)
+        .radius(RADIUS)
+        .border(1.0, kit().c.border_base)
+        .child(text(name.to_owned()).font(theme::text().small).color(kit().c.text_faint))
+}
+
+/// A dialog whose port hasn't landed: the shell with its title, Cancel, and
+/// its main button when it has one.
+pub(super) fn stub_dialog(kind: DialogKind, title: &str, submit_label: Option<&str>, ui: &mut Ui) {
+    let buttons = [Some(cancel(kind)), submit_label.map(|label| submit(kind, label, true))];
+    dialog(kind, title)
+        .child(stub(&format!("{} (stub)", kind.key())))
+        .footer(footer(buttons.into_iter().flatten()))
+        .build(kit(), ui.layer);
+}

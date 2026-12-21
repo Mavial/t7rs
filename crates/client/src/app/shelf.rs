@@ -2,11 +2,15 @@ use std::collections::BTreeSet;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
+use rune::{El, el};
 use t7_proto::model::ServerView;
 use t7_proto::{ChannelId, ClientId};
 
 use super::App;
+use super::root::Ui;
+use super::widgets;
 use crate::preview::{self, Still};
+use crate::theme::space;
 
 const ASK_AGAIN: Duration = Duration::from_secs(2);
 /// A card's still, in points.
@@ -153,6 +157,11 @@ const SPARE: usize = 1;
 /// A still's size in pixels at `scale` pixels per point.
 pub(super) fn still_size(scale: f32) -> [usize; 2] {
     STILL.map(|side| (side * scale).round() as usize + SPARE)
+}
+
+/// The screens being shared in the channel, as cards above the chat. U2 stub; S7 draws it.
+pub(super) fn shelf(_app: &App, _ui: &mut Ui) -> El {
+    el().w_full().px(space::MD).child(widgets::stub("Shelf (S7)"))
 }
 
 #[cfg(test)]

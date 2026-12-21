@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-#![allow(dead_code, reason = "the window returns on Rune in the next commit, and with it the code that uses the rest")]
+// The surfaces are stubs until their ports land, so most of what they draw
+// with is unused for now. Remove this with the last surface port.
+#![allow(dead_code, reason = "U2 stub: the seven surface ports use the rest")]
 
 mod app;
 mod audio;
@@ -22,7 +24,9 @@ mod resample;
 mod rgba;
 mod screen;
 mod settings;
+mod shell;
 mod sounds;
+mod theme;
 mod update;
 mod watch;
 
@@ -36,16 +40,15 @@ fn main() {
 
     // Separate settings per profile, e.g. to run two clients on one machine.
     let profile = std::env::var("T7_PROFILE").ok().filter(|p| !p.trim().is_empty());
-    let (mut store, settings, notice) = settings::Store::open(profile.as_deref().map(str::trim));
+    let (store, settings, notice) = settings::Store::open(profile.as_deref().map(str::trim));
     let launch = parse_args();
 
     let mut app = app::App::new(settings, launch);
+    app.keep_settings_in(store);
     if let Some(notice) = notice {
         app.tell(notice);
     }
-    // The window comes back on Rune; until then the client only loads its settings.
-    store.save(app.settings());
-    app.on_exit();
+    shell::run(app);
 }
 
 /// `t7-client [ADDRESS] [--nick NAME]`: optionally connect right away.
