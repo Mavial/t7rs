@@ -1,17 +1,28 @@
 //! The channel tree: channels and the people in them, drag and drop, and the
 //! right-click menus that manage both.
+//!
+//! Every row is a direct child of one column, keyed by the channel or person
+//! it shows, so the window follows people as they come and go: someone
+//! moving to another channel slides there, someone joining fades in, and a
+//! folding category takes its channels with it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rune::El;
+use rune::{
+    ActiveAppDragInfo, Align, Color, El, PointerPress, ScrollSpec, Side, TextStyle, Transition, col, el, row, text,
+};
+use rune_kit::{IconButton, IconButtonVariant, Menu, MenuEntry, MenuItem, Placement, Slider};
 use t7_proto::model::ServerView;
-use t7_proto::perms::{Perm, RoleChange, RoleId, Scope};
+use t7_proto::perms::{Perm, Rank, RoleChange, RoleId, Roles, Scope};
 use t7_proto::{C2S, ChannelId, ChannelInfo, ChannelKind, ClientId, ClientInfo, Identity, MAX_CHANNEL_DEPTH, Speech};
 
-use super::root::Ui;
-use super::widgets;
+use super::root::{OpenMenu, Ui};
+use super::sidebar::Submenu;
+use super::widgets::{self, key};
 use super::{App, Conn, manages, sharing};
-use crate::channel_drop::DropTarget;
+use crate::channel_drop::{self, DropTarget, Outcome, Zone};
+use crate::icons::{self, Icon};
+use crate::theme::{self, RADIUS, kit, space};
 
 /// Where a row's icon is centered and its name starts, from the row's left
 /// edge plus its indent, and the gap kept on the right.
@@ -21,8 +32,16 @@ const RIGHT_PAD: f32 = 8.0;
 const INDENT: f32 = 16.0;
 const CHANNEL_H: f32 = 30.0;
 const MEMBER_H: f32 = 28.0;
+/// Category names, the faint notes after a name: 11.
+const TINY: TextStyle = TextStyle::new(11.0, 400.0).lh(14.0);
+/// An avatar in the tree, and the ring around it while they talk.
+const AVATAR: f32 = 20.0;
+const AVATAR_RING: f32 = AVATAR + 5.0;
+/// Room above a category, setting its channels apart from the ones before.
+const CATEGORY_GAP: f32 = 10.0;
 
-/// Something picked in the channel tree, applied after drawing it.
+/// Something picked in the channel tree.
+#[derive(Clone)]
 enum TreeAction {
     Join(ChannelId),
     OpenPrivate(ClientId),
@@ -53,7 +72,7 @@ struct DragMember(ClientId);
 struct DragChannel(ChannelId);
 
 /// What is being dragged across the tree this frame.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Dragging {
     Nothing,
     Me,
@@ -61,7 +80,33 @@ enum Dragging {
     Channel(ChannelId),
 }
 
-/// One frame of the tree: what it reads from the app, and what was picked.
+impl Dragging {
+    fn of(drag: Option<&ActiveAppDragInfo>) -> Self {
+        let Some(payload) = drag.map(ActiveAppDragInfo::payload) else { return Self::Nothing };
+        if payload.is::<DragSelf>() {
+            Self::Me
+        } else if let Some(member) = payload.downcast_ref::<DragMember>() {
+            Self::Member(member.0)
+        } else if let Some(channel) = payload.downcast_ref::<DragChannel>() {
+            Self::Channel(channel.0)
+        } else {
+            Self::Nothing
+        }
+    }
+}
+
+/// Where a drag is over the tree: the row under the pointer, read from the
+/// last layout, and the channel that row belongs to.
+#[derive(Clone, Copy)]
+struct Hovered {
+    channel: ChannelId,
+    /// The pointer's height within the channel's own row, 0 at its top; `None`
+    /// over one of the people under it.
+    on_row: Option<f32>,
+    pointer: [f32; 2],
+}
+
+/// One frame of the tree: what it reads from the app.
 struct Tree<'a> {
     view: &'a ServerView,
     /// Categories folded on this server.
@@ -70,8 +115,10 @@ struct Tree<'a> {
     speaking: Vec<ClientId>,
     me_talking: bool,
     dragging: Dragging,
+    hovered: Option<Hovered>,
     watched: &'a [sharing::Watching],
-    picked: Option<TreeAction>,
+    menu: Option<&'a OpenMenu>,
+    submenu: Option<Submenu>,
 }
 
 /// A channel's row, worked out before it is drawn.
@@ -127,6 +174,10 @@ enum MicMark {
 
 impl App {
     fn apply_tree_action(&mut self, action: TreeAction) {
+        // The tree of a lost connection is only a picture of it.
+        if !matches!(self.conn, Conn::Connected { .. }) {
+            return;
+        }
         match action {
             TreeAction::Join(ch) => self.join_channel(ch),
             TreeAction::OpenPrivate(id) => self.open_private(id),
@@ -156,6 +207,17 @@ impl App {
         }
     }
 
+    /// Closes the tree's menu and does what was picked in it.
+    fn pick_from_menu(&mut self, action: TreeAction) {
+        self.close_tree_menu();
+        self.apply_tree_action(action);
+    }
+
+    fn close_tree_menu(&mut self) {
+        self.close_menu();
+        self.sidebar.submenu = None;
+    }
+
     fn toggle_folded(&mut self, name: String) {
         let Conn::Connected { server, .. } = &self.conn else { return };
         let folded = self.settings.folded.entry(server.clone()).or_default();
@@ -177,6 +239,53 @@ impl App {
         let Some(position) = index.checked_add_signed(delta as isize).filter(|&p| p < siblings.len()) else { return };
         self.net.send(C2S::MoveChannel { id: channel, parent: ch.parent, position: position as u32 });
     }
+
+    /// A channel dropped on `zone` of the row for `onto`: moved there if the
+    /// server would allow it, as the tree showed while it was dragged.
+    fn drop_channel(&mut self, dragged: ChannelId, onto: ChannelId, zone: Zone) {
+        let Some(view) = &self.view else { return };
+        if let Some(Outcome::Move(to)) = channel_drop(view, dragged, onto, zone) {
+            self.apply_tree_action(TreeAction::Move(dragged, to));
+        }
+    }
+
+    /// Someone dropped on a channel, or on one of the people in it.
+    fn drop_member(&mut self, member: ClientId, channel: ChannelId) {
+        let Some(view) = &self.view else { return };
+        if member_may_go(view, member, channel) {
+            self.apply_tree_action(TreeAction::MoveMember { target: member, channel });
+        }
+    }
+
+    /// You, dropped on a channel or on one of the people in it.
+    fn drop_self(&mut self, channel: ChannelId) {
+        let Some(view) = &self.view else { return };
+        if self_may_go(view, channel) {
+            self.apply_tree_action(TreeAction::Join(channel));
+        }
+    }
+}
+
+/// What dropping `dragged` on `zone` of `onto`'s row does, as far as this
+/// client may rearrange the channels it would land among.
+fn channel_drop(view: &ServerView, dragged: ChannelId, onto: ChannelId, zone: Zone) -> Option<Outcome> {
+    match channel_drop::drop_target(&view.channels, dragged, onto, zone) {
+        Outcome::Move(to) if !may_renumber_children(view, to.parent) => None,
+        outcome => Some(outcome),
+    }
+}
+
+/// Whether `member` may be moved into `channel` by this client.
+fn member_may_go(view: &ServerView, member: ClientId, channel: ChannelId) -> bool {
+    let elsewhere = view.clients.get(&member).is_some_and(|c| c.channel != channel);
+    let joinable = view.channels.get(&channel).is_some_and(|c| c.kind != ChannelKind::Category);
+    elsewhere && joinable && view.may_in(channel, Perm::MoveMembers)
+}
+
+/// Whether dragging yourself onto `channel` joins it.
+fn self_may_go(view: &ServerView, channel: ChannelId) -> bool {
+    let joinable = view.channels.get(&channel).is_some_and(|c| c.kind != ChannelKind::Category);
+    joinable && view.my_channel() != Some(channel)
 }
 
 impl<'a> Tree<'a> {
@@ -228,6 +337,408 @@ impl<'a> Tree<'a> {
             watched: self.watched.iter().any(|w| w.sharer == c.id),
         }
     }
+
+    /// The rows in order, top to bottom.
+    fn rows(&self) -> Vec<(ChannelRow<'a>, bool)> {
+        let view = self.view;
+        let mut rows = Vec::new();
+        let mut in_folded_category = false;
+        for (index, &(depth, id)) in view.tree().iter().enumerate() {
+            let ch = &view.channels[&id];
+            let category = ch.kind == ChannelKind::Category;
+            if depth == 0 {
+                in_folded_category = category && self.folded.is_some_and(|f| f.contains(&ch.name));
+            } else if in_folded_category {
+                continue;
+            }
+            rows.push((self.channel_row(ch, depth, in_folded_category), category && index > 0));
+        }
+        rows
+    }
+
+    /// What dropping here would do to the channel being dragged: `None` when
+    /// it isn't over this row or nothing is being dragged.
+    fn channel_drop_here(&self, id: ChannelId) -> Option<(Zone, Outcome)> {
+        let (Dragging::Channel(dragged), Some(Hovered { channel, on_row: Some(fraction), .. })) =
+            (self.dragging, self.hovered)
+        else {
+            return None;
+        };
+        if channel != id {
+            return None;
+        }
+        let zone = Zone::at(fraction);
+        channel_drop(self.view, dragged, id, zone).map(|outcome| (zone, outcome))
+    }
+
+    /// Whether the person or channel being dragged would go into this channel.
+    fn drops_into(&self, row: &ChannelRow) -> bool {
+        let id = row.ch.id;
+        let over = self.hovered.is_some_and(|h| h.channel == id);
+        match self.dragging {
+            Dragging::Nothing => false,
+            Dragging::Me => over && self_may_go(self.view, id),
+            Dragging::Member(member) => over && member_may_go(self.view, member, id),
+            Dragging::Channel(_) => matches!(self.channel_drop_here(id), Some((Zone::Into, Outcome::Move(_)))),
+        }
+    }
+
+    /// A channel's row; `gap` sets a category apart from the channels above it.
+    fn channel(&self, row: &ChannelRow, gap: bool, ui: &mut Ui) -> El {
+        let k = kit();
+        let ch = row.ch;
+        let id = ch.id;
+        let category = ch.kind == ChannelKind::Category;
+        let row_key = key::channel(id);
+        let menu = self.menu.filter(|m| m.key == row_key);
+        let drop_into = self.drops_into(row);
+        let channel_drop = self.channel_drop_here(id);
+        let insert_at = match channel_drop {
+            Some((zone @ (Zone::Before | Zone::After), Outcome::Move(_))) => Some(zone),
+            _ => None,
+        };
+        let dragging = self.dragging != Dragging::Nothing;
+        let lit = menu.is_some();
+        let mine = row.is_mine && !category;
+
+        let fill = if drop_into || mine {
+            theme::accent_wash()
+        } else if lit {
+            k.c.layer_02
+        } else {
+            k.c.layer_02.alpha(0.0)
+        };
+        let border = if drop_into { k.c.bg_accent } else { k.c.bg_accent.alpha(0.0) };
+        let height = if category { MEMBER_H } else { CHANNEL_H };
+        let mut el = rune::row()
+            .key(row_key.clone())
+            .w_full()
+            .h(height)
+            .items_center()
+            .radius(RADIUS)
+            .fill(fill)
+            .border(1.0, border)
+            .hover_group_pointer();
+        if !mine && !drop_into && !dragging {
+            el = el.hover_fill(k.c.layer_02);
+        }
+        el = el.child(el_spacer(row.depth as f32 * INDENT)).child(row.label(lit));
+
+        // The head count, and the ⋯ that takes its place under the pointer.
+        let count = row.count();
+        let has_menu = row.has_menu() && !dragging;
+        if let Some(count) = count {
+            let color = if row.full { theme::amber() } else { k.c.text_faint };
+            let count = text(count).font(theme::text().small).color(color).mr(RIGHT_PAD);
+            let count = match (has_menu, lit) {
+                (false, _) => count,
+                (true, true) => count.layer_opacity(0.0),
+                (true, false) => count.group_opacity(1.0, 0.0),
+            };
+            el = el.child(count);
+        }
+        if has_menu {
+            el = el.child(Self::more_button(row, menu, lit, ui));
+        }
+        if let Some(zone) = insert_at {
+            el = el.child(insertion_line(row.depth as f32 * INDENT, zone));
+        }
+
+        // Pressing a category folds it; a channel joins on a double press.
+        if category {
+            let name = ch.name.clone();
+            el = el.on_press(move |app: &mut App| app.apply_tree_action(TreeAction::Fold(name.clone())));
+        } else {
+            el = el.on_double_press(move |app: &mut App| app.apply_tree_action(TreeAction::Join(id)));
+        }
+        if row.has_menu() {
+            let menu_key = row_key.clone();
+            el = el.on_secondary_press(move |app: &mut App, at: PointerPress, _tx: &mut rune::Tx| {
+                app.sidebar.submenu = None;
+                app.open_menu(menu_key.clone(), Some(at));
+            });
+        }
+        if row.may_rearrange {
+            el = el.drag_payload(DragChannel(id));
+        }
+        el = el
+            .on_payload_drop_as(
+                move |app: &mut App, dragged: &DragChannel, at: rune::PointerEvent, _tx: &mut rune::Tx| {
+                    app.drop_channel(dragged.0, id, Zone::at(at.y / at.h.max(1.0)));
+                },
+            )
+            .on_payload_drop_as(move |app: &mut App, member: &DragMember, _, _tx: &mut rune::Tx| {
+                app.drop_member(member.0, id);
+            })
+            .on_payload_drop_as(move |app: &mut App, _: &DragSelf, _, _tx: &mut rune::Tx| app.drop_self(id));
+        let tip = row.tooltip();
+        if !tip.is_empty() {
+            el = el.help(tip);
+        }
+        if let Some((_, Outcome::NotAllowed(why))) = channel_drop
+            && let Some(Hovered { pointer: [x, y], .. }) = self.hovered
+        {
+            ui.layer.push(refusal(&why.message(), x, y));
+        }
+        let el = el.transition(Transition::opacity());
+        if gap { el.mt(CATEGORY_GAP) } else { el }
+    }
+
+    /// The ⋯ at the right of a channel's row, showing while the row is under
+    /// the pointer or its menu is open. Its menu opens below it.
+    fn more_button(row: &ChannelRow, menu: Option<&OpenMenu>, lit: bool, ui: &mut Ui) -> El {
+        let k = kit();
+        let row_key = key::channel(row.ch.id);
+        let menu_key = row_key.clone();
+        let button = IconButton::from_el_with(move |ink| icons::icon(Icon::Dots, 16.0, ink))
+            .variant(IconButtonVariant::Ghost)
+            .label("Channel menu")
+            .side(22.0)
+            .expanded(lit)
+            .on_press(move |app: &mut App| {
+                app.sidebar.submenu = None;
+                app.open_menu(menu_key.clone(), None);
+            })
+            .build(k)
+            .key(format!("{row_key}-more"));
+        let button = match menu {
+            Some(OpenMenu { at: None, .. }) => {
+                Self::channel_menu(row).trigger(button).placement(Placement::BottomEnd).build(k, ui.layer)
+            }
+            Some(OpenMenu { at: Some(at), .. }) => {
+                Self::channel_menu(row).at(at.x, at.y).build_overlay(k, ui.layer);
+                button
+            }
+            None => button,
+        };
+        let height = if row.ch.kind == ChannelKind::Category { MEMBER_H } else { CHANNEL_H };
+        let button = el().child(button).pin(None, Some((height - 22.0) / 2.0), Some(RIGHT_PAD - 4.0), None);
+        if lit { button } else { button.group_opacity(0.0, 1.0) }
+    }
+
+    fn channel_menu(row: &ChannelRow) -> Menu {
+        let ch = row.ch;
+        let id = ch.id;
+        let category = ch.kind == ChannelKind::Category;
+        let mut menu = tree_menu("menu-channel", 220.0);
+        if !category {
+            let join = if ch.kind == ChannelKind::Lobby { "Open a room" } else { "Join channel" };
+            menu = menu.item(
+                entry("menu-channel-join", join, Icon::ArrowRight, false, TreeAction::Join(id))
+                    .disabled(row.is_mine || row.full),
+            );
+        }
+        let manage = row.may_manage();
+        if manage && !category {
+            menu = menu.separator();
+        }
+        if row.may_edit {
+            let label = if category { "Edit category…" } else { "Edit channel…" };
+            menu = menu.item(entry("menu-channel-edit", label, Icon::Pencil, false, TreeAction::Edit(id)));
+        }
+        if row.may_create {
+            let label = if category { "Create channel…" } else { "Create sub-channel…" };
+            menu = menu.item(entry("menu-channel-create", label, Icon::Plus, false, TreeAction::Create(id)));
+        }
+        if row.may_rearrange {
+            for (key, icon, label, delta) in [
+                ("menu-channel-up", Icon::ArrowUp, "Move up", -1),
+                ("menu-channel-down", Icon::ArrowDown, "Move down", 1),
+            ] {
+                menu = menu.item(
+                    item(label, icon, false)
+                        .key(key)
+                        .close_on_select(false)
+                        .on_select(move |app: &mut App| app.apply_tree_action(TreeAction::Shift(id, delta))),
+                );
+            }
+        }
+        if row.may_make_default {
+            let action = TreeAction::MakeDefault(id);
+            menu = menu.item(entry("menu-channel-default", "Make default channel", Icon::Speaker, false, action));
+        }
+        if row.may_delete {
+            if manage || !category {
+                menu = menu.separator();
+            }
+            let label = if category { "Delete category…" } else { "Delete channel…" };
+            menu = menu.item(entry("menu-channel-delete", label, Icon::Trash, true, TreeAction::Delete(id)));
+        }
+        menu
+    }
+
+    fn member(&self, row: &ChannelRow, c: &ClientInfo, ui: &mut Ui) -> El {
+        let k = kit();
+        let view = self.view;
+        let member = self.member_row(row, c);
+        let is_me = member.is_me;
+        let id = c.id;
+        let channel = row.ch.id;
+        let movable = is_me || view.may_in(channel, Perm::MoveMembers);
+        let dragged = match self.dragging {
+            Dragging::Me => is_me,
+            Dragging::Member(dragged) => dragged == id,
+            Dragging::Nothing | Dragging::Channel(_) => false,
+        };
+        let row_key = key::user(id);
+        let menu = self.menu.filter(|m| m.key == row_key);
+        let fill = if menu.is_some() { k.c.layer_02 } else { k.c.layer_02.alpha(0.0) };
+
+        let mut el = rune::row()
+            .key(row_key.clone())
+            .w_full()
+            .h(MEMBER_H)
+            .items_center()
+            .radius(RADIUS)
+            .fill(fill)
+            .pr(RIGHT_PAD)
+            .child(el_spacer(row.indent() + TEXT_X + 10.0 - AVATAR_RING / 2.0))
+            .child(widgets::talking_avatar(&c.nickname, AVATAR, member.talking))
+            .child(member.label())
+            .child(el().grow(1.0).min_w(space::XS))
+            .children(member.status_marks());
+        if self.dragging == Dragging::Nothing {
+            el = el.hover_fill(k.c.layer_02);
+        }
+        if dragged {
+            el = el.layer_opacity(0.4);
+        }
+        let mut tip = member.tooltip();
+        if is_me {
+            el = el.drag_payload(DragSelf).drag_preview(lifted(&c.nickname, row.indent()));
+            if !tip.is_empty() {
+                tip.push('\n');
+            }
+            tip.push_str("Drag onto a channel to move");
+        } else {
+            el = el
+                .on_double_press(move |app: &mut App| app.apply_tree_action(TreeAction::OpenPrivate(id)))
+                .on_secondary_press(move |app: &mut App, at: PointerPress, _tx: &mut rune::Tx| {
+                    app.sidebar.submenu = None;
+                    app.open_menu(key::user(id), Some(at));
+                });
+            if movable {
+                el = el.drag_payload(DragMember(id)).drag_preview(lifted(&c.nickname, row.indent()));
+            }
+        }
+        if !tip.is_empty() {
+            el = el.help(tip);
+        }
+        if let Some(OpenMenu { at: Some(at), .. }) = menu {
+            self.member_menu(row.ch, &member, movable).at(at.x, at.y).build_overlay(k, ui.layer);
+        }
+        el.on_payload_drop_as(move |app: &mut App, member: &DragMember, _, _tx: &mut rune::Tx| {
+            app.drop_member(member.0, channel);
+        })
+        .on_payload_drop_as(move |app: &mut App, _: &DragSelf, _, _tx: &mut rune::Tx| app.drop_self(channel))
+        .transition(Transition::offset(-space::LG, 0.0).combined(Transition::opacity()))
+    }
+
+    fn member_menu(&self, ch: &ChannelInfo, member: &MemberRow, movable: bool) -> Menu {
+        let (view, c) = (self.view, member.c);
+        let id = c.id;
+        let mut menu = tree_menu("menu-user", 250.0).custom(volume_control(c, member.volume)).separator();
+        if member.watchable && member.watched {
+            menu = menu.item(entry(
+                "menu-user-stop-watching",
+                "Stop watching",
+                Icon::ScreenStop,
+                false,
+                TreeAction::StopWatching(id),
+            ));
+        } else if member.watchable {
+            menu = menu.item(entry("menu-user-watch", "Watch screen", Icon::Screen, false, TreeAction::Watch(id)));
+        }
+        menu = menu
+            .item(entry("menu-user-message", "Send private message", Icon::Chat, false, TreeAction::OpenPrivate(id)))
+            .item(entry("menu-user-poke", "Poke…", Icon::Bell, false, TreeAction::Poke(id)));
+        let kicks = [
+            (false, "menu-user-kick-channel", "Kick from channel…", !ch.default && view.may_in(ch.id, Perm::Kick)),
+            (true, "menu-user-kick-server", "Kick from server…", view.may(Perm::Kick)),
+        ];
+        let ban = view.may(Perm::Ban);
+        let mutes = view.may_in(ch.id, Perm::MuteMembers);
+        let set_moderator = view.may_in(ch.id, Perm::ManagePermissions);
+        let roles = view.roles.as_ref().filter(|_| view.may(Perm::ManageRoles));
+        if !(movable || kicks.iter().any(|k| k.3) || ban || mutes || set_moderator || roles.is_some()) {
+            return menu;
+        }
+        menu = menu.separator().group_label("Moderation");
+        if movable {
+            menu = menu.item(self.move_to_menu(ch.id, id));
+        }
+        if let Some(roles) = roles {
+            menu = menu.item(self.roles_menu(roles, c));
+        }
+        if mutes {
+            let muted = c.speech == Speech::ServerMuted;
+            let label = if muted { "Unmute on server" } else { "Mute on server" };
+            let action = TreeAction::ServerMute { target: id, muted: !muted };
+            menu = menu.item(entry("menu-user-server-mute", label, Icon::MicLocked, false, action));
+        }
+        if set_moderator {
+            let moderator = ch.moderators.contains(&c.identity);
+            let label =
+                if moderator { "Remove as moderator".to_owned() } else { format!("Make moderator of {}", ch.name) };
+            let action = TreeAction::SetModerator { channel: ch.id, identity: c.identity, moderator: !moderator };
+            menu = menu.item(entry("menu-user-moderator", &label, Icon::Star, false, action));
+        }
+        for (from_server, key, label, allowed) in kicks {
+            if allowed {
+                menu = menu.item(entry(key, label, Icon::Kick, true, TreeAction::Kick { target: id, from_server }));
+            }
+        }
+        if ban {
+            menu = menu.item(entry("menu-user-ban", "Ban…", Icon::Ban, true, TreeAction::Ban(id)));
+        }
+        menu
+    }
+
+    fn move_to_menu(&self, from: ChannelId, target: ClientId) -> MenuItem {
+        let view = self.view;
+        let entries = view
+            .tree()
+            .iter()
+            .filter_map(|&(depth, to)| {
+                let dest = view.channels.get(&to)?;
+                if dest.kind == ChannelKind::Category {
+                    return Some(MenuEntry::Label(dest.name.clone()));
+                }
+                let label = format!("{}{}", "    ".repeat(depth), dest.name);
+                let may = to != from && view.may_in(to, Perm::MoveMembers);
+                let action = TreeAction::MoveMember { target, channel: to };
+                Some(MenuEntry::item(
+                    entry(&format!("menu-user-move-to-{to}"), &label, Icon::Speaker, false, action).disabled(!may),
+                ))
+            })
+            .collect();
+        submenu("menu-user-move-to", "Move to", Icon::ArrowRight, Submenu::MoveTo, entries, self.submenu)
+    }
+
+    fn roles_menu(&self, roles: &Roles, c: &ClientInfo) -> MenuItem {
+        let view = self.view;
+        let mine = view.me().map_or(Rank::EVERYONE, |me| roles.rank(me.identity));
+        let held = roles.members.get(&c.identity).map_or(&[][..], |m| &m.roles);
+        let identity = c.identity;
+        let entries = roles
+            .ranked
+            .iter()
+            .map(|role| {
+                let holds = held.contains(&role.id);
+                let may = mine > roles.height(role.id) && mine > roles.rank(c.identity);
+                let action = TreeAction::SetRole { identity, role: role.id, held: !holds };
+                MenuEntry::item(
+                    MenuItem::new(role.name.clone())
+                        .key(format!("menu-user-role-{}", role.id.0))
+                        .checked(holds)
+                        .disabled(!may)
+                        .close_on_select(false)
+                        .on_select(move |app: &mut App| app.apply_tree_action(action.clone())),
+                )
+            })
+            .collect();
+        submenu("menu-user-roles", "Roles", Icon::Shield, Submenu::Roles, entries, self.submenu)
+    }
 }
 
 impl ChannelRow<'_> {
@@ -241,6 +752,60 @@ impl ChannelRow<'_> {
 
     fn has_menu(&self) -> bool {
         self.ch.kind != ChannelKind::Category || self.may_manage() || self.may_delete
+    }
+
+    /// The head count at the right of the row: `2/5` where there is a limit,
+    /// nothing in an empty channel without one.
+    fn count(&self) -> Option<String> {
+        let people = self.people;
+        match self.ch.max_clients {
+            Some(m) => Some(format!("{people}/{m}")),
+            None if people > 0 => Some(people.to_string()),
+            None => None,
+        }
+    }
+
+    /// The icon, the name with its hidden, locked and temporary marks.
+    fn label(&self, lit: bool) -> El {
+        let k = kit();
+        let ch = self.ch;
+        let category = ch.kind == ChannelKind::Category;
+        let icon_color = if self.is_mine && !category { k.c.text_accent } else { k.c.text_faint };
+        let (icon, icon_size) = match ch.kind {
+            ChannelKind::Voice => (Icon::Speaker, 14.0),
+            ChannelKind::Lobby => (Icon::SpeakerPlus, 14.0),
+            ChannelKind::Category => (Icon::ChevronDown, 12.0),
+        };
+        // A folding category's chevron turns to point at the row it now stands for.
+        let turn = if self.folded { -std::f32::consts::FRAC_PI_2 } else { 0.0 };
+        // A category's name sits a little left, under its chevron's reach.
+        let slot = if category { TEXT_X - 6.0 } else { TEXT_X };
+        let icon = row()
+            .w(slot)
+            .h_full()
+            .items_center()
+            .child(el_spacer(ICON_X - icon_size / 2.0))
+            .child(icons::icon(icon, icon_size, icon_color).rotate(turn));
+        let name = if category {
+            let color = if lit { k.c.text_muted } else { k.c.text_faint };
+            text(ch.name.to_uppercase()).font(TINY).color(color).group_color(k.c.text_muted)
+        } else {
+            let color = if self.is_mine || lit { k.c.text_base } else { k.c.text_muted };
+            text(ch.name.clone()).font(theme::text().body).color(color).group_color(k.c.text_base)
+        };
+        let faint = k.c.text_faint;
+        row()
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .items_center()
+            .gap(space::SM)
+            .child(icon)
+            .child(name.truncate().ml(if category { 0.0 } else { -space::SM }))
+            .children(self.hidden.then(|| icons::icon(Icon::Eye, 14.0, faint)))
+            .children(ch.has_password.then(|| icons::icon(Icon::Lock, 12.0, faint)))
+            .children(ch.temporary.then(|| text("temporary").font(TINY).color(faint)))
+            .child(el().grow(1.0))
     }
 
     fn tooltip(&self) -> String {
@@ -276,6 +841,87 @@ impl MemberRow<'_> {
         }
     }
 
+    /// The name, the marks for what they are, the LIVE badge and the faint note after it.
+    fn label(&self) -> El {
+        let k = kit();
+        let c = self.c;
+        let color = if c.status.away { k.c.text_faint } else { k.c.text_base };
+        let small = TINY;
+        let badge = self.badge.map(|badge| match badge {
+            Badge::Role => icons::icon(Icon::Shield, 12.0, k.c.text_accent),
+            Badge::Moderates => icons::icon(Icon::Star, 12.0, k.c.text_muted),
+        });
+        let crown = self.owns_room.then(|| icons::icon(Icon::Crown, 12.0, theme::amber()));
+        let hint = if self.is_me {
+            Some("you".to_owned())
+        } else if self.volume == 0.0 {
+            Some("muted for you".to_owned())
+        } else if self.volume != 1.0 {
+            Some(format!("{:.0}%", self.volume * 100.0))
+        } else {
+            None
+        };
+        row()
+            .min_w(0.0)
+            .shrink()
+            .h_full()
+            .items_center()
+            .gap(space::XS)
+            .ml(5.5)
+            .child(text(c.nickname.clone()).font(theme::text().body).color(color).truncate())
+            .children(badge)
+            .children(crown)
+            .children(c.sharing.then(|| self.live_badge()))
+            .children(hint.map(|hint| text(hint).font(small).color(k.c.text_faint).ml(space::XXS)))
+    }
+
+    /// LIVE while they share their screen, WATCHING while you watch it.
+    /// Pressing it watches when you can.
+    fn live_badge(&self) -> El {
+        let red = theme::red();
+        let (label, ink) = if self.watched { ("WATCHING", red) } else { ("LIVE", Color::WHITE) };
+        let badge = el()
+            .h(14.0)
+            .px(space::XS)
+            .radius(3.0)
+            .center()
+            .child(text(label).font(TextStyle::new(9.5, 700.0)).color(ink))
+            .help(self.live_tip())
+            .ml(space::XXS);
+        let badge = if self.watched { badge.border(1.0, red) } else { badge.fill(red) };
+        if self.watchable && !self.watched {
+            let id = self.c.id;
+            badge
+                .key(format!("{}-live", key::user(id)))
+                .cursor(rune::Cursor::Pointer)
+                .hover_brightness(1.15)
+                .on_press(move |app: &mut App| app.apply_tree_action(TreeAction::Watch(id)))
+        } else {
+            badge
+        }
+    }
+
+    /// Away, sound off and the microphone, right-aligned in that order from the edge.
+    fn status_marks(&self) -> Vec<El> {
+        let k = kit();
+        let status = self.c.status;
+        let mic = self.mic().0.map(|mark| match mark {
+            MicMark::Locked => icons::icon(Icon::MicLocked, 14.0, theme::red()),
+            MicMark::Muted => icons::icon(Icon::MicOff, 14.0, theme::red()),
+            MicMark::CantSpeak => icons::icon(Icon::MicOff, 14.0, k.c.text_faint),
+        });
+        [
+            mic,
+            status.deafened.then(|| icons::icon(Icon::HeadphonesOff, 14.0, theme::red())),
+            status.away.then(|| icons::icon(Icon::Moon, 14.0, theme::amber())),
+        ]
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .map(|(i, mark)| if i == 0 { mark } else { mark.ml(space::XS) })
+        .collect()
+    }
+
     fn tooltip(&self) -> String {
         let titles: Vec<&str> = (self.c.role.as_deref().into_iter())
             .chain(self.owns_room.then_some("Owns this room"))
@@ -301,7 +947,193 @@ fn may_renumber_children(view: &ServerView, parent: Option<ChannelId>) -> bool {
     manages(view, Scope::within(parent))
 }
 
-/// The channels and who is in them. U2 stub; S1 draws it.
-pub(super) fn channel_tree(_app: &App, _ui: &mut Ui) -> El {
-    widgets::stub("Channel tree (S1)")
+/// Someone picked up to drop on another channel: their avatar and name on a
+/// raised tag, where they sat in their row, so the channel under them stays readable.
+fn lifted(nickname: &str, indent: f32) -> impl Fn(&App) -> El + 'static {
+    let nickname = nickname.to_owned();
+    move |_| {
+        let k = kit();
+        let tag = row()
+            .h(MEMBER_H)
+            .pl(space::XXS)
+            .pr(space::MD)
+            .gap(5.5)
+            .items_center()
+            .radius(MEMBER_H / 2.0)
+            .fill(k.c.layer_03)
+            .border(1.0, k.c.border_strong)
+            .child(widgets::talking_avatar(&nickname, AVATAR, false))
+            .child(text(nickname.clone()).font(theme::text().body).color(k.c.text_base));
+        row()
+            .w_full()
+            .h(MEMBER_H)
+            .items_center()
+            .child(el_spacer(indent + TEXT_X + 10.0 - AVATAR_RING / 2.0 - space::XXS))
+            .child(tag)
+    }
+}
+
+/// Blank room of `w` points.
+fn el_spacer(w: f32) -> El {
+    el().w(w.max(0.0)).h(1.0)
+}
+
+/// The line where a dragged channel lands, above or below the hovered row,
+/// indented to the level it lands on.
+fn insertion_line(indent: f32, zone: Zone) -> El {
+    let accent = kit().c.bg_accent;
+    let line = el().h(2.0).radius(1.0).fill(accent);
+    let line = if zone == Zone::Before {
+        line.pin(Some(indent + 4.0), Some(-1.0), Some(4.0), None)
+    } else {
+        line.pin(Some(indent + 4.0), None, Some(4.0), Some(-1.0))
+    };
+    line.key("drop-line")
+}
+
+/// Why the channel being dragged can't go where the pointer is, beside the pointer.
+fn refusal(why: &str, x: f32, y: f32) -> El {
+    let k = kit();
+    el().anchored_rect([x, y, 1.0, 1.0], Side::Bottom, Align::Start, 14.0)
+        .key("drop-refused")
+        .px(space::MD)
+        .py(space::XS)
+        .radius(RADIUS)
+        .fill(k.c.layer_03)
+        .border(1.0, k.c.border_strong)
+        .child(text(why.to_owned()).font(theme::text().small).color(k.c.text_muted))
+}
+
+/// A menu of the tree, closed by Escape or a press outside.
+fn tree_menu(key: &str, width: f32) -> Menu {
+    Menu::new(key).open(true).min_width(width).on_close(|app: &mut App| app.close_tree_menu())
+}
+
+/// A menu entry with a T7 icon in front, in the danger ink when it removes someone or something.
+fn item(label: &str, icon: Icon, danger: bool) -> MenuItem {
+    let k = kit();
+    let ink = if danger { theme::red() } else { k.c.icon_muted };
+    MenuItem::new(label).lead(icons::icon(icon, 14.0, ink)).danger(danger)
+}
+
+/// A menu entry keyed `key` that closes the menu and does `action`.
+fn entry(key: &str, label: &str, icon: Icon, danger: bool, action: TreeAction) -> MenuItem {
+    item(label, icon, danger).key(key).on_select(move |app: &mut App| app.pick_from_menu(action.clone()))
+}
+
+/// An entry that opens `which` to its side.
+fn submenu(
+    key: &str,
+    label: &str,
+    icon: Icon,
+    which: Submenu,
+    entries: Vec<MenuEntry>,
+    open: Option<Submenu>,
+) -> MenuItem {
+    item(label, icon, false).key(key).submenu(entries, open == Some(which)).on_submenu(move |app: &mut App, open| {
+        if open {
+            app.sidebar.submenu = Some(which);
+        } else if app.sidebar.submenu == Some(which) {
+            app.sidebar.submenu = None;
+        }
+    })
+}
+
+/// How loud someone is for you alone: a slider from silent to twice as loud.
+fn volume_control(c: &ClientInfo, volume: f32) -> El {
+    let k = kit();
+    let (id, nickname) = (c.id, c.nickname.clone());
+    let percent = format!("{:.0}%", volume * 100.0);
+    let set = move |app: &mut App, volume: f32| {
+        let action = TreeAction::SetVolume { id, nickname: nickname.clone(), volume };
+        app.apply_tree_action(action);
+    };
+    let reset = set.clone();
+    col()
+        .px(space::MD)
+        .pt(space::SM)
+        .pb(space::XS)
+        .gap(space::XXS)
+        .child(text("Volume for you").font(theme::text().small).color(k.c.text_muted))
+        .child(
+            row()
+                .gap(space::MD)
+                .items_center()
+                .child(
+                    Slider::new("menu-user-volume", volume)
+                        .range(0.0..=2.0)
+                        .step(0.01)
+                        .label("Volume for you")
+                        .hide_label()
+                        .value_text(percent.clone())
+                        .width(140.0)
+                        .on_change(move |app: &mut App, v: f32, _done: bool| set(app, v))
+                        .build(k),
+                )
+                .child(text(percent).font(theme::text().body).color(k.c.text_base).w(40.0))
+                .child(
+                    widgets::secondary("Reset")
+                        .disabled(volume == 1.0)
+                        .on_press(move |app: &mut App| reset(app, 1.0))
+                        .build(k)
+                        .key("menu-user-volume-reset"),
+                ),
+        )
+}
+
+/// The channels and who is in them.
+pub(super) fn channel_tree(app: &App, ui: &mut Ui) -> El {
+    let Some(view) = app.shown_view() else { return el() };
+    let folded = match &app.conn {
+        Conn::Connected { server, .. } | Conn::Lost { server, .. } => app.settings.folded.get(server),
+        Conn::Disconnected | Conn::Connecting(_) => None,
+    };
+    let lost = matches!(app.conn, Conn::Lost { .. });
+    let drag = ui.cx.active_app_drag();
+    let dragging = Dragging::of(drag.as_ref());
+    let mut tree = Tree {
+        view,
+        folded,
+        volumes: &app.settings.user_volumes,
+        speaking: app.voice.playback.speaking(),
+        me_talking: app.voice.shared.transmitting(),
+        dragging,
+        hovered: None,
+        watched: &app.watching,
+        menu: app.menu.as_ref(),
+        submenu: app.sidebar.submenu,
+    };
+    let rows = tree.rows();
+    if dragging != Dragging::Nothing
+        && let Some(pointer) = drag.as_ref().and_then(ActiveAppDragInfo::pointer)
+    {
+        tree.hovered = hovered(&rows, pointer, ui);
+    }
+    let mut children = Vec::new();
+    for (row, gap) in &rows {
+        children.push(tree.channel(row, *gap, ui));
+        for c in &row.clients {
+            children.push(tree.member(row, c, ui));
+        }
+    }
+    let list = col().key("channel-tree").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).children(children);
+    if lost { list.layer_opacity(0.45).inert() } else { list }
+}
+
+/// The row under the pointer while something is dragged, from where the rows
+/// were last laid out.
+fn hovered(rows: &[(ChannelRow, bool)], [px, py]: [f32; 2], ui: &Ui) -> Option<Hovered> {
+    let over =
+        |key: &str| ui.cx.window_layout(key).filter(|&[x, y, w, h]| px >= x && px < x + w && py >= y && py < y + h);
+    rows.iter().find_map(|(row, _)| {
+        let channel = row.ch.id;
+        if let Some([_, y, _, h]) = over(&key::channel(channel)) {
+            return Some(Hovered { channel, on_row: Some((py - y) / h.max(1.0)), pointer: [px, py] });
+        }
+        row.clients.iter().any(|c| over(&key::user(c.id)).is_some()).then_some(Hovered {
+            channel,
+            on_row: None,
+            pointer: [px, py],
+        })
+    })
 }
