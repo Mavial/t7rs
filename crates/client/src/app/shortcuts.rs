@@ -406,4 +406,69 @@ mod tests {
         assert_eq!(copied.as_deref(), Some("for i in range(10):\n    print(i)\n"));
         server.abort();
     }
+
+    /// Two people on a local server through the whole of a message's life:
+    /// one writes it, edits it where it is and deletes it, and the other
+    /// sees each step arrive.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "drives two clients and a local server through the chat"]
+    async fn a_message_written_edited_and_deleted_reaches_the_other_person() {
+        let root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let path = root.path().to_owned();
+        let server = tokio::spawn(async move {
+            t7_server::serve(listener, &t7_server::config::Config::default(), Some(&path)).await.unwrap();
+        });
+        let client = |nickname: &str| {
+            let mut settings = crate::settings::Settings::default();
+            settings.status.muted = true;
+            settings.status.deafened = true;
+            let launch = super::super::Launch { nickname: Some(nickname.into()), address: address.clone() };
+            harness::runtime(App::new(settings, Some(launch)), harness::LARGE)
+        };
+        let mut writer = client("Mira");
+        let mut reader = client("Jules");
+        until(&mut reader, |app| app.files.can_post()).await;
+        until(&mut writer, |app| app.files.can_post()).await;
+        let says = |words: &'static str| move |app: &App| app.tabs[1].lines.iter().any(|line| line.shown().0 == words);
+
+        writer.update(|app: &mut App, _tx: &mut Tx| app.input.focused = true);
+        writer.frame(DT);
+        harness::type_text(&mut writer, "ranked at nine?");
+        harness::press(&mut writer, RuneKey::Enter, RuneMods::NONE);
+        until(&mut reader, says("ranked at nine?")).await;
+        harness::settle(&mut reader);
+        assert!(harness::shows(&reader, "ranked at nine?"), "the reader sees it");
+
+        // Up in the empty message box edits the last message, in place.
+        until(&mut writer, says("ranked at nine?")).await;
+        harness::settle(&mut writer);
+        harness::press(&mut writer, RuneKey::Up, RuneMods::NONE);
+        assert!(writer.state.editing.is_some(), "Up edits your last message");
+        harness::type_text(&mut writer, " or ten");
+        harness::press(&mut writer, RuneKey::Enter, RuneMods::NONE);
+        until(&mut reader, says("ranked at nine? or ten")).await;
+        harness::settle(&mut reader);
+        assert!(harness::shows(&reader, "ranked at nine? or ten"), "the reader sees the edit");
+        assert!(harness::shows(&reader, "edited"), "marked as edited");
+
+        // Emptying it asks to delete it; confirming takes it away for both.
+        until(&mut writer, says("ranked at nine? or ten")).await;
+        harness::settle(&mut writer);
+        harness::press(&mut writer, RuneKey::Up, RuneMods::NONE);
+        let typed = writer.state.editing.as_ref().map_or(0, |e| e.text.text.chars().count());
+        for _ in 0..typed {
+            harness::press(&mut writer, RuneKey::Backspace, RuneMods::NONE);
+        }
+        harness::press(&mut writer, RuneKey::Enter, RuneMods::NONE);
+        harness::settle(&mut writer);
+        assert!(writer.state.deleting.is_some(), "an emptied message asks to be deleted");
+        harness::click(&mut writer, "dialog-delete-post-submit");
+        let gone = |app: &App| !app.tabs[1].lines.iter().any(|line| line.shown().0.starts_with("ranked at nine"));
+        until(&mut reader, gone).await;
+        harness::settle(&mut reader);
+        assert!(!harness::shows(&reader, "ranked at nine? or ten"), "and it leaves the reader's chat");
+        server.abort();
+    }
 }
