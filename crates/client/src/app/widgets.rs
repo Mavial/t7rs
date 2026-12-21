@@ -3,8 +3,8 @@
 //! as one app: text in T7's sizes, T7's icons on kit buttons, one dialog
 //! shell, one avatar, one status dot.
 
-use rune::{Color, El, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, Dialog, IconButton, IconButtonVariant, MenuItem};
+use rune::{Color, El, TextEdit, col, el, row, text};
+use rune_kit::{Button, ButtonVariant, Dialog, IconButton, IconButtonVariant, MenuItem, Switch};
 
 use super::App;
 use super::root::DialogKind;
@@ -34,6 +34,15 @@ pub(super) fn heading(s: impl Into<String>) -> El {
 /// Starts a group of settings or menu entries: a small caps label.
 pub(super) fn section(title: &str) -> El {
     text(title.to_uppercase()).font(theme::text().small.lh(14.0)).color(kit().c.text_faint).mt(space::LG)
+}
+
+/// `edit` with the caret in it. A dialog opens its first field this way:
+/// the field takes the keys and wears the focus ring from the first frame.
+/// (`.autofocus()` moves the keys but leaves the ring off until something
+/// else redraws the window.)
+pub(super) fn with_caret(mut edit: TextEdit) -> TextEdit {
+    edit.focused = true;
+    edit
 }
 
 /// The label above a field.
@@ -69,13 +78,18 @@ pub(super) fn secondary(label: &str) -> Button {
     Button::new(label).variant(ButtonVariant::Neutral)
 }
 
-/// An action that removes something for everyone.
+/// An action that removes something for everyone: white on red.
 pub(super) fn danger(label: &str) -> Button {
-    Button::new(label).variant(ButtonVariant::Danger)
+    let [fill, hover, pressed] = theme::danger_fills();
+    let k = kit();
+    let sheen = [k.on(k.c.submit_highlight, fill), k.light(0.0)];
+    Button::new(label)
+        .variant(ButtonVariant::Submit)
+        .skin_with(move |skin| skin.fill(fill).sheen(Some(sheen)).hover(hover).pressed(pressed))
 }
 
 /// A round avatar: the person's colour and initial.
-pub(super) fn avatar(name: &str, size: f32) -> El {
+pub(crate) fn avatar(name: &str, size: f32) -> El {
     let initial: String = name.chars().next().map_or_default(|c| c.to_uppercase().collect());
     el().size(size, size)
         .radius(size / 2.0)
@@ -92,6 +106,73 @@ pub(super) fn talking_avatar(name: &str, size: f32, talking: bool) -> El {
     let ring = if talking { theme::green() } else { theme::green().alpha(0.0) };
     let outer = size + 2.0 * (GAP + RING);
     el().size(outer, outer).radius(outer / 2.0).border(RING, ring).center().child(avatar(name, size))
+}
+
+/// A setting that's on or off: its label with the switch at the right, and
+/// a note under both saying what it does. `toggle` flips it. The row is
+/// keyed `key` and the switch `{key}-switch`.
+pub(super) fn switch_row(
+    key: &str,
+    label: &str,
+    note: Option<&str>,
+    on: bool,
+    enabled: bool,
+    toggle: impl Fn(&mut App) + 'static,
+) -> El {
+    let ink = if enabled { kit().c.text_base } else { kit().c.text_faint };
+    let switch = Switch::new(on)
+        .label(label)
+        .hide_label()
+        .disabled(!enabled)
+        .on_toggle(toggle)
+        .build(kit())
+        .key(format!("{key}-switch"));
+    let line = row()
+        .w_full()
+        .min_h(CONTROL_H)
+        .gap(space::LG)
+        .items_center()
+        .child(text(label.to_owned()).font(theme::text().body).color(ink).wrap().grow(1.0).shrink().min_w(0.0))
+        .child(switch);
+    col().key(key).w_full().gap(space::XXS).child(line).children(note.map(|note| hint(note).w_full()))
+}
+
+/// LIVE in white on red by someone sharing their screen, or WATCHING in a
+/// red outline once you watch it. The one badge changes colour, so starting
+/// to watch reads as a change of state.
+pub(super) fn live_badge(watching: bool) -> El {
+    let red = theme::red();
+    let (label, fill, ink) = if watching { ("WATCHING", red.alpha(0.0), red) } else { ("LIVE", red, Color::WHITE) };
+    el().h(14.0)
+        .px(space::XS)
+        .radius(3.0)
+        .fill(fill)
+        .border(1.0, red)
+        .center()
+        .child(text(label).font(rune::TextStyle::new(9.5, 600.0)).color(ink))
+}
+
+/// A muted note with a mark ahead of it, a warning sign or a spinner `mark_h`
+/// tall, which sits on the middle of the note's first line however many
+/// lines it runs to.
+pub(super) fn note(mark: Option<El>, mark_h: f32, s: impl Into<String>) -> El {
+    let style = theme::text().note;
+    row()
+        .w_full()
+        .gap(space::MD)
+        .items_start()
+        .children(mark.map(|mark| mark.mt((style.line_height - mark_h) / 2.0)))
+        .child(text(s.into()).font(style).color(kit().c.text_muted).wrap().grow(1.0).shrink().min_w(0.0))
+}
+
+/// The side of a toggle in your panel: the mic, the sound and the share
+/// button.
+pub(super) const TOGGLE: f32 = 32.0;
+
+/// A toggle in your panel that's on in red, as muted or sharing is: it sits
+/// on a red wash, which fades in and out.
+pub(super) fn red_wash(on: bool, button: El) -> El {
+    el().radius(RADIUS).fill(theme::red().alpha(if on { 0.18 } else { 0.0 })).child(button)
 }
 
 /// A small round status light.
@@ -120,13 +201,10 @@ pub(super) fn list_row(label_text: &str, note: &str, picked: bool) -> El {
         .child(text(note.to_owned()).font(theme::text().small).color(c.text_faint))
 }
 
-/// A menu entry with a T7 icon in front.
-pub(super) fn menu_item(label: &str, icon: Option<Icon>) -> MenuItem {
-    let item = MenuItem::new(label);
-    match icon {
-        Some(icon) => item.lead(icons::icon(icon, 14.0, kit().c.icon_muted)),
-        None => item,
-    }
+/// A menu entry with a T7 icon in front, red when it ends or removes something.
+pub(super) fn menu_item(label: &str, icon: Icon, danger: bool) -> MenuItem {
+    let ink = if danger { theme::red() } else { kit().c.icon_muted };
+    MenuItem::new(label).lead(icons::icon(icon, 14.0, ink)).danger(danger)
 }
 
 /// T7's dialog shell: the kit's dialog sized to its content, with padding,

@@ -1,7 +1,7 @@
 //! Before you're on a server: joining one, the first-run form, connecting,
 //! the connect dialog, and the warning when a server's certificate changed.
 
-use rune::{Align, Cursor, El, ScrollSpec, TextEdit, TextStyle, Transition, col, el, row, text};
+use rune::{Align, Cursor, El, ScrollSpec, TextEdit, Transition, col, el, row, text};
 use rune_kit::{Loader, TextInput};
 use t7_proto::tls::Fingerprint;
 
@@ -312,38 +312,23 @@ fn first_run(app: &App) -> El {
 /// A note about T7 itself under a start screen's heading, as wide as the
 /// form below it. Its icon is red when the person has something to do.
 fn notice(notice: &Notice) -> El {
-    const SIZE: f32 = 12.5;
-    const LINE: f32 = 17.0;
-    const ICON: f32 = 16.0;
     let c = &kit().c;
     let color = match notice.severity {
         Severity::Warning => theme::amber(),
         Severity::Error => theme::red(),
     };
-    row()
+    col()
         .key("start-notice")
         .w(FORM_W)
         .max_w_full()
         .mt(space::LG + 2.0)
         .px(10.0)
         .py(space::MD)
-        .gap(space::MD)
-        .items_start()
         .radius(CARD_RADIUS)
         .fill(c.layer_01)
         .border(1.0, c.border_base)
         .role("status")
-        // On the middle of the first line, however many lines there are.
-        .child(widgets::icon(Icon::Warning, ICON, color).mt((LINE - ICON) / 2.0))
-        .child(
-            text(notice.text.clone())
-                .font(TextStyle::new(SIZE, 400.0).lh(LINE))
-                .color(c.text_muted)
-                .wrap()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0),
-        )
+        .child(widgets::note(Some(widgets::icon(Icon::Warning, 16.0, color)), 16.0, notice.text.clone()))
 }
 
 // ---------------------------------------------------------------------------
@@ -449,20 +434,7 @@ pub(super) fn cert_change_dialog(app: &App, ui: &mut Ui) {
     let note = "It shows a different certificate than last time. That's expected if its admin reinstalled or \
                 moved the server. Otherwise someone may be intercepting the connection. If you're unsure, ask \
                 the admin for the fingerprint the server prints in its log.";
-    let warning = row()
-        .w_full()
-        .gap(space::MD)
-        .items_start()
-        .child(widgets::icon(Icon::Warning, 16.0, theme::amber()).mt(1.0))
-        .child(
-            text(note)
-                .font(TextStyle::new(12.5, 400.0).lh(18.0))
-                .color(k.c.text_muted)
-                .wrap()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0),
-        );
+    let warning = widgets::note(Some(widgets::icon(Icon::Warning, 16.0, theme::amber())), 16.0, note);
     let fingerprint = |title: &str, fingerprint: Fingerprint, ink, outline, key: &str| {
         col().key(key.to_owned()).w_full().gap(space::XS).child(widgets::section(title).mt(0.0)).child(
             el().w_full()

@@ -13,7 +13,6 @@ use t7_proto::{
     MAX_CHANNEL_TOPIC_LEN, PasswordChange,
 };
 
-use super::moderation::switch_row;
 use super::root::{DialogKind, Ui};
 use super::server_settings::perm_label;
 use super::widgets;
@@ -152,7 +151,11 @@ impl App {
         }
         if ch.has_password && !view.may_in(channel, Perm::Bypass) {
             let name = ch.name.clone();
-            self.channel_dialog = Some(ChannelDialog::Password { channel, name, password: rune::TextEdit::default() });
+            self.channel_dialog = Some(ChannelDialog::Password {
+                channel,
+                name,
+                password: widgets::with_caret(rune::TextEdit::default()),
+            });
         } else {
             self.net.send(C2S::JoinChannel { channel, password: None });
         }
@@ -167,7 +170,7 @@ impl App {
             parent,
             kind: ChannelKind::Voice,
             tab: FormTab::Channel,
-            name: rune::TextEdit::default(),
+            name: widgets::with_caret(rune::TextEdit::default()),
             topic: rune::TextEdit::default(),
             limited: false,
             limit: 5,
@@ -185,13 +188,16 @@ impl App {
     pub(super) fn open_edit_channel(&mut self, channel: ChannelId) {
         let Some(view) = &self.view else { return };
         let Some(ch) = view.channels.get(&channel) else { return };
-        let tab = if view.may_rename(channel) { FormTab::Channel } else { FormTab::Permissions };
+        let may_rename = view.may_rename(channel);
+        let tab = if may_rename { FormTab::Channel } else { FormTab::Permissions };
+        let mut name = rune::TextEdit::new(ch.name.clone());
+        name.focused = may_rename;
         self.channel_dialog = Some(ChannelDialog::Form(Box::new(ChannelForm {
             editing: Some(channel),
             parent: ch.parent,
             kind: ch.kind,
             tab,
-            name: rune::TextEdit::new(ch.name.clone()),
+            name,
             topic: rune::TextEdit::new(ch.topic.clone()),
             limited: ch.max_clients.is_some(),
             limit: ch.max_clients.unwrap_or(5),
@@ -207,7 +213,8 @@ impl App {
     }
 
     pub(super) fn open_claim_ownership(&mut self) {
-        self.channel_dialog = Some(ChannelDialog::ClaimOwnership { token: rune::TextEdit::default() });
+        self.channel_dialog =
+            Some(ChannelDialog::ClaimOwnership { token: widgets::with_caret(rune::TextEdit::default()) });
     }
 
     pub(super) fn open_delete_channel(&mut self, channel: ChannelId) {
@@ -386,7 +393,6 @@ pub(super) fn channel_dialog(app: &App, ui: &mut Ui) {
                     Some(ChannelDialog::Password { password, .. }) => Some(password),
                     _ => None,
                 })
-                .autofocus()
                 .build(kit())
                 .key("dialog-channel-password");
             let ready = !password.text.is_empty();
@@ -418,7 +424,6 @@ pub(super) fn channel_dialog(app: &App, ui: &mut Ui) {
                     Some(ChannelDialog::ClaimOwnership { token, .. }) => Some(token),
                     _ => None,
                 })
-                .autofocus()
                 .build(kit())
                 .key("dialog-channel-token");
             let ready = !token.text.trim().is_empty();
@@ -539,7 +544,6 @@ fn channel_fields(form: &ChannelForm, cx: &FormContext) -> El {
         .width(None)
         .disabled(!cx.may_rename)
         .on_edit_opt(|app: &mut App| form_mut(app).map(|form| &mut form.name))
-        .autofocus()
         .build(kit())
         .key("channel-name");
     let topic = TextInput::new(&form.topic)
@@ -557,12 +561,18 @@ fn channel_fields(form: &ChannelForm, cx: &FormContext) -> El {
     }
     let manage = cx.may_manage;
     if form.had_password {
-        let protect =
-            switch_row("channel-protected", "Password protected", None, form.protected, manage, |app: &mut App| {
+        let protect = widgets::switch_row(
+            "channel-protected",
+            "Password protected",
+            None,
+            form.protected,
+            manage,
+            |app: &mut App| {
                 if let Some(form) = form_mut(app) {
                     form.protected = !form.protected;
                 }
-            });
+            },
+        );
         fields = fields.child(protect);
     }
     if !form.had_password || form.protected {
@@ -583,12 +593,18 @@ fn channel_fields(form: &ChannelForm, cx: &FormContext) -> El {
                 .transition(Transition::opacity().combined(Transition::offset(0.0, -6.0))),
         );
     }
-    let limit =
-        switch_row("channel-limited", "Limit how many can join", None, form.limited, manage, |app: &mut App| {
+    let limit = widgets::switch_row(
+        "channel-limited",
+        "Limit how many can join",
+        None,
+        form.limited,
+        manage,
+        |app: &mut App| {
             if let Some(form) = form_mut(app) {
                 form.limited = !form.limited;
             }
-        });
+        },
+    );
     fields = fields.child(limit);
     if form.limited {
         let number = NumberField::new(&form.limit_field)
@@ -621,7 +637,7 @@ fn channel_fields(form: &ChannelForm, cx: &FormContext) -> El {
     }
     if form.editing.is_none() {
         fields = if cx.may_create_permanent {
-            let temporary = switch_row(
+            let temporary = widgets::switch_row(
                 "channel-temporary",
                 "Temporary",
                 Some("Deleted when the last person leaves."),

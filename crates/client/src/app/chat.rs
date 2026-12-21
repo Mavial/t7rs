@@ -35,8 +35,6 @@ const NAME: TextStyle = TextStyle::new(14.0, 500.0).lh(19.0);
 const ASIDE: TextStyle = TextStyle::new(12.5, 400.0).lh(16.0);
 /// Joins, leaves and errors in the chat.
 const NOTE: TextStyle = TextStyle::new(12.5, 400.0).lh(17.0);
-/// Times, days and "edited".
-const STAMP: TextStyle = TextStyle::new(11.0, 400.0).lh(14.0);
 /// A message sealed for someone else.
 const UNREADABLE: TextStyle = TextStyle::new(13.0, 400.0).lh(18.0);
 
@@ -326,14 +324,11 @@ fn whereabouts(view: &ServerView, id: ClientId) -> String {
 
 /// The tabs over the chat, or the library's title.
 pub(super) fn pane_header(app: &App, ui: &mut Ui) -> El {
-    let c = &kit().c;
-    // The header's hairline runs on under the file tools beside it.
-    let rule = el().pin(Some(-PAD_X), None, Some(-10_000.0), Some(0.0)).h(1.0).fill(c.border_base);
     let header = row().key("pane-header").grow(1.0).min_w(0.0).h(HEADER_H).pl(PAD_X).gap(space::LG).items_center();
     if app.files.library_open {
-        return header.child(widgets::heading("All files")).child(rule);
+        return header.child(widgets::heading("All files"));
     }
-    header.child(title(app, ui)).child(tabs(app, ui)).child(rule)
+    header.child(title(app, ui)).child(tabs(app, ui))
 }
 
 /// Where the open tab is: the channel and its topic, or the person and where they are.
@@ -426,7 +421,7 @@ fn tab_button(app: &App, ui: &mut Ui, i: usize, tab: &Tab) -> El {
     let key = format!("menu-tab-{i}");
     let at = app.menu(&key).map(|menu| menu.at);
     context_menu(key, button, at.flatten())
-        .item(widgets::menu_item("Close", Some(Icon::Cross)).key(format!("menu-tab-{i}-close")).on_select(
+        .item(widgets::menu_item("Close", Icon::Cross, false).key(format!("menu-tab-{i}-close")).on_select(
             move |app: &mut App| {
                 app.close_menu();
                 app.close_tab(i);
@@ -546,7 +541,7 @@ fn day_separator(label: String) -> El {
         .gap(10.0)
         .items_center()
         .child(rule())
-        .child(text(label).font(STAMP).color(c.text_faint))
+        .child(text(label).font(theme::text().tiny).color(c.text_faint))
         .child(rule())
 }
 
@@ -593,7 +588,7 @@ fn said_header(name: &str, time: &str) -> (El, El) {
         .gap(space::MD)
         .items_baseline()
         .child(text(name.to_owned()).font(NAME).color(theme::avatar_color(name)))
-        .child(text(time.to_owned()).font(STAMP).color(kit().c.text_faint));
+        .child(text(time.to_owned()).font(theme::text().tiny).color(kit().c.text_faint));
     (avatar, header)
 }
 
@@ -674,7 +669,7 @@ fn line_content(app: &App, ui: &mut Ui, line: &Line) -> El {
 
 /// "edited", small and faint, after a message.
 pub(super) fn edited_note(edited: &str) -> El {
-    text(edited.to_owned()).font(STAMP).color(kit().c.text_faint)
+    text(edited.to_owned()).font(theme::text().tiny).color(kit().c.text_faint)
 }
 
 /// A message sealed for an identity other than this one.
@@ -722,6 +717,14 @@ pub(super) fn composer(app: &App, ui: &mut Ui) -> El {
     let send_action = if writing_code { Action::SendCode } else { Action::SendChat };
     let send = IconButton::from_el_with(|ink| widgets::icon(Icon::ArrowUp, 14.0, ink))
         .variant(IconButtonVariant::Submit)
+        // With nothing to send it is a faded grey, not a faded blue.
+        .skin_with(move |skin| {
+            if ready {
+                skin
+            } else {
+                skin.fill(c.layer_03).sheen(None).shadows(Vec::new()).icon(c.text_faint).disabled_opacity(0.5)
+            }
+        })
         .label("Send")
         .help(bindings.hint(send_action, "Send"))
         .side(28.0)

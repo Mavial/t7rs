@@ -7,13 +7,13 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver};
 
 use rune::{
-    Color, ColorScheme, Cursor, Cx, El, KeyEvent, LineCap, Pixels, PointerEvent, Shape, SharedWindowSpec, SurfaceFit,
-    TextStyle, Transition, Tx, WakeKey, WindowHandle, canvas, el, row, text,
+    Color, ColorScheme, Cursor, Cx, El, KeyEvent, Pixels, PointerEvent, SharedWindowSpec, SurfaceFit, TextStyle,
+    Transition, Tx, WakeKey, WindowHandle, el, row, text,
 };
 use rune_kit::{IconButton, IconButtonVariant};
 use t7_proto::ClientId;
 
-use crate::app::App;
+use crate::app::{App, widgets};
 use crate::bindings::{Action as KeyAction, Bindings, Chord};
 use crate::icons::{self, Icon};
 use crate::keys::Input;
@@ -323,7 +323,6 @@ fn control_fill() -> Color {
 fn name_tag(name: &str, area: Area) -> El {
     let small = area.height < 2.0 * STRIP_HEIGHT;
     let (inset, avatar, height, size) = if small { (6.0, 16.0, 22.0, 12.0) } else { (10.0, 20.0, 28.0, 12.5) };
-    let initial: String = name.chars().next().map_or_default(|c| c.to_uppercase().collect());
     let c = &kit().c;
     row()
         .absolute(inset, inset)
@@ -337,13 +336,7 @@ fn name_tag(name: &str, area: Area) -> El {
         .fill(control_fill())
         .border(1.0, c.border_strong)
         .transition(Transition::opacity())
-        .child(
-            el().size(avatar, avatar)
-                .radius(avatar / 2.0)
-                .fill(theme::avatar_color(name))
-                .center()
-                .child(text(initial).font(TextStyle::new(avatar * 0.55, 600.0)).color(theme::on_accent())),
-        )
+        .child(widgets::avatar(name, avatar))
         .child(text(name.to_owned()).font(TextStyle::new(size, 400.0)).color(c.text_base).truncate().shrink())
 }
 
@@ -384,8 +377,9 @@ fn control(sharer: ClientId, button: Button, full_screen: bool) -> El {
     };
     IconButton::from_el_with(move |ink| match button {
         Button::Stop => icons::icon(Icon::Cross, 16.0, ink),
-        Button::Fullscreen => canvas(full_screen_glyph(full_screen, ink)).size(16.0, 16.0),
-        Button::ShowAll => canvas(grid_glyph(ink)).size(16.0, 16.0),
+        Button::Fullscreen if full_screen => icons::icon(Icon::ExitFullScreen, 16.0, ink),
+        Button::Fullscreen => icons::icon(Icon::FullScreen, 16.0, ink),
+        Button::ShowAll => icons::icon(Icon::Grid, 16.0, ink),
     })
     .variant(IconButtonVariant::Ghost)
     .label(label)
@@ -400,34 +394,6 @@ fn control(sharer: ClientId, button: Button, full_screen: bool) -> El {
     })
     .build(kit())
     .key(key)
-}
-
-const GLYPH_STROKE: f32 = 1.5;
-
-/// Four corners pointing out, or in when `exit` takes you back.
-fn full_screen_glyph(exit: bool, color: Color) -> Shape {
-    let (near, far, arm) = (3.5, 20.5, 6.0);
-    let corners = [(near, near, 1.0, 1.0), (far, near, -1.0, 1.0), (near, far, 1.0, -1.0), (far, far, -1.0, -1.0)];
-    corners.into_iter().fold(Shape::new().view_box(24.0, 24.0), |shape, (x, y, dx, dy)| {
-        let points = if exit {
-            let (ex, ey) = (x + dx * arm, y + dy * arm);
-            vec![[x, ey], [ex, ey], [ex, y]]
-        } else {
-            vec![[x, y + dy * arm], [x, y], [x + dx * arm, y]]
-        };
-        shape.stroke_with(points, false, GLYPH_STROKE, LineCap::Round, color)
-    })
-}
-
-/// Four squares: every screen side by side.
-fn grid_glyph(color: Color) -> Shape {
-    let (start, cell, gap) = (4.0, 7.0, 2.0);
-    let squares = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)];
-    squares.into_iter().fold(Shape::new().view_box(24.0, 24.0), |shape, (col, row)| {
-        let (x, y) = (start + col * (cell + gap), start + row * (cell + gap));
-        let square = vec![[x, y], [x + cell, y], [x + cell, y + cell], [x, y + cell]];
-        shape.stroke_with(square, true, GLYPH_STROKE, LineCap::Round, color)
-    })
 }
 
 /// A rectangle in the window, in points.

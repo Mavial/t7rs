@@ -34,6 +34,8 @@ const ACCENT_TEXT: u32 = 0x6ab4ea;
 const GREEN: u32 = 0x49c970;
 const AMBER: u32 = 0xf6c251;
 const RED: u32 = 0xf1484f;
+/// How dark the window goes behind a dialog: black at 150 of 255.
+const SCRIM: f32 = 150.0 / 255.0;
 
 /// Corner radius of controls, rows and cards.
 pub const RADIUS: f32 = 6.0;
@@ -56,12 +58,17 @@ pub mod space {
 /// T7's text styles. The kit's own (`kit().ty`) are sized to match, so kit
 /// components and T7's text agree.
 pub struct Text {
+    /// Times, section labels and the faint notes after a name: 11.
+    pub tiny: TextStyle,
     /// Notes under a field, timestamps, badges: 11.5.
     pub small: TextStyle,
     /// Labels, list rows, chat: 13.5.
     pub body: TextStyle,
     /// A row's name, a button: 13.5 medium.
     pub strong: TextStyle,
+    /// A dialog's or the start screen's note beside a warning or a spinner:
+    /// 12.5.
+    pub note: TextStyle,
     /// Dialog titles and the pane header: 17 semibold.
     pub heading: TextStyle,
     /// Code: 12.5.
@@ -77,9 +84,11 @@ fn theme() -> &'static Theme {
     static THEME: OnceLock<Theme> = OnceLock::new();
     THEME.get_or_init(|| {
         let text = Text {
+            tiny: TextStyle::new(11.0, 400.0).lh(14.0),
             small: TextStyle::new(11.5, 400.0).lh(15.0),
             body: TextStyle::new(13.5, 400.0).lh(19.0),
             strong: TextStyle::new(13.5, 500.0).lh(19.0),
+            note: TextStyle::new(12.5, 400.0).lh(18.0),
             heading: TextStyle::new(17.0, 600.0).lh(22.0),
             mono: TextStyle::new(12.5, 400.0).mono().lh(18.0),
         };
@@ -92,8 +101,12 @@ fn theme() -> &'static Theme {
         (c.text_muted, c.icon_muted) = (rgb(TEXT_DIM), rgb(TEXT_DIM));
         (c.text_faint, c.icon_faint) = (rgb(TEXT_FAINT), rgb(TEXT_FAINT));
         (c.bg_accent, c.text_accent, c.icon_accent) = (rgb(ACCENT), rgb(ACCENT_TEXT), rgb(ACCENT_TEXT));
+        // The focused field's ring is the light accent, as it always was.
+        c.border_focus = rgb(ACCENT_TEXT);
         // A dialog's main button is T7's blue, as it always was.
         (c.bg_icon_button_contrast, c.submit_fg) = (rgb(ACCENT), Color::WHITE);
+        // A dialog dims the window behind it as far as T7's dialogs always did.
+        c.scrim = Color::BLACK.alpha(SCRIM);
         for (state, color) in [(&mut c.success, GREEN), (&mut c.warning, AMBER), (&mut c.danger, RED)] {
             (state.fg, state.icon) = (rgb(color), rgb(color));
         }
@@ -132,6 +145,12 @@ pub fn amber() -> Color {
 /// Errors, muted and banned.
 pub fn red() -> Color {
     kit().c.danger.fg
+}
+
+/// A destructive button's fill at rest, hovered and pressed: a deeper red
+/// than [`red`] text, so its white label reads.
+pub fn danger_fills() -> [Color; 3] {
+    [0xd93a41, 0xe8464d, 0xbf3137].map(rgb)
 }
 
 /// The soft accent wash behind a picked row or an update banner.

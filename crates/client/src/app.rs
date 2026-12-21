@@ -24,7 +24,7 @@ mod sidebar;
 mod tree;
 mod voice;
 mod whats_new;
-mod widgets;
+pub(crate) mod widgets;
 
 pub(crate) use root::view;
 

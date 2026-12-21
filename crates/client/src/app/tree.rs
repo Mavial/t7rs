@@ -8,16 +8,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rune::{
-    ActiveAppDragInfo, Align, Color, El, PointerPress, ScrollSpec, Side, TextStyle, Transition, col, el, row, text,
-};
+use rune::{ActiveAppDragInfo, Align, El, PointerPress, ScrollSpec, Side, Transition, col, el, row, text};
 use rune_kit::{IconButton, IconButtonVariant, Menu, MenuEntry, MenuItem, Placement, Slider};
 use t7_proto::model::ServerView;
 use t7_proto::perms::{Perm, Rank, RoleChange, RoleId, Roles, Scope};
 use t7_proto::{C2S, ChannelId, ChannelInfo, ChannelKind, ClientId, ClientInfo, Identity, MAX_CHANNEL_DEPTH, Speech};
 
 use super::root::{OpenMenu, Ui};
-use super::sidebar::{Submenu, menu_item as item};
+use super::sidebar::Submenu;
+use super::widgets::menu_item as item;
 use super::widgets::{self, key};
 use super::{App, Conn, manages, sharing};
 use crate::channel_drop::{self, DropTarget, Outcome, Zone};
@@ -32,8 +31,6 @@ const RIGHT_PAD: f32 = 8.0;
 const INDENT: f32 = 16.0;
 const CHANNEL_H: f32 = 30.0;
 const MEMBER_H: f32 = 28.0;
-/// Category names, the faint notes after a name: 11.
-const TINY: TextStyle = TextStyle::new(11.0, 400.0).lh(14.0);
 /// An avatar in the tree, and the ring around it while they talk.
 const AVATAR: f32 = 20.0;
 const AVATAR_RING: f32 = AVATAR + 5.0;
@@ -788,7 +785,7 @@ impl ChannelRow<'_> {
             .child(icons::icon(icon, icon_size, icon_color).rotate(turn));
         let name = if category {
             let color = if lit { k.c.text_muted } else { k.c.text_faint };
-            text(ch.name.to_uppercase()).font(TINY).color(color).group_color(k.c.text_muted)
+            text(ch.name.to_uppercase()).font(theme::text().tiny).color(color).group_color(k.c.text_muted)
         } else {
             let color = if self.is_mine || lit { k.c.text_base } else { k.c.text_muted };
             text(ch.name.clone()).font(theme::text().body).color(color).group_color(k.c.text_base)
@@ -804,7 +801,7 @@ impl ChannelRow<'_> {
             .child(name.truncate().ml(if category { 0.0 } else { -space::SM }))
             .children(self.hidden.then(|| icons::icon(Icon::Eye, 14.0, faint)))
             .children(ch.has_password.then(|| icons::icon(Icon::Lock, 12.0, faint)))
-            .children(ch.temporary.then(|| text("temporary").font(TINY).color(faint)))
+            .children(ch.temporary.then(|| text("temporary").font(theme::text().tiny).color(faint)))
             .child(el().grow(1.0))
     }
 
@@ -846,7 +843,7 @@ impl MemberRow<'_> {
         let k = kit();
         let c = self.c;
         let color = if c.status.away { k.c.text_faint } else { k.c.text_base };
-        let small = TINY;
+        let small = theme::text().tiny;
         let badge = self.badge.map(|badge| match badge {
             Badge::Role => icons::icon(Icon::Shield, 12.0, k.c.text_accent),
             Badge::Moderates => icons::icon(Icon::Star, 12.0, k.c.text_muted),
@@ -878,17 +875,7 @@ impl MemberRow<'_> {
     /// LIVE while they share their screen, WATCHING while you watch it.
     /// Pressing it watches when you can.
     fn live_badge(&self) -> El {
-        let red = theme::red();
-        let (label, ink) = if self.watched { ("WATCHING", red) } else { ("LIVE", Color::WHITE) };
-        let badge = el()
-            .h(14.0)
-            .px(space::XS)
-            .radius(3.0)
-            .center()
-            .child(text(label).font(TextStyle::new(9.5, 700.0)).color(ink))
-            .help(self.live_tip())
-            .ml(space::XXS);
-        let badge = if self.watched { badge.border(1.0, red) } else { badge.fill(red) };
+        let badge = widgets::live_badge(self.watched).help(self.live_tip()).ml(space::XXS);
         if self.watchable && !self.watched {
             let id = self.c.id;
             badge

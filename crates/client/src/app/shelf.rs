@@ -8,7 +8,6 @@ use t7_proto::model::ServerView;
 use t7_proto::{ChannelId, ClientId};
 
 use super::root::Ui;
-use super::sharing::live_badge;
 use super::{App, widgets};
 use crate::icons::Icon;
 use crate::preview::{self, Still};
@@ -217,7 +216,7 @@ fn one_line(line: &str, folded: bool) -> El {
         .h(24.0)
         .gap(space::MD)
         .items_center()
-        .child(live_badge(false))
+        .child(widgets::live_badge(false))
         .child(widgets::muted(line).truncate().help_when_truncated(line).grow(1.0).min_w(0.0).shrink())
         .child(fold_button(folded))
 }
@@ -298,7 +297,7 @@ fn lone_card(c: &Shown) -> El {
                                 .truncate()
                                 .shrink(),
                         )
-                        .child(live_badge(c.watched)),
+                        .child(widgets::live_badge(c.watched)),
                 )
                 .child(widgets::muted(note))
                 .child(el().grow(1.0))
@@ -331,11 +330,9 @@ fn still(still: Option<&rune::Pixels>, watched: bool) -> El {
             c.border_strong,
         )),
     };
-    frame.children(
-        watched.then(|| {
-            el().absolute(space::SM, space::SM).radius(3.0).fill(Color::BLACK.alpha(0.9)).child(live_badge(true))
-        }),
-    )
+    frame.children(watched.then(|| {
+        el().absolute(space::SM, space::SM).radius(3.0).fill(Color::BLACK.alpha(0.9)).child(widgets::live_badge(true))
+    }))
 }
 
 #[cfg(test)]

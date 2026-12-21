@@ -9,7 +9,6 @@ use t7_proto::{BanInfo, C2S, MAX_ROLE_NAME_LEN};
 
 use super::App;
 use super::files::{limit_from_gb, limit_in_gb};
-use super::moderation::switch_row;
 use super::root::{DialogKind, Ui};
 use super::widgets;
 use crate::bindings::Action;
@@ -373,9 +372,7 @@ fn new_role(app: &App, s: &ServerSettings) -> El {
             .on_press(|app: &mut App| {
                 if let Some(settings) = settings_mut(app) {
                     // The field takes the caret as it replaces the button.
-                    let mut name = rune::TextEdit::default();
-                    name.focused = true;
-                    settings.adding_role = Some(name);
+                    settings.adding_role = Some(widgets::with_caret(rune::TextEdit::default()));
                 }
             })
             .build(kit())
@@ -518,7 +515,7 @@ fn members(view: &ServerView, roles: &Roles, mine: Rank, id: RoleId, editable: b
 fn perm_switches(id: RoleId, perms: Perms, enabled: bool) -> El {
     let per_column = Perm::ALL.len().div_ceil(2);
     let switch = |perm: Perm| {
-        switch_row(
+        widgets::switch_row(
             &format!("role-perm-{}", perm.key()),
             perm_label(perm),
             None,

@@ -2,7 +2,7 @@
 //! dialogs that kick or ban someone.
 
 use rune::{Edge, El, Span, Spring, Transition, Tx, col, rich, row, text};
-use rune_kit::{ControlSize, SegmentedControl, Switch, TextInput};
+use rune_kit::{ControlSize, SegmentedControl, TextInput};
 use t7_proto::model::ServerView;
 use t7_proto::{C2S, ChannelId, ClientId, MAX_REASON_LEN};
 
@@ -13,7 +13,7 @@ use super::{App, Lost, default_channel_name};
 use crate::bindings::Action;
 use crate::icons::Icon;
 use crate::sounds::Sound;
-use crate::theme::{self, CONTROL_H, RADIUS, kit, space};
+use crate::theme::{self, RADIUS, kit, space};
 
 pub(super) struct PokeForm {
     pub(super) target: ClientId,
@@ -150,7 +150,7 @@ impl App {
     pub(super) fn open_kick(&mut self, target: ClientId, from_server: bool) {
         let Some(name) = self.view.as_ref().and_then(|v| v.nickname(target)) else { return };
         let name = name.to_owned();
-        let reason = rune::TextEdit::default();
+        let reason = widgets::with_caret(rune::TextEdit::default());
         self.moderation = Some(Moderation::Kick { target, name, from_server, reason });
     }
 
@@ -158,13 +158,13 @@ impl App {
         let Some(name) = self.view.as_ref().and_then(|v| v.nickname(target)) else { return };
         let name = name.to_owned();
         let length = BAN_LENGTHS[1].duration_secs;
-        let reason = rune::TextEdit::default();
+        let reason = widgets::with_caret(rune::TextEdit::default());
         self.moderation = Some(Moderation::Ban { target, name, reason, length, include_ip: true });
     }
 
     pub(super) fn open_poke(&mut self, target: ClientId) {
         let Some(name) = self.view.as_ref().and_then(|v| v.nickname(target)) else { return };
-        let message = rune::TextEdit::default();
+        let message = widgets::with_caret(rune::TextEdit::default());
         self.poke_form = Some(PokeForm { target, name: name.to_owned(), message });
     }
 
@@ -234,7 +234,6 @@ fn reason_field(reason: &rune::TextEdit) -> El {
             Some(Moderation::Kick { reason, .. } | Moderation::Ban { reason, .. }) => Some(reason),
             None => None,
         })
-        .autofocus()
         .build(kit())
         .key("dialog-moderation-reason");
     widgets::field("Reason", input)
@@ -249,7 +248,6 @@ pub(super) fn poke_dialog(app: &App, ui: &mut Ui) {
         .max_len(t7_proto::MAX_POKE_LEN)
         .width(None)
         .on_edit_opt(|app: &mut App| app.poke_form.as_mut().map(|form| &mut form.message))
-        .autofocus()
         .build(kit())
         .key("dialog-poke-message");
     widgets::dialog(kind, &format!("Poke {}", form.name))
@@ -302,7 +300,7 @@ pub(super) fn moderation_dialog(app: &App, ui: &mut Ui) {
                     }
                 })
                 .build(kit());
-            let ip = switch_row(
+            let ip = widgets::switch_row(
                 "dialog-moderation-ip",
                 "Also ban their IP address",
                 Some("Stops them making a new identity. Can also block others on the same network."),
@@ -330,35 +328,6 @@ pub(super) fn moderation_dialog(app: &App, ui: &mut Ui) {
         .child(body)
         .footer(widgets::footer([widgets::cancel(kind), button]))
         .build(kit(), ui.layer);
-}
-
-/// A setting that's on or off: its label (and a note under it) on the left,
-/// the switch on the right. `toggle` flips it. The row is keyed `key` and
-/// the switch `{key}-switch`.
-pub(super) fn switch_row(
-    key: &str,
-    label: &str,
-    note: Option<&str>,
-    on: bool,
-    enabled: bool,
-    toggle: impl Fn(&mut App) + 'static,
-) -> El {
-    let ink = if enabled { kit().c.text_base } else { kit().c.text_faint };
-    let words = col()
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .gap(space::XXS)
-        .child(text(label.to_owned()).font(theme::text().body).color(ink).wrap())
-        .children(note.map(widgets::hint));
-    let switch = Switch::new(on)
-        .label(label)
-        .hide_label()
-        .disabled(!enabled)
-        .on_toggle(toggle)
-        .build(kit())
-        .key(format!("{key}-switch"));
-    row().w_full().min_h(CONTROL_H).gap(space::LG).items_center().child(words).child(switch).key(key)
 }
 
 /// Where the poke card sits: under the pane's header, at the right.

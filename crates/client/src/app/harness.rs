@@ -47,7 +47,7 @@ pub(super) const DT: f64 = 1.0 / 60.0;
 pub(super) const LARGE: (f32, f32) = (1100.0, 720.0);
 pub(super) const SMALL: (f32, f32) = (760.0, 480.0);
 const TALL: (f32, f32) = (1100.0, 760.0);
-const FILES: (f32, f32) = (1100.0, 820.0);
+pub(super) const FILES: (f32, f32) = (1100.0, 820.0);
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -290,7 +290,7 @@ fn editing_message(mut app: App) -> App {
     app
 }
 
-fn shared_file(app: &App) -> t7_proto::files::ChannelFile {
+pub(super) fn shared_file(app: &App) -> t7_proto::files::ChannelFile {
     app.tabs[1]
         .lines
         .iter()
@@ -407,7 +407,7 @@ fn two_versions_of_notes() -> App {
 }
 
 /// Three files posted in Games, the first two with thumbnails.
-fn attachment_thread() -> App {
+pub(super) fn attachment_thread() -> App {
     use t7_proto::files::{Attachment, ChannelFile, Cursor, Event};
     let screenshot = picture(860, 480, [0x10, 0x10, 0x10]).to_pixels();
     let mut app = connected();
@@ -714,7 +714,7 @@ pub(super) const SCENES: &[Scene] = &[
     }),
     scene("15-claim-ownership", LARGE, || {
         let mut app = connected();
-        app.channel_dialog = Some(ChannelDialog::ClaimOwnership { token: rune::TextEdit::default() });
+        app.open_claim_ownership();
         app
     }),
     scene("17-roles", TALL, || {
@@ -1004,6 +1004,15 @@ pub(super) fn visible_strings(rt: &Rt) -> BTreeSet<String> {
 /// Whether the window shows `text` anywhere.
 pub(super) fn shows(rt: &Rt, text: &str) -> bool {
     visible_strings(rt).contains(text)
+}
+
+/// Whether the last frame painted the focus ring round the element keyed
+/// `key`: an outline in the kit's focus colour on the element's edge.
+pub(super) fn ringed(rt: &Rt, key: &str) -> bool {
+    let Some(field) = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)) else { return false };
+    let ring = crate::theme::kit().c.border_focus.premul_srgb(1.0);
+    let near = |a: &[f32], b: &[f32], by: f32| a.iter().zip(b).all(|(a, b)| (a - b).abs() <= by);
+    rt.instances().iter().any(|i| i.params[0] > 0.0 && near(&i.rect, &field.rect, 1.0) && near(&i.border, &ring, 0.01))
 }
 
 /// One pointer event of a step, resolved to a point.
