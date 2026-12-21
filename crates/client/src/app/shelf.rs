@@ -24,6 +24,8 @@ pub(super) struct Shelf {
     still_rx: Receiver<Still>,
     pub(super) folded: BTreeSet<ChannelId>,
     pointed: Option<ClientId>,
+    /// The Screens window, which shows the cards you watch.
+    pub(super) window: crate::watch::Window,
 }
 
 pub(super) struct Card {
@@ -35,7 +37,14 @@ pub(super) struct Card {
 impl Shelf {
     pub(super) fn new() -> Self {
         let (still_tx, still_rx) = mpsc::channel();
-        Self { cards: Vec::new(), still_tx, still_rx, folded: BTreeSet::new(), pointed: None }
+        Self {
+            cards: Vec::new(),
+            still_tx,
+            still_rx,
+            folded: BTreeSet::new(),
+            pointed: None,
+            window: crate::watch::Window::default(),
+        }
     }
 
     fn follow(&mut self, sharers: &[ClientId]) {

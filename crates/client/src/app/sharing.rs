@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use rune::El;
+use rune::{El, Tx};
 use t7_proto::model::ServerView;
 use t7_proto::{C2S, ClientId, MAX_WATCHED, Speech};
 
@@ -202,10 +202,172 @@ pub(super) fn share_button(_app: &App, _ui: &mut Ui) -> El {
 }
 
 impl App {
-    /// Opens, updates or closes the Screens window to match what is watched.
-    /// The shell calls it on every poll. U2 stub; S7 fills it.
-    #[expect(clippy::unused_self, reason = "U2 stub: S7 opens the Screens window here")]
-    pub(crate) fn sync_screens_window(&mut self, _tx: &mut rune::Tx) -> bool {
-        false
+    /// Opens, updates or closes the Screens window to match what is watched,
+    /// on every poll. True when a screen's first picture or a new size
+    /// arrived, which the window lays out; Rune repaints the rest itself.
+    pub(crate) fn sync_screens_window(&mut self, tx: &mut Tx) -> bool {
+        self.shelf.window.sync(!self.watching.is_empty(), tx);
+        self.watching.iter().fold(false, |news, w| w.frames.take_news() | news)
+    }
+
+    pub(crate) fn screens_window(&self) -> &watch::Window {
+        &self.shelf.window
+    }
+
+    pub(crate) fn screens_window_mut(&mut self) -> &mut watch::Window {
+        &mut self.shelf.window
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::Env;
+
+    use super::super::harness::{self, Rt};
+    use super::*;
+    use crate::screen::Picture;
+
+    /// The Screens window alone, watching `sharers` (Marta 2, Kenji 3, Priya 5
+    /// in the fixture), at its opening size.
+    fn screens(sharers: &[ClientId]) -> Rt {
+        let mut app = harness::connected();
+        app.watching = sharers.iter().map(|&sharer| Watching { sharer, frames: Arc::default() }).collect();
+        let mut rt = watch::alone(app).headless_runtime((960.0, 540.0), Env::new(true, 1.0));
+        harness::settle(&mut rt);
+        rt
+    }
+
+    /// Where the screen of `sharer` sits, once it has settled; none when it
+    /// isn't shown.
+    fn tile(rt: &Rt, sharer: ClientId) -> Option<[f32; 4]> {
+        let key = format!("screen-{sharer}");
+        rt.elements().into_iter().find(|e| !e.exiting && e.key.as_deref() == Some(&*key)).map(|e| e.rect)
+    }
+
+    fn tiles(rt: &Rt, sharers: &[ClientId]) -> Vec<Option<[f32; 4]>> {
+        sharers.iter().map(|&sharer| tile(rt, sharer)).collect()
+    }
+
+    /// A stand-in for a shared screen at 1280×720: a window in `tint` with
+    /// lines of text in it.
+    fn fake_screen(tint: [u32; 3]) -> Picture {
+        let (width, height) = (1280, 720);
+        let shade = |k: u32| (tint[0] + k) << 16 | (tint[1] + k) << 8 | (tint[2] + k);
+        let pixel = |x: u32, y: u32| {
+            let (left, right, body) = ((40..300).contains(&x), (340..1240).contains(&x), (80..680).contains(&y));
+            let text = right && body && (y - 80) % 36 < 12 && x < 420 + (y * 37) % 760;
+            if y < 48 {
+                shade(28)
+            } else if text {
+                shade(70)
+            } else if body && (left || right) {
+                shade(14)
+            } else {
+                shade(0)
+            }
+        };
+        let pixels = (0..height).flat_map(|y| (0..width).map(move |x| pixel(x, y))).collect();
+        Picture { width, height, pixels }
+    }
+
+    /// Renders the Screens window: side by side, then Kenji's large with the
+    /// controls showing, then waiting for a screen, to target/snapshots.
+    #[test]
+    #[ignore = "writes PNGs of the Screens window for review"]
+    fn screens_window_snapshots() {
+        use rune::tooling::headless::HeadlessStepperConfig;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/snapshots");
+        std::fs::create_dir_all(&dir).expect("snapshot dir");
+        let mut app = harness::connected();
+        let tints = [(2, [0x14, 0x1c, 0x2a]), (3, [0x26, 0x20, 0x12]), (5, [0x22, 0x14, 0x2a])];
+        app.watching = (tints.into_iter())
+            .map(|(sharer, tint)| {
+                let frames = Arc::<Frames>::default();
+                frames.show(&fake_screen(tint), &mut Vec::new());
+                Watching { sharer, frames }
+            })
+            .collect();
+        app.watching.push(Watching { sharer: 4, frames: Arc::default() });
+        let config = HeadlessStepperConfig { size: Some((960.0, 540.0)), scale: 2.0, ..Default::default() };
+        let mut stepper = watch::alone(app).headless_stepper(config).expect("a headless GPU");
+        let shoot = |stepper: &mut rune::tooling::headless::HeadlessStepper<App>, name: &str| {
+            stepper.step_frames(60).expect("frames");
+            let frame = stepper.read_rgba_buffer().expect("the frame");
+            let path = dir.join(format!("screens-{name}.png"));
+            rune::render::write_png(&path, frame.width, frame.height, &frame.bytes).expect("write png");
+        };
+        shoot(&mut stepper, "grid");
+        harness::click(stepper.runtime_mut(), "screen-3");
+        shoot(&mut stepper, "focus");
+        harness::hover(stepper.runtime_mut(), "screen-2");
+        shoot(&mut stepper, "strip-hover");
+    }
+
+    #[test]
+    fn screens_sit_side_by_side_until_one_is_picked_to_show_large_above_the_others() {
+        let mut rt = screens(&[2, 3, 5]);
+        let grid =
+            [Some([8.0, 8.0, 468.0, 258.0]), Some([484.0, 8.0, 468.0, 258.0]), Some([246.0, 274.0, 468.0, 258.0])];
+        assert_eq!(tiles(&rt, &[2, 3, 5]), grid, "two to a row, the last centred");
+
+        harness::click(&mut rt, "screen-3");
+        harness::settle(&mut rt);
+        let focused =
+            [Some([8.0, 440.0, 163.0, 92.0]), Some([8.0, 8.0, 944.0, 424.0]), Some([179.0, 440.0, 163.0, 92.0])];
+        assert_eq!(tiles(&rt, &[2, 3, 5]), focused, "Kenji's large, the others in a strip under it");
+
+        harness::click(&mut rt, "screen-5");
+        harness::settle(&mut rt);
+        assert_eq!(tile(&rt, 5), Some([8.0, 8.0, 944.0, 424.0]), "a screen in the strip takes its place");
+
+        harness::click(&mut rt, "screens-show-all");
+        harness::settle(&mut rt);
+        assert_eq!(tiles(&rt, &[2, 3, 5]), grid, "Show all goes back");
+    }
+
+    #[test]
+    fn screens_come_and_go_with_what_you_watch() {
+        let mut rt = screens(&[2]);
+        assert_eq!(tile(&rt, 2), Some([0.0, 0.0, 960.0, 540.0]), "one screen fills the window");
+        assert!(harness::shows(&rt, "Waiting for Marta's screen…"));
+
+        rt.state.watching.push(Watching { sharer: 3, frames: Arc::default() });
+        rt.invalidate();
+        harness::settle(&mut rt);
+        assert_eq!(tiles(&rt, &[2, 3]), [Some([8.0, 8.0, 468.0, 524.0]), Some([484.0, 8.0, 468.0, 524.0])]);
+
+        harness::click(&mut rt, "screen-3");
+        harness::settle(&mut rt);
+        harness::click(&mut rt, "screen-3-stop");
+        harness::settle(&mut rt);
+        assert_eq!(rt.state.watching.iter().map(|w| w.sharer).collect::<Vec<_>>(), [2], "× stops watching Kenji");
+        assert_eq!(tiles(&rt, &[2, 3]), [Some([0.0, 0.0, 960.0, 540.0]), None], "Marta fills the window again");
+    }
+
+    #[test]
+    fn a_screen_stops_waiting_when_its_first_picture_arrives() {
+        let mut rt = screens(&[2]);
+        assert!(harness::shows(&rt, "Waiting for Marta's screen…"));
+        let picture = Picture { width: 4, height: 2, pixels: vec![0x00ff_8000; 8] };
+        rt.state.watching[0].frames.show(&picture, &mut Vec::new());
+        // As the decoder thread does: no input, no other change, just the picture.
+        rt.frame(harness::DT);
+        rt.frame(harness::DT);
+        assert!(!harness::shows(&rt, "Waiting for Marta's screen…"));
+    }
+
+    #[test]
+    fn the_controls_show_while_the_pointer_moves_and_hide_when_it_rests() {
+        let mut rt = screens(&[2]);
+        assert!(rt.find("screen-2-stop").is_none(), "hidden until the pointer moves");
+        harness::hover(&mut rt, "screen-2");
+        harness::settle(&mut rt);
+        assert!(harness::shows(&rt, "Marta"), "who shares it");
+        assert!(rt.find("screen-2-stop").is_some() && rt.find("screen-2-full-screen").is_some());
+        for _ in 0..150 {
+            rt.frame(harness::DT);
+        }
+        harness::settle(&mut rt);
+        assert!(rt.find("screen-2-stop").is_none(), "gone after the pointer rests");
     }
 }
