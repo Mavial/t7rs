@@ -326,14 +326,11 @@ fn whereabouts(view: &ServerView, id: ClientId) -> String {
 
 /// The tabs over the chat, or the library's title.
 pub(super) fn pane_header(app: &App, ui: &mut Ui) -> El {
-    let c = &kit().c;
-    // The header's hairline runs on under the file tools beside it.
-    let rule = el().pin(Some(-PAD_X), None, Some(-10_000.0), Some(0.0)).h(1.0).fill(c.border_base);
     let header = row().key("pane-header").grow(1.0).min_w(0.0).h(HEADER_H).pl(PAD_X).gap(space::LG).items_center();
     if app.files.library_open {
-        return header.child(widgets::heading("All files")).child(rule);
+        return header.child(widgets::heading("All files"));
     }
-    header.child(title(app, ui)).child(tabs(app, ui)).child(rule)
+    header.child(title(app, ui)).child(tabs(app, ui))
 }
 
 /// Where the open tab is: the channel and its topic, or the person and where they are.

@@ -33,7 +33,13 @@ fn main_pane(app: &App, ui: &mut Ui) -> El {
     if app.shown_view().is_none() {
         return pane.child(connect::start_screen(app, ui));
     }
-    let header = row().w_full().items_center().child(chat::pane_header(app, ui)).child(files::header_tools(app, ui));
+    // One hairline under the tabs and the file tools beside them.
+    let header = row()
+        .w_full()
+        .items_center()
+        .border_sides([0.0, 0.0, 1.0, 0.0], kit().c.border_base)
+        .child(chat::pane_header(app, ui))
+        .child(files::header_tools(app, ui));
     let pane = pane.child(header).child(files::transfers(app, ui));
     if let Some(library) = files::library(app, ui) {
         return pane.child(library);
