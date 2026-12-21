@@ -578,14 +578,12 @@ mod tests {
         rt
     }
 
-    /// Opens the notes from Settings → About: with its What's new button
-    /// once the settings view has one (`settings-whats-new`), till then the
-    /// way that button does.
+    /// Opens the notes with the What's new button on Settings → About.
     fn open_from_about(rt: &mut Rt, tapped: bool) {
-        match rt.find("settings-whats-new") {
-            Some(_) if tapped => tap(rt, "settings-whats-new"),
-            Some(_) => click(rt, "settings-whats-new"),
-            None => rt.update(|app, _| app.open_whats_new()),
+        if tapped {
+            tap(rt, "settings-whats-new");
+        } else {
+            click(rt, "settings-whats-new");
         }
         settle(rt);
     }
