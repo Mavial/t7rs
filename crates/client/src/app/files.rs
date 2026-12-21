@@ -12,8 +12,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use rune::{
-    Color, El, FileDialogFilesResult, FileDialogOptions, FileDialogResult, Pixels, ScrollSpec, Shape, SurfaceFit,
-    Transition, Tx, canvas, col, el, row, text,
+    Color, El, FileDialogFilesResult, FileDialogOptions, FileDialogResult, Pixels, ScrollSpec, SurfaceFit, Transition,
+    Tx, col, el, row, text,
 };
 use rune_kit::{IconButtonVariant, Link, Progress, Select, SelectOption, Spinner, TextArea, TextInput};
 use t7_proto::files::{self, ChannelFile, Command, Cursor, Event, FileId, GB, MAX_LIMIT, valid_name};
@@ -1494,7 +1494,7 @@ fn video_tile(files: &Files, file: &ChannelFile, poster: Option<&Pixels>) -> El 
         .center()
         .role("button")
         .label(format!("Play {}", a.name))
-        .child(canvas(play_triangle(ink)).size(14.0, 14.0));
+        .child(widgets::icon(Icon::Play, 14.0, ink));
     if available {
         let video = file.clone();
         play = play
@@ -1537,11 +1537,6 @@ fn video_tile(files: &Files, file: &ChannelFile, poster: Option<&Pixels>) -> El 
         .fill(kit().c.layer_01)
         .child(screen.child(play))
         .child(footer)
-}
-
-/// The play button's triangle, pointing right, on a 24 grid.
-fn play_triangle(color: Color) -> Shape {
-    Shape::new().view_box(24.0, 24.0).fill(vec![[7.0, 4.0], [20.0, 12.0], [7.0, 20.0]], color)
 }
 
 /// A picture linked in a message, under it: the link, then the picture

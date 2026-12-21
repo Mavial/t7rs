@@ -54,6 +54,8 @@ pub enum Icon {
     ExitFullScreen,
     /// Four squares: every screen side by side.
     Grid,
+    /// A solid triangle pointing right: play a video.
+    Play,
 }
 
 /// The icon as an element `size` points square, drawn in `color`.
@@ -102,6 +104,13 @@ impl Pen {
 
     fn arc(&mut self, cx: f32, cy: f32, r: f32, from_deg: f32, to_deg: f32) {
         self.poly(&Self::arc_points(cx, cy, r, from_deg, to_deg), false);
+    }
+
+    /// A solid shape, for the rare icon that isn't drawn in lines.
+    fn solid(&mut self, pts: &[(f32, f32)]) {
+        let points: Vec<[f32; 2]> = pts.iter().map(|&(x, y)| [x, y]).collect();
+        let shape = std::mem::take(&mut self.shape);
+        self.shape = shape.fill(points, self.color);
     }
 
     fn line(&mut self, a: (f32, f32), b: (f32, f32)) {
@@ -304,6 +313,7 @@ fn draw(pen: &mut Pen, icon: Icon) {
                 }
             }
         }
+        Icon::Play => pen.solid(&[(7.0, 4.0), (20.0, 12.0), (7.0, 20.0)]),
         Icon::Grid => {
             let (start, cell, gap) = (4.0, 7.0, 2.0);
             for (col, row) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
