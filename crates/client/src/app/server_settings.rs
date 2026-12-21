@@ -9,7 +9,6 @@ use t7_proto::{BanInfo, C2S, MAX_ROLE_NAME_LEN};
 
 use super::App;
 use super::files::{limit_from_gb, limit_in_gb};
-use super::moderation::switch_row;
 use super::root::{DialogKind, Ui};
 use super::widgets;
 use crate::bindings::Action;
@@ -516,7 +515,7 @@ fn members(view: &ServerView, roles: &Roles, mine: Rank, id: RoleId, editable: b
 fn perm_switches(id: RoleId, perms: Perms, enabled: bool) -> El {
     let per_column = Perm::ALL.len().div_ceil(2);
     let switch = |perm: Perm| {
-        switch_row(
+        widgets::switch_row(
             &format!("role-perm-{}", perm.key()),
             perm_label(perm),
             None,

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use rune::{Color, Cursor, El, Live, PointerButton, ScrollSpec, Transition, col, el, row, text};
 use rune_kit::{
     CodecDraft, ControlSize, Kit, Link, NumberField, NumberFieldCodec, NumberFieldState, ScrollBar, ScrollBarStyle,
-    SegmentedControl, Select, SelectAppearance, SelectOption, SelectState, Slider, Switch,
+    SegmentedControl, Select, SelectAppearance, SelectOption, SelectState, Slider,
 };
 use t7_proto::{ClientId, Speech};
 
@@ -18,7 +18,7 @@ use super::chat::LineKind;
 use super::key_bindings::{Capture, bindings_page};
 use super::root::{DialogKind, Ui};
 use super::sharing::QUALITIES;
-use super::widgets::{self, heading, hint, label, muted, section};
+use super::widgets::{self, heading, hint, muted, section};
 use super::{App, Conn};
 use crate::audio::{AudioSettings, TxMode, VoiceSink};
 use crate::bindings::Action;
@@ -557,20 +557,9 @@ fn row_hint(s: &str) -> El {
     col().w_full().pl(ROW_LABEL_W + space::MD).pt(space::XXS).pb(space::XS).child(hint(s).w_full())
 }
 
-/// A switch with its name, and a line under it saying what it does.
+/// A sound setting's switch, with a line under it saying what it does.
 fn described_switch(key: &str, on: bool, name: &str, note: &str, flip: fn(&mut AudioSettings)) -> El {
-    let switch = Switch::new(on)
-        .key(key.to_owned())
-        .label(name)
-        .hide_label()
-        .on_toggle(move |app: &mut App| app.change_audio(flip))
-        .build(kit());
-    col()
-        .w_full()
-        .gap(space::XXS)
-        .pb(space::MD)
-        .child(row().w_full().min_h(CONTROL_H).items_center().child(label(name)).child(el().grow(1.0)).child(switch))
-        .child(hint(note).w_full())
+    widgets::switch_row(key, name, Some(note), on, true, move |app: &mut App| app.change_audio(flip)).pb(space::MD)
 }
 
 /// A picker filling its row, as a field.

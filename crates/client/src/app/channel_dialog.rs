@@ -13,7 +13,6 @@ use t7_proto::{
     MAX_CHANNEL_TOPIC_LEN, PasswordChange,
 };
 
-use super::moderation::switch_row;
 use super::root::{DialogKind, Ui};
 use super::server_settings::perm_label;
 use super::widgets;
@@ -562,12 +561,18 @@ fn channel_fields(form: &ChannelForm, cx: &FormContext) -> El {
     }
     let manage = cx.may_manage;
     if form.had_password {
-        let protect =
-            switch_row("channel-protected", "Password protected", None, form.protected, manage, |app: &mut App| {
+        let protect = widgets::switch_row(
+            "channel-protected",
+            "Password protected",
+            None,
+            form.protected,
+            manage,
+            |app: &mut App| {
                 if let Some(form) = form_mut(app) {
                     form.protected = !form.protected;
                 }
-            });
+            },
+        );
         fields = fields.child(protect);
     }
     if !form.had_password || form.protected {
@@ -588,12 +593,18 @@ fn channel_fields(form: &ChannelForm, cx: &FormContext) -> El {
                 .transition(Transition::opacity().combined(Transition::offset(0.0, -6.0))),
         );
     }
-    let limit =
-        switch_row("channel-limited", "Limit how many can join", None, form.limited, manage, |app: &mut App| {
+    let limit = widgets::switch_row(
+        "channel-limited",
+        "Limit how many can join",
+        None,
+        form.limited,
+        manage,
+        |app: &mut App| {
             if let Some(form) = form_mut(app) {
                 form.limited = !form.limited;
             }
-        });
+        },
+    );
     fields = fields.child(limit);
     if form.limited {
         let number = NumberField::new(&form.limit_field)
@@ -626,7 +637,7 @@ fn channel_fields(form: &ChannelForm, cx: &FormContext) -> El {
     }
     if form.editing.is_none() {
         fields = if cx.may_create_permanent {
-            let temporary = switch_row(
+            let temporary = widgets::switch_row(
                 "channel-temporary",
                 "Temporary",
                 Some("Deleted when the last person leaves."),

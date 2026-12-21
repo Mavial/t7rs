@@ -4,7 +4,7 @@
 //! shell, one avatar, one status dot.
 
 use rune::{Color, El, TextEdit, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, Dialog, IconButton, IconButtonVariant, MenuItem};
+use rune_kit::{Button, ButtonVariant, Dialog, IconButton, IconButtonVariant, MenuItem, Switch};
 
 use super::App;
 use super::root::DialogKind;
@@ -106,6 +106,35 @@ pub(super) fn talking_avatar(name: &str, size: f32, talking: bool) -> El {
     let ring = if talking { theme::green() } else { theme::green().alpha(0.0) };
     let outer = size + 2.0 * (GAP + RING);
     el().size(outer, outer).radius(outer / 2.0).border(RING, ring).center().child(avatar(name, size))
+}
+
+/// A setting that's on or off: its label with the switch at the right, and
+/// a note under both saying what it does. `toggle` flips it. The row is
+/// keyed `key` and the switch `{key}-switch`.
+pub(super) fn switch_row(
+    key: &str,
+    label: &str,
+    note: Option<&str>,
+    on: bool,
+    enabled: bool,
+    toggle: impl Fn(&mut App) + 'static,
+) -> El {
+    let ink = if enabled { kit().c.text_base } else { kit().c.text_faint };
+    let switch = Switch::new(on)
+        .label(label)
+        .hide_label()
+        .disabled(!enabled)
+        .on_toggle(toggle)
+        .build(kit())
+        .key(format!("{key}-switch"));
+    let line = row()
+        .w_full()
+        .min_h(CONTROL_H)
+        .gap(space::LG)
+        .items_center()
+        .child(text(label.to_owned()).font(theme::text().body).color(ink).wrap().grow(1.0).shrink().min_w(0.0))
+        .child(switch);
+    col().key(key).w_full().gap(space::XXS).child(line).children(note.map(|note| hint(note).w_full()))
 }
 
 /// LIVE in white on red by someone sharing their screen, or WATCHING in a

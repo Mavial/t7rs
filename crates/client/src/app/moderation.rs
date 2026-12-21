@@ -2,7 +2,7 @@
 //! dialogs that kick or ban someone.
 
 use rune::{Edge, El, Span, Spring, Transition, Tx, col, rich, row, text};
-use rune_kit::{ControlSize, SegmentedControl, Switch, TextInput};
+use rune_kit::{ControlSize, SegmentedControl, TextInput};
 use t7_proto::model::ServerView;
 use t7_proto::{C2S, ChannelId, ClientId, MAX_REASON_LEN};
 
@@ -13,7 +13,7 @@ use super::{App, Lost, default_channel_name};
 use crate::bindings::Action;
 use crate::icons::Icon;
 use crate::sounds::Sound;
-use crate::theme::{self, CONTROL_H, RADIUS, kit, space};
+use crate::theme::{self, RADIUS, kit, space};
 
 pub(super) struct PokeForm {
     pub(super) target: ClientId,
@@ -300,7 +300,7 @@ pub(super) fn moderation_dialog(app: &App, ui: &mut Ui) {
                     }
                 })
                 .build(kit());
-            let ip = switch_row(
+            let ip = widgets::switch_row(
                 "dialog-moderation-ip",
                 "Also ban their IP address",
                 Some("Stops them making a new identity. Can also block others on the same network."),
@@ -328,35 +328,6 @@ pub(super) fn moderation_dialog(app: &App, ui: &mut Ui) {
         .child(body)
         .footer(widgets::footer([widgets::cancel(kind), button]))
         .build(kit(), ui.layer);
-}
-
-/// A setting that's on or off: its label (and a note under it) on the left,
-/// the switch on the right. `toggle` flips it. The row is keyed `key` and
-/// the switch `{key}-switch`.
-pub(super) fn switch_row(
-    key: &str,
-    label: &str,
-    note: Option<&str>,
-    on: bool,
-    enabled: bool,
-    toggle: impl Fn(&mut App) + 'static,
-) -> El {
-    let ink = if enabled { kit().c.text_base } else { kit().c.text_faint };
-    let words = col()
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .gap(space::XXS)
-        .child(text(label.to_owned()).font(theme::text().body).color(ink).wrap())
-        .children(note.map(widgets::hint));
-    let switch = Switch::new(on)
-        .label(label)
-        .hide_label()
-        .disabled(!enabled)
-        .on_toggle(toggle)
-        .build(kit())
-        .key(format!("{key}-switch"));
-    row().w_full().min_h(CONTROL_H).gap(space::LG).items_center().child(words).child(switch).key(key)
 }
 
 /// Where the poke card sits: under the pane's header, at the right.
