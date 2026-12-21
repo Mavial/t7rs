@@ -19,14 +19,12 @@ pub(super) struct PokeForm {
     pub(super) target: ClientId,
     pub(super) name: String,
     pub(super) message: rune::TextEdit,
-    /// Set once the message field took focus.
-    pub(super) focus_requested: bool,
 }
 
 /// The moderation dialog on screen, if any.
 pub(super) enum Moderation {
-    Kick { target: ClientId, name: String, from_server: bool, reason: rune::TextEdit, focused: bool },
-    Ban { target: ClientId, name: String, reason: rune::TextEdit, length: Option<u64>, include_ip: bool, focused: bool },
+    Kick { target: ClientId, name: String, from_server: bool, reason: rune::TextEdit },
+    Ban { target: ClientId, name: String, reason: rune::TextEdit, length: Option<u64>, include_ip: bool },
 }
 
 impl Moderation {
@@ -153,7 +151,7 @@ impl App {
         let Some(name) = self.view.as_ref().and_then(|v| v.nickname(target)) else { return };
         let name = name.to_owned();
         let reason = rune::TextEdit::default();
-        self.moderation = Some(Moderation::Kick { target, name, from_server, reason, focused: false });
+        self.moderation = Some(Moderation::Kick { target, name, from_server, reason });
     }
 
     pub(super) fn open_ban(&mut self, target: ClientId) {
@@ -161,13 +159,13 @@ impl App {
         let name = name.to_owned();
         let length = BAN_LENGTHS[1].duration_secs;
         let reason = rune::TextEdit::default();
-        self.moderation = Some(Moderation::Ban { target, name, reason, length, include_ip: true, focused: false });
+        self.moderation = Some(Moderation::Ban { target, name, reason, length, include_ip: true });
     }
 
     pub(super) fn open_poke(&mut self, target: ClientId) {
         let Some(name) = self.view.as_ref().and_then(|v| v.nickname(target)) else { return };
         let message = rune::TextEdit::default();
-        self.poke_form = Some(PokeForm { target, name: name.to_owned(), message, focus_requested: false });
+        self.poke_form = Some(PokeForm { target, name: name.to_owned(), message });
     }
 
     /// Sends the poke being written.

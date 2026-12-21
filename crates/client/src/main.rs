@@ -1,7 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 // The surfaces are stubs until their ports land, so most of what they draw
 // with is unused for now. Remove this with the last surface port.
-#![allow(dead_code, reason = "U2 stub: the seven surface ports use the rest")]
 
 mod app;
 mod audio;

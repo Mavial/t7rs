@@ -7,7 +7,7 @@ use rune::{Color, El, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Dialog, IconButton, IconButtonVariant, MenuItem};
 
 use super::App;
-use super::root::{DialogKind, Ui};
+use super::root::DialogKind;
 use crate::icons::{self, Icon};
 use crate::theme::{self, CONTROL_H, RADIUS, kit, space};
 
@@ -196,24 +196,4 @@ pub(super) mod key {
         }
         key
     }
-}
-
-/// Where a surface goes until its port lands: its name on a quiet panel, so
-/// the window composes and every scene shows which surface is missing.
-pub(super) fn stub(name: &str) -> El {
-    el().w_full()
-        .padding(space::MD)
-        .radius(RADIUS)
-        .border(1.0, kit().c.border_base)
-        .child(text(name.to_owned()).font(theme::text().small).color(kit().c.text_faint))
-}
-
-/// A dialog whose port hasn't landed: the shell with its title, Cancel, and
-/// its main button when it has one.
-pub(super) fn stub_dialog(kind: DialogKind, title: &str, submit_label: Option<&str>, ui: &mut Ui) {
-    let buttons = [Some(cancel(kind)), submit_label.map(|label| submit(kind, label, true))];
-    dialog(kind, title)
-        .child(stub(&format!("{} (stub)", kind.key())))
-        .footer(footer(buttons.into_iter().flatten()))
-        .build(kit(), ui.layer);
 }

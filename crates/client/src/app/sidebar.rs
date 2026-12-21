@@ -63,7 +63,6 @@ pub(super) enum Banner {
 /// What the server menu offers.
 #[derive(Clone, Copy)]
 enum ServerAction {
-    Connect,
     CreateChannel,
     ServerSettings,
     ClaimOwnership,
@@ -146,7 +145,6 @@ impl App {
     fn apply_server_action(&mut self, action: ServerAction, tx: &mut Tx) {
         self.close_menu();
         match action {
-            ServerAction::Connect => self.open_connect_form(),
             ServerAction::CreateChannel => self.open_create_channel(None),
             ServerAction::ServerSettings => self.open_server_settings(),
             ServerAction::ClaimOwnership => self.open_claim_ownership(),

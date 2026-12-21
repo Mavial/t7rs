@@ -110,13 +110,6 @@ impl Owned {
 }
 
 impl Picked<'_> {
-    fn owned(self) -> Owned {
-        match self {
-            Self::Message(post) => Owned::Message(post.clone()),
-            Self::File(file) => Owned::File(file.clone()),
-        }
-    }
-
     fn noun(self) -> &'static str {
         match self {
             Self::Message(_) => "message",

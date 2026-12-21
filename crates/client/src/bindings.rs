@@ -360,10 +360,6 @@ impl Bindings {
     pub fn reset(&mut self, action: Action, hold: &mut Option<PttKey>) -> Result<(), String> {
         self.set(action, hold, action.default_chord().map(Binding::Chord))
     }
-
-    pub fn uses_platform_paste(&self) -> bool {
-        self.chord(Action::ChatPaste) == Action::ChatPaste.default_chord()
-    }
 }
 
 #[cfg(test)]

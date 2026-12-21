@@ -40,8 +40,6 @@ pub fn shortcut_label(mods: Mods, key: Key, mac: bool) -> String {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MouseButton {
-    Primary,
-    Secondary,
     Middle,
     Extra1,
     Extra2,
@@ -82,10 +80,6 @@ macro_rules! keys {
             pub fn from_name(name: &str) -> Option<Self> {
                 Some(match name { $($($accepted)|+ => Self::$key,)* _ => return None })
             }
-
-            /// Every string `from_name` reads.
-            #[cfg(test)]
-            pub const ACCEPTED: &[&str] = &[$($($accepted,)+)*];
         }
     };
 }

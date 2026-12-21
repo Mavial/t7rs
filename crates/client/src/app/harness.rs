@@ -714,7 +714,7 @@ pub(super) const SCENES: &[Scene] = &[
     }),
     scene("15-claim-ownership", LARGE, || {
         let mut app = connected();
-        app.channel_dialog = Some(ChannelDialog::ClaimOwnership { token: rune::TextEdit::default(), focused: false });
+        app.channel_dialog = Some(ChannelDialog::ClaimOwnership { token: rune::TextEdit::default() });
         app
     }),
     scene("17-roles", TALL, || {

@@ -23,69 +23,26 @@ pub(super) struct Body {
     pub link: Option<Uri>,
     /// False when the text shows as typed, with no Markdown.
     pub rich: bool,
-    /// The code blocks, in order, with their language.
-    pub code: Vec<CodeBlock>,
-    /// What every code block's comment starts with, chosen so no text holds it.
-    marker: String,
-}
-
-/// A code block taken out of a message so it can show with a copy button.
-pub(super) struct CodeBlock {
-    pub language: String,
-    pub code: String,
 }
 
 impl Body {
     pub fn plain(text: String) -> Self {
-        Self { markdown: String::new(), text, link: None, rich: false, code: Vec::new(), marker: String::new() }
-    }
-
-    /// The code block an HTML comment in [`Body::text`] stands for.
-    pub fn code_block(&self, html: &str) -> Option<&CodeBlock> {
-        if self.marker.is_empty() {
-            return None;
-        }
-        let index = html.trim().strip_prefix(&self.marker)?.strip_suffix("-->")?.parse::<usize>().ok()?;
-        self.code.get(index)
+        Self { markdown: String::new(), text, link: None, rich: false }
     }
 
     pub fn parse(mut text: String) -> Self {
         let mut rich = false;
-        let mut code = None;
-        let mut snippets = Vec::new();
+        let mut in_code = false;
         let mut link = None;
         let mut edits = Vec::new();
         let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-        for (event, mut range) in Parser::new_ext(&text, options).into_offset_iter() {
+        for (event, range) in Parser::new_ext(&text, options).into_offset_iter() {
             match event {
-                Event::Start(Tag::CodeBlock(kind)) => {
+                Event::Start(Tag::CodeBlock(_)) => {
                     rich = true;
-                    code = Some((kind, String::new()));
+                    in_code = true;
                 }
-                Event::End(TagEnd::CodeBlock) => {
-                    let (kind, contents) = code.take().expect("paired code block events");
-                    let lang = match kind {
-                        CodeBlockKind::Fenced(info) => info.split_whitespace().next().unwrap_or("").to_owned(),
-                        CodeBlockKind::Indented => {
-                            // The parser's range begins after the four columns that introduce
-                            // indented code. Remove those too, retaining any quote/list prefix.
-                            let mut columns = 0;
-                            for c in text[..range.start].chars().rev() {
-                                match c {
-                                    ' ' => columns += 1,
-                                    '\t' => columns = 4,
-                                    _ => break,
-                                }
-                                range.start -= 1;
-                                if columns == 4 {
-                                    break;
-                                }
-                            }
-                            String::new()
-                        }
-                    };
-                    snippets.push((range, lang, contents));
-                }
+                Event::End(TagEnd::CodeBlock) => in_code = false,
                 Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
                     rich = true;
                     if link.is_none() {
@@ -95,15 +52,15 @@ impl Body {
                         edits.push(image_to_link_below_preview(range.start));
                     }
                 }
-                Event::Text(s) if code.is_none() => {
+                Event::Text(s) if !in_code => {
                     rich |= s.as_ref() != &text[range];
                     if link.is_none() {
                         link = s.split_whitespace().find_map(image_preview::link);
                     }
                 }
-                Event::Text(s) => code.as_mut().expect("inside code block").1.push_str(&s),
                 Event::SoftBreak => edits.push((range, "\\\n".to_owned())),
-                Event::Start(Tag::Paragraph) | Event::End(_) => {}
+                // Code text is the code block's, already counted as rich.
+                Event::Text(_) | Event::Start(Tag::Paragraph) | Event::End(_) => {}
                 _ => rich = true,
             }
         }
@@ -114,27 +71,12 @@ impl Body {
                 markdown.replace_range(range.clone(), replacement);
             }
         }
-        // Stand-ins retain the surrounding Markdown document, including lists, quotes and
-        // link definitions across snippets, while each block shows on its own.
-        let mut marker = String::new();
-        if !snippets.is_empty() {
-            marker.push_str("<!--t7-code");
-            while text.contains(&marker) {
-                marker.push('_');
-            }
-            for (index, (range, _, _)) in snippets.iter().enumerate() {
-                let newline = if text[range.clone()].ends_with('\n') { "\n" } else { "" };
-                edits.push((range.clone(), format!("{marker}{index}-->{newline}")));
-            }
-            edits.sort_by_key(|(range, _)| range.start);
-        }
         if rich {
             for (range, replacement) in edits.into_iter().rev() {
                 text.replace_range(range, &replacement);
             }
         }
-        let code = snippets.into_iter().map(|(_, language, code)| CodeBlock { language, code }).collect();
-        Self { text, markdown, link, rich, code, marker }
+        Self { text, markdown, link, rich }
     }
 }
 
@@ -309,14 +251,8 @@ mod tests {
             ("```\na\n```\n```\nb\n```", 2),
         ] {
             let body = Body::parse(source.into());
-            let blocks: Vec<_> = Parser::new(&body.text)
-                .filter_map(|event| match event {
-                    Event::Html(html) => Some(html),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(blocks.len(), count, "{}", body.text);
-            assert!(blocks.iter().all(|html| body.code_block(html).is_some()), "{}", body.text);
+            let blocks = Parser::new(&body.markdown).filter(|e| matches!(e, Event::Start(Tag::CodeBlock(_)))).count();
+            assert_eq!(blocks, count, "{}", body.markdown);
         }
     }
 

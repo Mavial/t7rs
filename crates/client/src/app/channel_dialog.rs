@@ -25,9 +25,9 @@ use crate::theme::{self, kit, space};
 /// The channel-related dialog on screen, if any (one at a time).
 pub(super) enum ChannelDialog {
     Form(Box<ChannelForm>),
-    Password { channel: ChannelId, name: String, password: rune::TextEdit, focused: bool },
+    Password { channel: ChannelId, name: String, password: rune::TextEdit },
     Delete { channel: ChannelId, name: String, sub_channels: Vec<String>, occupants: usize },
-    ClaimOwnership { token: rune::TextEdit, focused: bool },
+    ClaimOwnership { token: rune::TextEdit },
 }
 
 impl ChannelDialog {
@@ -58,7 +58,6 @@ pub(super) struct ChannelForm {
     pub(super) protected: bool,
     pub(super) password: rune::TextEdit,
     pub(super) temporary: bool,
-    pub(super) focused: bool,
     pub(super) overrides: Vec<Override>,
     pub(super) permissions_role: RoleId,
     /// The size limit's field while it's being typed in; `limit` holds the number.
@@ -153,8 +152,7 @@ impl App {
         }
         if ch.has_password && !view.may_in(channel, Perm::Bypass) {
             let name = ch.name.clone();
-            self.channel_dialog =
-                Some(ChannelDialog::Password { channel, name, password: rune::TextEdit::default(), focused: false });
+            self.channel_dialog = Some(ChannelDialog::Password { channel, name, password: rune::TextEdit::default() });
         } else {
             self.net.send(C2S::JoinChannel { channel, password: None });
         }
@@ -177,7 +175,6 @@ impl App {
             protected: false,
             password: rune::TextEdit::default(),
             temporary: !permanent || parent_temporary,
-            focused: false,
             overrides: Vec::new(),
             permissions_role: RoleId::EVERYONE,
             limit_field: NumberFieldState::empty(),
@@ -202,7 +199,6 @@ impl App {
             protected: ch.has_password,
             password: rune::TextEdit::default(),
             temporary: ch.temporary,
-            focused: false,
             overrides: ch.overrides.clone(),
             permissions_role: RoleId::EVERYONE,
             limit_field: NumberFieldState::empty(),
@@ -211,7 +207,7 @@ impl App {
     }
 
     pub(super) fn open_claim_ownership(&mut self) {
-        self.channel_dialog = Some(ChannelDialog::ClaimOwnership { token: rune::TextEdit::default(), focused: false });
+        self.channel_dialog = Some(ChannelDialog::ClaimOwnership { token: rune::TextEdit::default() });
     }
 
     pub(super) fn open_delete_channel(&mut self, channel: ChannelId) {
@@ -242,14 +238,6 @@ impl App {
             self.channel_dialog = None;
         }
         gone
-    }
-
-    /// What the channel form offers, if it is open.
-    pub(super) fn channel_form_context(&self) -> Option<FormContext> {
-        match &self.channel_dialog {
-            Some(ChannelDialog::Form(form)) => Some(FormContext::new(self.view.as_ref(), form)),
-            _ => None,
-        }
     }
 
     /// Does what the dialog's main button says, then closes it. A dialog with
@@ -845,7 +833,6 @@ mod tests {
             protected: false,
             password: rune::TextEdit::default(),
             temporary: false,
-            focused: false,
             overrides: saved.to_vec(),
             permissions_role: RoleId::EVERYONE,
             limit_field: NumberFieldState::empty(),

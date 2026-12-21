@@ -203,11 +203,6 @@ impl Files {
         self.detail = Some(file);
     }
 
-    #[cfg(test)]
-    pub(super) fn linked_preview_ready(&self, url: &Uri) -> bool {
-        matches!(self.previews.get(&PreviewKey::Link(url.clone())), Some((_, Preview::Ready(_))))
-    }
-
     pub fn can_post(&self) -> bool {
         self.can_post_here && self.limit.is_some()
     }
