@@ -3,22 +3,42 @@
 //! the box you type in.
 
 use chrono::{NaiveDate, NaiveDateTime, TimeDelta};
-use rune::{El, col, el};
-use t7_proto::files::ChannelFile;
+use rune::{
+    ClipboardContent, El, Key, KeyEvent, Mods, PointerPress, ScrollSpec, TextStyle, Transition, Tx, col, el, row, text,
+};
+use rune_kit::{ControlSize, IconButton, IconButtonVariant, TextArea, context_menu};
+use t7_proto::files::{ChannelFile, FileId};
 use t7_proto::model::ServerView;
-use t7_proto::{C2S, ClientId, Edited, Identity, MessageId, TextTarget};
+use t7_proto::{C2S, ChannelKind, ClientId, Edited, Identity, MessageId, TextTarget};
 
-use super::files::Files;
-use super::markdown::Body;
-use super::posts::{Picked, Post, Rights};
+use super::files::{self, Files};
+use super::markdown::{self, Body};
+use super::posts::{self, EditKeys, Picked, Post, Rights};
 use super::root::Ui;
+use super::shortcuts::{COMPOSER, SEND_BUTTON};
+use super::sidebar::HEADER_H;
 use super::widgets;
 use super::{App, Conn};
-use crate::theme::space;
+use crate::bindings::{Action, Binding};
+use crate::icons::Icon;
+use crate::theme::{self, RADIUS, kit, space};
 
 pub(super) const MAX_LINES: usize = 1000;
 const GROUP_GAP: TimeDelta = TimeDelta::minutes(5);
+/// Where a message's text starts, right of its sender's picture.
 const TEXT_X: f32 = 44.0;
+/// The chat's margin on either side.
+const PAD_X: f32 = 20.0;
+/// A sender's name, and the open tab's in the header.
+const NAME: TextStyle = TextStyle::new(14.0, 500.0).lh(19.0);
+/// Tab labels and the header's aside.
+const ASIDE: TextStyle = TextStyle::new(12.5, 400.0).lh(16.0);
+/// Joins, leaves and errors in the chat.
+const NOTE: TextStyle = TextStyle::new(12.5, 400.0).lh(17.0);
+/// Times, days and "edited".
+const STAMP: TextStyle = TextStyle::new(11.0, 400.0).lh(14.0);
+/// A message sealed for someone else.
+const UNREADABLE: TextStyle = TextStyle::new(13.0, 400.0).lh(18.0);
 
 pub(super) enum LineKind {
     System,
@@ -200,9 +220,14 @@ fn day_label(day: NaiveDate, today: NaiveDate) -> String {
 impl App {
     pub(super) fn open_private(&mut self, id: ClientId) {
         let idx = self.private_tab(id);
-        self.active_tab = idx;
-        self.tabs[idx].unread = 0;
-        self.focus_input = true;
+        self.open_tab(idx);
+    }
+
+    /// Shows tab `i`, with the keys in its message box.
+    fn open_tab(&mut self, i: usize) {
+        self.active_tab = i;
+        self.tabs[i].unread = 0;
+        self.input.focused = true;
     }
 
     pub(super) fn send_chat(&mut self) {
@@ -299,23 +324,498 @@ fn whereabouts(view: &ServerView, id: ClientId) -> String {
     parts.join(" · ")
 }
 
-/// The tabs over the chat, or the library's title. U2 stub; S2 draws it.
-pub(super) fn pane_header(_app: &App, _ui: &mut Ui) -> El {
-    el().grow(1.0).padding(space::MD).child(widgets::stub("Chat tabs (S2)"))
+/// The tabs over the chat, or the library's title.
+pub(super) fn pane_header(app: &App, ui: &mut Ui) -> El {
+    let c = &kit().c;
+    // The header's hairline runs on under the file tools beside it.
+    let rule = el().pin(Some(-PAD_X), None, Some(-10_000.0), Some(0.0)).h(1.0).fill(c.border_base);
+    let header = row().key("pane-header").grow(1.0).min_w(0.0).h(HEADER_H).pl(PAD_X).gap(space::LG).items_center();
+    if app.files.library_open {
+        return header.child(widgets::heading("All files")).child(rule);
+    }
+    header.child(title(app, ui)).child(tabs(app, ui)).child(rule)
 }
 
-/// The messages of the open tab. U2 stub; S2 draws it.
-pub(super) fn chat_log(_app: &App, _ui: &mut Ui) -> El {
-    col().grow(1.0).min_h(0.0).padding(space::MD).child(widgets::stub("Chat log (S2)"))
+/// Where the open tab is: the channel and its topic, or the person and where they are.
+fn title(app: &App, ui: &Ui) -> El {
+    let c = &kit().c;
+    let place = row().key("pane-title").grow(1.0).min_w(0.0).gap(space::MD).items_center().clip_x();
+    let Some(view) = app.shown_view() else { return place };
+    let tab = &app.tabs[app.active_tab];
+    let (lead, name, aside) = match tab.kind {
+        TabKind::Private(id) => (widgets::avatar(&tab.title, 22.0), tab.title.clone(), whereabouts(view, id)),
+        TabKind::Server | TabKind::Channel => {
+            let channel = view.my_channel().and_then(|id| view.channels.get(&id));
+            let lobby = channel.is_some_and(|ch| ch.kind == ChannelKind::Lobby);
+            let icon = if lobby { Icon::SpeakerPlus } else { Icon::Speaker };
+            let topic = channel.map_or_else(String::new, |ch| ch.topic.clone());
+            (widgets::icon(icon, 16.0, c.text_accent), app.tabs[1].title.clone(), topic)
+        }
+    };
+    // The aside gives way first and leaves once too little of it would show; the name
+    // truncates only after that. Room is read from the last frame's layout.
+    let room = match (ui.cx.layout("pane-title"), ui.cx.layout("pane-title-name")) {
+        (Some([_, _, title, _]), Some([_, _, name, _])) => title - name - 16.0 - 2.0 * space::MD,
+        _ => f32::INFINITY,
+    };
+    let name = text(name).font(NAME).color(c.text_base).truncate().shrink_by(0.01).min_w(0.0);
+    let place = place.child(lead).child(name.key("pane-title-name"));
+    match aside {
+        aside if aside.is_empty() => place,
+        // Hidden for room, it still shows on hover.
+        aside if room < 48.0 => place.help(aside),
+        aside => place.child(text(aside).font(ASIDE).color(c.text_faint).truncate().shrink().min_w(0.0).ml(space::XXS)),
+    }
 }
 
-/// Where messages are written. U2 stub; S2 draws it.
-pub(super) fn composer(_app: &App, _ui: &mut Ui) -> El {
-    el().w_full().padding(space::MD).child(widgets::stub("Composer (S2)"))
+/// The chat tabs: the server, your channel, and each private chat.
+fn tabs(app: &App, ui: &mut Ui) -> El {
+    let strip = row().key("chat-tabs").gap(space::XXS).items_center().pr(space::LG);
+    // Each tab enters and leaves inside a box keyed by whom it's for, so
+    // closing one never animates its neighbour, whose `tab-{i}` shifts down.
+    let tabs = app.tabs.iter().enumerate().map(|(i, tab)| {
+        let whom = match tab.kind {
+            TabKind::Server => "server".to_owned(),
+            TabKind::Channel => "channel".to_owned(),
+            TabKind::Private(id) => format!("private-{id}"),
+        };
+        row()
+            .key(format!("chat-tab-{whom}"))
+            .transition(Transition::scale(0.9).combined(Transition::opacity()))
+            .child(tab_button(app, ui, i, tab))
+    });
+    row().key("chat-tabs-scroll").shrink().min_w(0.0).scroll_x().child(strip.children(tabs))
+}
+
+fn tab_button(app: &App, ui: &mut Ui, i: usize, tab: &Tab) -> El {
+    let c = &kit().c;
+    let active = i == app.active_tab;
+    let private = matches!(tab.kind, TabKind::Private(_));
+    let label = text(tab.label()).font(ASIDE).color(if active { c.text_base } else { c.text_muted });
+    let unread = (tab.unread > 0 && !active).then(|| unread_pill(tab.unread));
+    let close = (private && active).then(|| {
+        widgets::icon_button(Icon::Cross, "Close")
+            .side(18.0)
+            .on_press(move |app: &mut App| app.close_tab(i))
+            .build(kit())
+            .key(format!("tab-{i}-close"))
+    });
+    let fill = if active { c.layer_03 } else { c.layer_03.alpha(0.0) };
+    let button = row()
+        .key(format!("tab-{i}"))
+        .h(28.0)
+        .pl(10.0)
+        .pr(if close.is_some() { space::XS } else { 10.0 })
+        .gap(space::SM)
+        .items_center()
+        .radius(RADIUS)
+        .fill(fill)
+        .hover_fill(if active { c.layer_03 } else { c.layer_02 })
+        .role("tab")
+        .label(tab.label())
+        .on_press(move |app: &mut App| app.open_tab(i))
+        .child(label)
+        .children(unread)
+        .children(close);
+    if !private {
+        return button;
+    }
+    let button = button.on_middle_press(move |app: &mut App| app.close_tab(i)).on_secondary_press(
+        move |app: &mut App, press: PointerPress, _tx: &mut Tx| app.open_menu(format!("menu-tab-{i}"), Some(press)),
+    );
+    let key = format!("menu-tab-{i}");
+    let at = app.menu(&key).map(|menu| menu.at);
+    context_menu(key, button, at.flatten())
+        .item(widgets::menu_item("Close", Some(Icon::Cross)).key(format!("menu-tab-{i}-close")).on_select(
+            move |app: &mut App| {
+                app.close_menu();
+                app.close_tab(i);
+            },
+        ))
+        .on_close(|app: &mut App| app.close_menu())
+        .build(kit(), ui.layer)
+}
+
+/// How many messages wait in a tab, as a small accent pill.
+fn unread_pill(count: u32) -> El {
+    let label = if count > 99 { "99+".to_owned() } else { count.to_string() };
+    row()
+        .h(15.0)
+        .min_w(15.0)
+        .px(4.0)
+        .radius(7.5)
+        .fill(kit().c.bg_accent)
+        .center()
+        .child(text(label).font(TextStyle::new(10.5, 600.0).lh(12.0)).color(theme::on_accent()))
+}
+
+/// The messages of the open tab.
+pub(super) fn chat_log(app: &App, ui: &mut Ui) -> El {
+    let tab = &app.tabs[app.active_tab];
+    let log = col().key("chat-log").grow(1.0).min_h(0.0).w_full();
+    let spoken = tab.lines.iter().any(|line| matches!(line.kind, LineKind::Msg { .. } | LineKind::File(_)));
+    if tab.kind != TabKind::Server && !spoken && tab.backlog == Backlog::Complete {
+        return log.child(empty_chat(tab));
+    }
+    let today = chrono::Local::now().date_naive();
+    let bindings = &app.settings.bindings;
+    let key = |action| bindings.get(action, None).map(Binding::label);
+    let keys = EditKeys { save: key(Action::SendChat), cancel: key(Action::DismissDialog) };
+    let mut rows = col()
+        .key(format!("chat-{}", tab_key(tab.kind)))
+        .w_full()
+        .px(PAD_X)
+        .pt(space::MD)
+        .pb(space::LG)
+        .mount_whole()
+        .children(earlier(tab.backlog));
+    for entry in entries(&tab.lines) {
+        rows = rows.child(match entry {
+            Entry::Day(day) => day_separator(day_label(day, today)),
+            Entry::Said { name, lines } => said(app, ui, name, lines, &keys),
+            Entry::Note(line) => note(line),
+        });
+    }
+    // Older messages came in above: keep the one that was first in view.
+    if let Some(anchor) = tab.anchor.filter(|_| tab.backlog != Backlog::Loading) {
+        let anchor_key = widgets::key::message(anchor);
+        rows = rows.child(el().key(format!("chat-anchor-{anchor}")).on_mount(move |app: &mut App, tx: &mut Tx| {
+            tx.scroll_into_view(anchor_key.clone());
+            for tab in &mut app.tabs {
+                tab.anchor = None;
+            }
+        }));
+    }
+    log.child(col().key("chat-scroll").grow(1.0).min_h(0.0).w_full().scroll(ScrollSpec::stick_bottom()).child(rows))
+}
+
+fn tab_key(kind: TabKind) -> String {
+    match kind {
+        TabKind::Server => "server".to_owned(),
+        TabKind::Channel => "channel".to_owned(),
+        TabKind::Private(id) => format!("private-{id}"),
+    }
+}
+
+/// A tab nobody has written in yet.
+fn empty_chat(tab: &Tab) -> El {
+    let c = &kit().c;
+    let (title, note) = match tab.kind {
+        TabKind::Private(_) => (
+            format!("No messages with {} yet.", tab.title),
+            "Messages here are sealed before they leave your computer.",
+        ),
+        _ => (format!("No messages in #{} yet.", tab.title), "Messages here are seen by everyone in the channel."),
+    };
+    col()
+        .key(format!("chat-empty-{}", tab_key(tab.kind)))
+        .grow(1.0)
+        .w_full()
+        .center()
+        .gap(space::SM)
+        .padding(space::XXL)
+        .child(widgets::icon(Icon::Chat, 28.0, c.icon_faint).mb(space::XS))
+        .child(text(title).font(NAME).color(c.text_muted))
+        .child(text(note.to_owned()).font(ASIDE).color(c.text_faint))
+        .transition(Transition::offset(0.0, 6.0).combined(Transition::opacity()))
+}
+
+/// A way to older messages above the chat, if the server has any.
+fn earlier(backlog: Backlog) -> Option<El> {
+    if backlog == Backlog::Complete {
+        return None;
+    }
+    let loading = backlog == Backlog::Loading;
+    let label = if loading { "Loading earlier messages…" } else { "Load earlier messages" };
+    let button = widgets::secondary(label)
+        .control_size(ControlSize::Small)
+        .disabled(loading)
+        .on_press(|app: &mut App| app.load_history(app.active_tab, true))
+        .build(kit())
+        .key("chat-earlier");
+    Some(row().w_full().justify_center().pt(space::XS).pb(space::MD).child(button))
+}
+
+fn day_separator(label: String) -> El {
+    let c = &kit().c;
+    let rule = || el().grow(1.0).h(1.0).fill(c.border_base);
+    row()
+        .key(format!("day-{label}"))
+        .w_full()
+        .h(30.0)
+        .gap(10.0)
+        .items_center()
+        .child(rule())
+        .child(text(label).font(STAMP).color(c.text_faint))
+        .child(rule())
+}
+
+/// A system line or an error, with its time.
+fn note(line: &Line) -> El {
+    let color = if matches!(line.kind, LineKind::Error) { theme::red() } else { kit().c.text_faint };
+    row()
+        .w_full()
+        .pl(TEXT_X)
+        .py(space::XXS)
+        .child(
+            text(format!("{} · {}", line.body.text, line.time))
+                .font(NOTE)
+                .color(color)
+                .wrap()
+                .selectable(true)
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .transition(arrival())
+}
+
+/// How a message, a note or a run of them comes into the chat.
+fn arrival() -> Transition {
+    Transition::asymmetric(Transition::offset(0.0, 8.0).combined(Transition::opacity()), Transition::opacity())
+}
+
+/// One person's run of messages: their picture and name, then each message.
+fn said(app: &App, ui: &mut Ui, name: &str, lines: &[Line], keys: &EditKeys) -> El {
+    let group = col().w_full().pt(space::XS).pb(space::XS);
+    let first = lines.first().map(line_key);
+    let group = group.key(format!("said-{}", first.unwrap_or_default()));
+    let rows = lines.iter().enumerate().map(|(i, line)| {
+        let header = (i == 0).then(|| said_header(name, &line.time));
+        message_row(app, ui, line, header, keys)
+    });
+    group.children(rows).transition(arrival())
+}
+
+/// The sender's picture, name and the time of their first message.
+fn said_header(name: &str, time: &str) -> (El, El) {
+    let avatar = widgets::avatar(name, 32.0);
+    let header = row()
+        .gap(space::MD)
+        .items_baseline()
+        .child(text(name.to_owned()).font(NAME).color(theme::avatar_color(name)))
+        .child(text(time.to_owned()).font(STAMP).color(kit().c.text_faint));
+    (avatar, header)
+}
+
+/// The key a line shows under: its message's, its file's, or its place.
+fn line_key(line: &Line) -> String {
+    match &line.kind {
+        LineKind::Msg { post, .. } => widgets::key::message(post.id),
+        LineKind::File(file) => widgets::key::file(file),
+        LineKind::System | LineKind::Error => format!("line-{}", line.at.and_utc().timestamp_micros()),
+    }
+}
+
+/// One message (or file) in a run, with its header when it starts the run,
+/// and what you may do to it on hover and on a right click.
+fn message_row(app: &App, ui: &mut Ui, line: &Line, header: Option<(El, El)>, keys: &EditKeys) -> El {
+    let c = &kit().c;
+    let key = line_key(line);
+    let (avatar, header) = header.unzip();
+    let lead = row().w(TEXT_X).child(avatar.unwrap_or_else(el));
+    // A file's details dialog edits it there, not in the chat.
+    let in_detail = app.files.editing_detail(app.editing.as_ref());
+    let editing = app.editing.as_ref().filter(|e| !in_detail && e.target.shown_by(line));
+    let content = match editing {
+        Some(editing) => {
+            let attachment = match &line.kind {
+                LineKind::File(file) => Some(files::attachment(app, ui, file).mt(10.0)),
+                _ => None,
+            };
+            col().w_full().child(posts::editor(editing, keys)).children(attachment)
+        }
+        None => line_content(app, ui, line),
+    };
+    let body = col().grow(1.0).min_w(0.0).gap(space::XXS).children(header).child(content);
+    // The band a hovered message lights reaches a little past the text on either side.
+    let face = row().key(key.clone()).grow(1.0).mx(-space::MD).px(space::MD).py(1.0).radius(RADIUS).items_start();
+    let changeable =
+        if editing.is_some() { None } else { app.view.as_ref().and_then(|view| line.changeable(view, &app.files)) };
+    let Some((rights, picked)) = changeable else {
+        return face.child(lead).child(body);
+    };
+    let target = Target::of(picked);
+    let menu_key = format!("menu-{key}");
+    let at = app.menu(&menu_key).map(|menu| menu.at);
+    let lit = at.is_some();
+    let face = face
+        .fill(if lit { c.layer_01 } else { c.layer_01.alpha(0.0) })
+        .hover_fill(c.layer_01)
+        .hover_group()
+        .child(lead)
+        .child(body)
+        .child(posts::toolbar(&key, rights, picked, target, lit))
+        .on_secondary_press({
+            let menu_key = menu_key.clone();
+            move |app: &mut App, press: PointerPress, _tx: &mut Tx| app.open_menu(menu_key.clone(), Some(press))
+        });
+    posts::post_menu(menu_key, face, at.flatten(), rights, picked, target).build(kit(), ui.layer)
+}
+
+/// What a line says: its text, an unreadable message, or a file.
+fn line_content(app: &App, ui: &mut Ui, line: &Line) -> El {
+    let edited = line.edited.as_deref();
+    match &line.kind {
+        LineKind::File(file) => {
+            if !app.files.reads(file.channel) {
+                return col();
+            }
+            let caption = (!line.body.text.is_empty()).then(|| markdown::show(&line.body, edited));
+            let note = edited.filter(|_| line.body.text.is_empty()).map(edited_note);
+            col().w_full().gap(space::XS).children(caption).child(files::attachment(app, ui, file)).children(note)
+        }
+        LineKind::Msg { post, .. } if post.text.is_none() => unreadable(&line.body.text),
+        _ => {
+            let preview = line.body.link.as_ref().map(|url| files::linked_image(app, ui, url));
+            col().w_full().gap(space::XS).child(markdown::show(&line.body, edited)).children(preview)
+        }
+    }
+}
+
+/// "edited", small and faint, after a message.
+pub(super) fn edited_note(edited: &str) -> El {
+    text(edited.to_owned()).font(STAMP).color(kit().c.text_faint)
+}
+
+/// A message sealed for an identity other than this one.
+fn unreadable(said: &str) -> El {
+    let c = &kit().c;
+    row()
+        .w_full()
+        .gap(space::SM)
+        .items_start()
+        .child(widgets::icon(Icon::Lock, 12.0, c.icon_faint).mt(3.0))
+        .child(text(said.to_owned()).font(UNREADABLE).color(c.text_faint).wrap().grow(1.0).min_w(0.0))
+}
+
+/// Where messages are written.
+pub(super) fn composer(app: &App, ui: &mut Ui) -> El {
+    let c = &kit().c;
+    let area = col().key("composer-area").w_full().pl(PAD_X).pr(PAD_X).pt(space::XS).pb(space::XL).gap(space::SM);
+    if !matches!(app.conn, Conn::Connected { .. }) {
+        let offline = row()
+            .key("composer-offline")
+            .w_full()
+            .h(42.0)
+            .px(space::LG)
+            .items_center()
+            .radius(8.0)
+            .border(1.0, c.border_base)
+            .child(text("You're not connected").font(theme::text().body).color(c.text_faint));
+        return area.child(offline);
+    }
+    let tab = &app.tabs[app.active_tab];
+    let bindings = &app.settings.bindings;
+    let upload_limit = app.files.limit.filter(|_| tab.kind == TabKind::Channel);
+    let attaches = upload_limit.is_some();
+    let caret = app.input.text.get(..app.input.focus).map_or(usize::MAX, |before| before.chars().count());
+    let writing_code = markdown::in_fenced_code(&app.input.text, caret);
+    let count = app.input.text.chars().count();
+    let ready = (!app.input.text.trim().is_empty() || attaches && app.files.has_staged())
+        && !(attaches && app.files.preparing_image())
+        && count <= t7_proto::MAX_TEXT_LEN;
+    let hint = match tab.kind {
+        TabKind::Server => "Message everyone on the server".to_owned(),
+        TabKind::Channel => format!("Message #{}", tab.title),
+        TabKind::Private(_) => format!("Message {}", tab.title),
+    };
+    let send_action = if writing_code { Action::SendCode } else { Action::SendChat };
+    let send = IconButton::from_el_with(|ink| widgets::icon(Icon::ArrowUp, 14.0, ink))
+        .variant(IconButtonVariant::Submit)
+        .label("Send")
+        .help(bindings.hint(send_action, "Send"))
+        .side(28.0)
+        .disabled(!ready)
+        .on_press(|app: &mut App| {
+            app.send_chat();
+            app.input.focused = true;
+        })
+        .build(kit())
+        .radius(14.0)
+        .key(SEND_BUTTON);
+    // The box, text and its 8-point padding, stops growing at 38% of the pane, 240 at most.
+    let cap = ui.cx.layout("main-pane").map_or(240.0, |[_, _, _, h]| (h * 0.38).clamp(68.0, 240.0)) - 16.0;
+    let field = TextArea::new(&app.input)
+        .plain()
+        .width(None)
+        .auto_grow(1, 64)
+        .max_height(cap)
+        .indent_with_tab(false)
+        .label(hint.clone())
+        .placeholder(hint)
+        .on_edit(|app: &mut App| &mut app.input)
+        .on_key_preview(|app: &mut App, event: &KeyEvent, _tx: &mut Tx| {
+            let up = event.key == Key::Up && event.mods == Mods::default();
+            up && app.input.text.is_empty() && app.edit_last_message()
+        })
+        .on_input_paste(|app: &mut App, content: &ClipboardContent, _tx: &mut Tx| app.platform_paste(content, false))
+        .trailing(send)
+        .build(kit())
+        // One line sits level with the send button; taller drafts fill the box and the
+        // button stays at the bottom (rune-kit keys it `self_end`).
+        .items_center()
+        .grow(1.0)
+        .min_w(0.0)
+        .key(COMPOSER);
+    let attach = upload_limit.map(|limit| {
+        let tip = match bindings.get(Action::ChatPaste, None) {
+            Some(binding) => format!("Attach files · Paste an image ({})", binding.label()),
+            None => "Attach files".to_owned(),
+        };
+        widgets::icon_button(Icon::Plus, "Attach files")
+            .help(format!("{tip} · {} per file", files::size_label(limit)))
+            .side(28.0)
+            .disabled(!app.files.can_post())
+            .on_press(|app: &mut App, tx: &mut Tx| app.files.pick(tx))
+            .build(kit())
+            .key("chat-attach")
+            .self_end()
+            .mb(space::SM)
+    });
+    let staged = attaches.then(|| files::staged(app, ui)).flatten();
+    let focus = app.focus_input.then(|| {
+        el().key("composer-focus").on_mount(|app: &mut App, _tx: &mut Tx| {
+            app.focus_input = false;
+            app.input.focused = true;
+        })
+    });
+    let border = if writing_code { c.border_strong } else { c.border_base };
+    let field_box = col()
+        .key("composer-box")
+        .w_full()
+        .radius(8.0)
+        .fill(c.layer_01)
+        .border(1.0, border)
+        .pl(space::XS)
+        .pr(space::XS)
+        .children(staged)
+        .child(row().w_full().items_end().children(attach).child(field))
+        .children(focus);
+    let over = (count > t7_proto::MAX_TEXT_LEN).then(|| {
+        text(format!("{count} / {} characters", t7_proto::MAX_TEXT_LEN)).font(theme::text().small).color(theme::red())
+    });
+    area.child(field_box).children(over)
+}
+
+/// A post a toolbar or menu acts on, found again when it is pressed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Target {
+    Message(MessageId),
+    File(FileId),
+}
+
+impl Target {
+    fn of(picked: Picked<'_>) -> Self {
+        match picked {
+            Picked::Message(post) => Self::Message(post.id),
+            Picked::File(file) => Self::File(file.attachment.key.id),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::harness;
     use super::*;
 
     fn at(day: u32, hour: u32, minute: u32) -> NaiveDateTime {
@@ -397,5 +897,101 @@ mod tests {
         assert_eq!(day_label(today, today), "Today");
         assert_eq!(day_label(today.pred_opt().unwrap(), today), "Yesterday");
         assert_eq!(day_label(NaiveDate::from_ymd_opt(2026, 11, 20).unwrap(), today), "Friday, 20 November");
+    }
+
+    /// Where the element keyed `key` sits: x, y, width and height.
+    fn rect(rt: &harness::Rt, key: &str) -> [f32; 4] {
+        let shown = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting);
+        shown.unwrap_or_else(|| panic!("no element keyed {key} on screen")).rect
+    }
+
+    #[test]
+    fn composer_centers_single_line_text_with_send_button() {
+        for scale in [1.0, 1.5] {
+            for draft in ["", "hello"] {
+                let mut app = harness::connected();
+                app.files.limit = Some(1_000_000);
+                app.input = rune::TextEdit::new(draft.to_owned());
+                app.input.focused = true;
+                let mut rt = crate::shell::app(app).headless_runtime(harness::LARGE, rune::Env::new(true, scale));
+                rt.frame(0.0);
+                harness::settle(&mut rt);
+                // The line the draft, or the hint while it's empty, is written on.
+                let elements = rt.elements();
+                let line = elements.iter().find(|e| e.path.contains(COMPOSER) && e.role == "textbox" && e.focused);
+                let [_, y, _, h] = line.expect("the composer's text line").rect;
+                let [_, send_y, _, send_h] = rect(&rt, SEND_BUTTON);
+                let offset = (y + h / 2.0) - (send_y + send_h / 2.0);
+                assert!(offset.abs() <= 1.0, "{draft:?} at {scale}x: vertical offset {offset}");
+            }
+        }
+    }
+
+    #[test]
+    fn composer_grows_to_fit_wrapped_and_fenced_drafts() {
+        for size in [harness::SMALL, harness::LARGE] {
+            let mut rt = harness::runtime(harness::connected(), size);
+            let mut height = |draft: &str| {
+                let draft = draft.to_owned();
+                rt.update(move |app: &mut App, _tx: &mut Tx| app.input = rune::TextEdit::new(draft));
+                harness::settle(&mut rt);
+                rect(&rt, COMPOSER)[3]
+            };
+            let empty = height("");
+            let medium = height("```python\nfor i in range(10):\n    print(i)\n    print(i + 1)\n");
+            let wrapped = height(&"a longer line of text ".repeat(16));
+            let tall = height(&format!("```python\n{}", "    print(i)\n".repeat(60)));
+            let taller = height(&format!("```python\n{}", "    print(i)\n".repeat(100)));
+            assert!(medium > empty + 20.0 && wrapped > empty + 10.0, "{size:?}: {empty} {medium} {wrapped}");
+            assert!(
+                tall > medium && tall <= 242.0 && (tall - taller).abs() < 1.0,
+                "{size:?}: {medium} {tall} {taller}"
+            );
+            assert!((height("") - empty).abs() < 1.0);
+        }
+    }
+
+    #[test]
+    fn a_closing_tab_shrinks_away_unless_motion_is_reduced() {
+        for reduced in [false, true] {
+            let mut rt = harness::runtime(harness::connected(), harness::LARGE);
+            rt.set_system_reduced_motion(reduced);
+            harness::settle(&mut rt);
+            harness::click(&mut rt, "tab-2");
+            harness::settle(&mut rt);
+            harness::click(&mut rt, "tab-2-close");
+            assert_eq!(rt.state.tabs.len(), 2, "the private chat closed");
+            let leaving = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("tab-2") && e.exiting);
+            let scale = leaving.expect("the tab leaves, not vanishes").scale;
+            assert_eq!(scale < 0.999, !reduced, "reduced motion {reduced}: scale {scale}");
+        }
+    }
+
+    #[test]
+    fn typing_reaches_the_message_box_and_the_editor_without_a_click() {
+        use rune::{Key, Mods};
+        let mut app = harness::connected();
+        // As joining a server asks.
+        app.focus_input = true;
+        let mut rt = harness::runtime(app, harness::LARGE);
+        harness::settle(&mut rt);
+        harness::type_text(&mut rt, "hi");
+        assert_eq!(rt.state.input.text, "hi", "the message box has the keys on joining");
+        harness::click(&mut rt, "tab-0");
+        harness::type_text(&mut rt, " all");
+        assert_eq!(rt.state.input.text, "hi all", "and after choosing a tab");
+        harness::press(&mut rt, Key::Enter, Mods::NONE);
+        assert_eq!(rt.state.input.text, "", "sent");
+        harness::type_text(&mut rt, "again");
+        assert_eq!(rt.state.input.text, "again", "and after sending");
+
+        harness::click(&mut rt, "tab-1");
+        harness::press(&mut rt, Key::Backspace, Mods::CMD);
+        harness::settle(&mut rt);
+        harness::press(&mut rt, Key::Up, Mods::NONE);
+        harness::settle(&mut rt);
+        harness::type_text(&mut rt, "!");
+        let text = rt.state.editing.as_ref().map(|e| e.text.text.as_str());
+        assert_eq!(text, Some("two minutes, grabbing a drink!"), "the editor has the keys once it opens");
     }
 }

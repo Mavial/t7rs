@@ -4,14 +4,22 @@
 use htmd::element_handler::{HandlerResult, Handlers};
 use markup5ever_rcdom::{Node, NodeData};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use rune::{El, Tx, col, el, text};
+use rune_kit::{CopyButton, Markdown};
 use ureq::http::Uri;
 
+use super::App;
+use super::chat::edited_note;
 use crate::image_preview;
+use crate::theme::{self, kit};
 
 /// A message body ready to show.
 pub(super) struct Body {
     /// Markdown, with each code block swapped for an HTML comment naming it.
     pub text: String,
+    /// The Markdown drawn: chat line breaks kept and images as links below
+    /// their preview, code blocks in place.
+    pub markdown: String,
     pub link: Option<Uri>,
     /// False when the text shows as typed, with no Markdown.
     pub rich: bool,
@@ -29,7 +37,7 @@ pub(super) struct CodeBlock {
 
 impl Body {
     pub fn plain(text: String) -> Self {
-        Self { text, link: None, rich: false, code: Vec::new(), marker: String::new() }
+        Self { markdown: String::new(), text, link: None, rich: false, code: Vec::new(), marker: String::new() }
     }
 
     /// The code block an HTML comment in [`Body::text`] stands for.
@@ -99,6 +107,13 @@ impl Body {
                 _ => rich = true,
             }
         }
+        let mut markdown = String::new();
+        if rich {
+            markdown.clone_from(&text);
+            for (range, replacement) in edits.iter().rev() {
+                markdown.replace_range(range.clone(), replacement);
+            }
+        }
         // Stand-ins retain the surrounding Markdown document, including lists, quotes and
         // link definitions across snippets, while each block shows on its own.
         let mut marker = String::new();
@@ -119,8 +134,41 @@ impl Body {
             }
         }
         let code = snippets.into_iter().map(|(_, language, code)| CodeBlock { language, code }).collect();
-        Self { text, link, rich, code, marker }
+        Self { text, markdown, link, rich, code, marker }
     }
+}
+
+/// Draws a message body: its Markdown when it has any, else the text as
+/// typed. `edited` follows the text's last line in small type, or sits under
+/// it when it doesn't fit or the body has Markdown.
+pub(super) fn show(body: &Body, edited: Option<&str>) -> El {
+    const GAP: f32 = 6.0;
+    if !body.rich {
+        let said = text(body.text.clone()).font(theme::text().body).color(kit().c.text_base).wrap().selectable(true);
+        let said = match edited {
+            Some(edited) => said.trailing_on_last_line(GAP, edited_note(edited)),
+            None => said,
+        };
+        // As wide as its text, so "edited" follows the words rather than the column's edge.
+        return col().w_full().items_start().child(said);
+    }
+    let markdown = Markdown::new(body.markdown.clone())
+        .selectable(true)
+        .code_frame(|card: El, frame: &rune_kit::markdown::CodeFrame<'_>| {
+            let mut code = frame.source.to_owned();
+            if !code.ends_with('\n') {
+                code.push('\n');
+            }
+            let copy = CopyButton::new(code).label("Copy code").copied_label("Copied").help("Copy code").build(kit());
+            el().w_full().child(card).child(el().pin(None, Some(4.0), Some(4.0), None).child(copy))
+        })
+        .on_link_tx(|_app: &mut App, url: &str, tx: &mut Tx| {
+            if let Err(error) = tx.open_url(url) {
+                tracing::warn!("opening {url}: {error}");
+            }
+        });
+    // Paragraphs span the column, so "edited" goes under the last block, as it always did.
+    col().w_full().child(markdown.build(kit()).w_full()).children(edited.map(edited_note))
 }
 
 pub(super) fn in_fenced_code(draft: &str, cursor: usize) -> bool {

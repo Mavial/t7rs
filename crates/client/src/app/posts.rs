@@ -1,15 +1,20 @@
 //! Changing what was posted: editing chat messages and files in place, and
 //! deleting them after a confirmation that shows what goes.
 
-use t7_proto::files::{ChannelFile, Command, FileId, valid_name};
+use rune::{El, PointerPress, TextStyle, Transition, Tx, col, el, row, text};
+use rune_kit::{IconButtonVariant, Menu, TextArea, TextInput, context_menu};
+use t7_proto::files::{ChannelFile, Command, FileId, NAME_BYTES, valid_name};
 use t7_proto::model::ServerView;
 use t7_proto::perms::{Perm, Scope};
 use t7_proto::{C2S, Chat, Content, Identity, MessageId};
 
 use super::App;
-use super::chat::{Line, LineKind};
+use super::chat::{Line, LineKind, Target};
 use super::root::{DialogKind, Ui};
+use super::shortcuts::{EDITOR, EDITOR_NAME};
 use super::widgets;
+use crate::icons::Icon;
+use crate::theme::{self, kit, space};
 
 /// A message the server keeps.
 #[derive(Clone, Debug)]
@@ -128,7 +133,7 @@ pub(super) struct Editing {
     pub(super) text: rune::TextEdit,
     /// The file's name; empty for a message.
     pub(super) name: rune::TextEdit,
-    /// Puts the caret at the end of the text on the next frame.
+    /// Brings the edited post into view when the editor first shows.
     pub(super) focus: bool,
 }
 
@@ -138,7 +143,9 @@ impl Editing {
             Owned::Message(post) => (post.text.clone().unwrap_or_default(), String::new()),
             Owned::File(file) => (file.attachment.caption.clone(), file.attachment.name.clone()),
         };
-        Self { target, text: rune::TextEdit::new(text), name: rune::TextEdit::new(name), focus: true }
+        let mut text = rune::TextEdit::new(text);
+        text.focused = true;
+        Self { target, text, name: rune::TextEdit::new(name), focus: true }
     }
 
     pub(super) fn ready(&self) -> bool {
@@ -161,9 +168,51 @@ pub(super) enum Outcome {
 impl App {
     pub(super) fn act_on_post(&mut self, action: PostAction) {
         match action {
-            PostAction::Edit(owned) => self.editing = Some(Editing::new(owned)),
+            PostAction::Edit(owned) => {
+                self.input.focused = false;
+                self.editing = Some(Editing::new(owned));
+            }
             PostAction::Delete(owned) => self.deleting = Some(owned),
         }
+    }
+
+    /// The post `target` names in the open tab, as it is now.
+    fn post_named(&self, target: Target) -> Option<Owned> {
+        self.tabs[self.active_tab].lines.iter().find_map(|line| match (&line.kind, target) {
+            (LineKind::Msg { post, .. }, Target::Message(id)) if post.id == id => Some(Owned::Message(post.clone())),
+            (LineKind::File(file), Target::File(id)) if file.attachment.key.id == id => Some(Owned::File(file.clone())),
+            _ => None,
+        })
+    }
+
+    /// A toolbar button or menu entry pressed for `target`.
+    fn act_on(&mut self, target: Target, edit: bool) {
+        self.close_menu();
+        if let Some(owned) = self.post_named(target) {
+            self.act_on_post(if edit { PostAction::Edit(owned) } else { PostAction::Delete(owned) });
+        }
+    }
+
+    /// Ends an edit in the chat, saved or not, and hands the keys back to
+    /// the message box unless a question took them.
+    pub(super) fn end_edit(&mut self, outcome: Outcome) {
+        match outcome {
+            Outcome::Save => self.save_edit(),
+            Outcome::Cancel => self.editing = None,
+        }
+        if self.editing.is_none() && self.deleting.is_none() {
+            self.input.focused = true;
+        }
+    }
+
+    /// Deletes what the delete dialog shows, for everyone.
+    fn delete_post(&mut self) {
+        let Some(target) = self.deleting.take() else { return };
+        self.net.send(match target {
+            Owned::Message(post) => C2S::DeleteText { id: post.id },
+            Owned::File(file) => C2S::Files(Command::Delete { id: file.attachment.key.id }),
+        });
+        self.input.focused = true;
     }
 
     /// Your newest message in the open tab that you may edit, opened for
@@ -216,9 +265,210 @@ impl App {
     }
 }
 
-/// Asks before a post or file is deleted for everyone. U2 stub; S2 draws it.
-pub(super) fn delete_dialog(_app: &App, ui: &mut Ui) {
-    widgets::stub_dialog(DialogKind::DeletePost, "Delete this message?", None, ui);
+/// The buttons that show over a post you may change while the pointer is on
+/// it: astride its top edge, at the right.
+pub(super) fn toolbar(key: &str, rights: Rights, picked: Picked<'_>, target: Target, lit: bool) -> El {
+    let c = &kit().c;
+    let noun = picked.noun();
+    let button = |icon, verb: &str, edit: bool| {
+        widgets::icon_button(icon, &format!("{verb} {noun}"))
+            .help(verb)
+            .variant(if edit { IconButtonVariant::Ghost } else { IconButtonVariant::GhostDanger })
+            .side(TOOL)
+            .on_press(move |app: &mut App| app.act_on(target, edit))
+            .build(kit())
+            .key(format!("{key}-{}", if edit { "edit" } else { "delete" }))
+    };
+    let tools = row()
+        .key(format!("{key}-tools"))
+        .pin(None, Some(-(TOOL / 2.0 + 2.0)), Some(space::MD), None)
+        .padding(2.0)
+        .gap(space::XXS)
+        .radius(7.0)
+        .fill(c.layer_02)
+        .border(1.0, c.border_strong)
+        .group_opacity(if lit { 1.0 } else { 0.0 }, 1.0)
+        .children(rights.edit.then(|| button(Icon::Pencil, "Edit", true)))
+        .children(rights.delete.then(|| button(Icon::Trash, "Delete", false)));
+    kit().elevate(tools, &kit().elevation.floating)
+}
+
+/// Edge of a toolbar button.
+const TOOL: f32 = 26.0;
+
+/// What a right click on a post offers.
+pub(super) fn post_menu(
+    key: String,
+    face: El,
+    at: Option<PointerPress>,
+    rights: Rights,
+    picked: Picked<'_>,
+    target: Target,
+) -> Menu {
+    let noun = picked.noun();
+    let edit = rights.edit.then(|| {
+        widgets::menu_item(&format!("Edit {noun}"), Some(Icon::Pencil))
+            .key("menu-message-edit")
+            .on_select(move |app: &mut App| app.act_on(target, true))
+    });
+    let delete = rights.delete.then(|| {
+        widgets::menu_item(&format!("Delete {noun}…"), Some(Icon::Trash))
+            .key("menu-message-delete")
+            .danger(true)
+            .on_select(move |app: &mut App| app.act_on(target, false))
+    });
+    let menu = context_menu(key, face, at).min_width(180.0).on_close(|app: &mut App| app.close_menu());
+    [edit, delete].into_iter().flatten().fold(menu, Menu::item)
+}
+
+/// A post being changed where it is: its text (and a file's name), and
+/// which keys save or cancel.
+pub(super) fn editor(editing: &Editing, keys: &EditKeys) -> El {
+    let c = &kit().c;
+    let file = matches!(editing.target, Owned::File(_));
+    let name = file.then(|| {
+        let valid = valid_name(&editing.name.text);
+        let field = TextInput::new(&editing.name)
+            .label("File name")
+            .max_len(NAME_BYTES)
+            .invalid(!valid)
+            .on_edit_opt(|app: &mut App| app.editing.as_mut().map(|e| &mut e.name))
+            .build(kit())
+            .key(EDITOR_NAME);
+        let error =
+            (!valid).then(|| text("That file name is not supported").font(theme::text().small).color(theme::red()));
+        col()
+            .gap(space::XS)
+            .child(
+                row()
+                    .gap(space::MD)
+                    .items_center()
+                    .max_w(360.0)
+                    .child(widgets::icon(Icon::File, 16.0, c.icon_muted))
+                    .child(field.grow(1.0).min_w(0.0)),
+            )
+            .children(error)
+    });
+    let focused = editing.text.focused;
+    let field = TextArea::new(&editing.text)
+        .plain()
+        .width(None)
+        .auto_grow(1, 64)
+        .max_height(240.0)
+        .indent_with_tab(false)
+        .max_len(t7_proto::MAX_TEXT_LEN * 4)
+        .label(if file { "Message with the file" } else { "Message" })
+        .placeholder(if file { "Add a message" } else { "" })
+        .on_edit_opt(|app: &mut App| app.editing.as_mut().map(|e| &mut e.text))
+        .on_input_paste(|app: &mut App, content: &rune::ClipboardContent, _tx: &mut Tx| {
+            app.platform_paste(content, true)
+        })
+        .build(kit())
+        .key(EDITOR);
+    let field_box = col()
+        .key("post-editor-box")
+        .w_full()
+        .radius(8.0)
+        .fill(c.layer_01)
+        .border(1.0, if focused { c.bg_accent } else { c.border_strong })
+        .px(space::XS)
+        .child(field);
+    let shown = editing.focus.then(|| {
+        el().key("post-editor-shown").on_mount(|app: &mut App, tx: &mut Tx| {
+            if let Some(editing) = &mut app.editing {
+                editing.focus = false;
+                editing.text.focused = true;
+                app.input.focused = false;
+            }
+            tx.scroll_into_view("post-edit");
+        })
+    });
+    let link = |label: &str, outcome: Outcome| {
+        text(label.to_owned())
+            .font(theme::text().small)
+            .color(c.text_accent)
+            .key(format!("post-editor-{label}"))
+            .role("link")
+            .focusable(true)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(move |app: &mut App| app.end_edit(outcome))
+    };
+    let hint = |s: String| text(s).font(theme::text().small).color(c.text_faint);
+    let mut keys_row = row().gap(space::XS).items_baseline();
+    if let Some(cancel) = &keys.cancel {
+        keys_row = keys_row.child(hint(format!("{cancel} to"))).child(link("cancel", Outcome::Cancel));
+    }
+    if keys.cancel.is_some() && keys.save.is_some() {
+        keys_row = keys_row.child(hint("·".to_owned()).mx(space::XXS));
+    }
+    if let Some(save) = &keys.save {
+        keys_row = keys_row.child(hint(format!("{save} to"))).child(link("save", Outcome::Save));
+    }
+    col()
+        .key("post-edit")
+        .w_full()
+        .gap(space::SM)
+        .py(space::XXS)
+        .children(name)
+        .child(field_box)
+        .child(keys_row)
+        .children(shown)
+        .transition(Transition::opacity())
+}
+
+/// Asks before a post or file is deleted for everyone, showing what goes.
+pub(super) fn delete_dialog(app: &App, ui: &mut Ui) {
+    let Some(target) = &app.deleting else { return };
+    let kind = DialogKind::DeletePost;
+    let c = &kit().c;
+    let (title, preview) = match target {
+        Owned::Message(post) => {
+            let name = app.tabs.iter().flat_map(|tab| &tab.lines).find_map(|line| match &line.kind {
+                LineKind::Msg { name, post: shown } if shown.id == post.id => Some((name.as_str(), line.time.as_str())),
+                _ => None,
+            });
+            let (name, time) = name.unwrap_or(("", ""));
+            let said = post.text.clone().filter(|text| !text.trim().is_empty());
+            let body = match said {
+                Some(said) => text(said).font(theme::text().body).color(c.text_muted).wrap().max_lines(4),
+                None => text("A sealed message").font(theme::text().body).color(c.text_faint),
+            };
+            let header = row()
+                .gap(space::MD)
+                .items_baseline()
+                .child(text(name.to_owned()).font(theme::text().strong).color(theme::avatar_color(name)))
+                .child(text(time.to_owned()).font(TextStyle::new(11.0, 400.0).lh(14.0)).color(c.text_faint));
+            let said = col().grow(1.0).min_w(0.0).gap(space::XXS).child(header).child(body);
+            ("Delete this message?", row().gap(10.0).items_start().child(widgets::avatar(name, 24.0)).child(said))
+        }
+        Owned::File(file) => {
+            let a = &file.attachment;
+            let row = row()
+                .gap(space::MD)
+                .items_center()
+                .child(widgets::icon(Icon::File, 18.0, c.icon_muted))
+                .child(text(a.name.clone()).font(theme::text().body).color(c.text_base).truncate().shrink().min_w(0.0))
+                .child(text(super::files::size_label(a.size)).font(theme::text().small).color(c.text_faint));
+            ("Delete this file?", col().child(row))
+        }
+    };
+    let preview = preview
+        .key("dialog-delete-post-preview")
+        .w_full()
+        .px(space::LG)
+        .py(10.0)
+        .radius(8.0)
+        .fill(c.layer_01)
+        .border(1.0, c.border_base);
+    let delete = widgets::danger("Delete")
+        .on_press(|app: &mut App| app.delete_post())
+        .build(kit())
+        .key(format!("{}-submit", kind.key()));
+    widgets::dialog(kind, title)
+        .description("It is removed from the server for everyone. You can't undo this.")
+        .child(preview)
+        .footer(widgets::footer([widgets::cancel(kind), delete]))
+        .build(kit(), ui.layer);
 }
 
 #[cfg(test)]
@@ -226,6 +476,7 @@ mod tests {
     use t7_proto::perms::{ChannelPerms, Permissions, Perms};
     use t7_proto::{ChannelInfo, ChannelKind, ClientInfo, ClientStatus, Identity, ServerInfo, Speech};
 
+    use super::super::harness;
     use super::*;
 
     const HERE: u32 = 1;
@@ -275,5 +526,73 @@ mod tests {
         assert_eq!(Rights::of(&manager, false, server), Rights::default(), "only in that channel");
         let admin = view(&[Perm::ManageMessages], &[]);
         assert_eq!(Rights::of(&admin, false, None), Rights::default(), "private messages stay their authors'");
+    }
+
+    /// Where the element keyed `key` sits: x, y, width and height.
+    fn rect(rt: &harness::Rt, key: &str) -> [f32; 4] {
+        let shown = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting);
+        shown.unwrap_or_else(|| panic!("no element keyed {key} on screen")).rect
+    }
+
+    #[test]
+    fn a_message_is_edited_where_it_is() {
+        use rune::{Key, Mods};
+        let mut app = harness::connected();
+        for minute in 0..30 {
+            let at = chrono::Local::now().date_naive().and_hms_opt(20, minute, 0).unwrap();
+            app.tabs[1].lines.push(Line::new(at, LineKind::System, "Someone joined Games".into()));
+        }
+        app.input.focused = true;
+        let mut rt = harness::runtime(app, harness::SMALL);
+        harness::settle(&mut rt);
+        let sent = |rt: &harness::Rt| std::mem::take(&mut *rt.state.net.said.lock().unwrap());
+        sent(&rt);
+
+        harness::press(&mut rt, Key::Up, Mods::NONE);
+        let editing = rt.state.editing.as_ref().expect("Up in an empty message box edits your last message");
+        assert!(editing.target.is_message(2));
+        // Frames as the window draws them: `settle` would end the reveal by
+        // snapping the log back to its bottom, which only a test can do.
+        for _ in 0..30 {
+            rt.frame(harness::DT);
+        }
+        let ([_, top, _, height], [_, y, _, h]) = (rect(&rt, "chat-scroll"), rect(&rt, EDITOR));
+        assert!(y >= top && y + h <= top + height, "scrolled into view: {y}+{h} in {top}+{height}");
+        harness::type_text(&mut rt, "!");
+        harness::press(&mut rt, Key::Enter, Mods::SHIFT);
+        harness::type_text(&mut rt, "back soon");
+        let text = rt.state.editing.as_ref().map(|e| e.text.text.as_str());
+        assert_eq!(text, Some("two minutes, grabbing a drink!\nback soon"), "Shift-Enter adds a line");
+        assert_eq!(sent(&rt), []);
+
+        harness::press(&mut rt, Key::Enter, Mods::NONE);
+        assert!(rt.state.editing.is_none(), "Enter saves");
+        let content = Content::Text("two minutes, grabbing a drink!\nback soon".into());
+        assert_eq!(sent(&rt), [C2S::EditText { id: 2, content }]);
+        assert!(rt.state.input.text.is_empty(), "nothing went into the message box");
+
+        harness::settle(&mut rt);
+        harness::press(&mut rt, Key::Up, Mods::NONE);
+        harness::settle(&mut rt);
+        harness::type_text(&mut rt, " nope");
+        harness::press(&mut rt, Key::Escape, Mods::NONE);
+        assert!(rt.state.editing.is_none(), "Escape cancels");
+        assert_eq!(sent(&rt), [], "and sends nothing");
+        harness::settle(&mut rt);
+        let focused = rt.elements().into_iter().find(|e| e.focused).map(|e| e.path);
+        let composer = super::super::shortcuts::COMPOSER;
+        assert!(focused.as_deref().is_some_and(|path| path.contains(composer)), "the message box has the keys again");
+    }
+
+    #[test]
+    fn emptying_a_message_asks_to_delete_it() {
+        let mut app = harness::connected();
+        let mut editing = Editing::new(Owned::Message(harness::post_of(&app, 2)));
+        editing.text = rune::TextEdit::new("  ".to_owned());
+        app.editing = Some(editing);
+        app.save_edit();
+        assert!(app.editing.is_none());
+        assert!(app.deleting.as_ref().is_some_and(|target| target.is_message(2)));
+        assert!(app.net.said.lock().unwrap().is_empty(), "nothing goes before you confirm");
     }
 }
