@@ -1,9 +1,13 @@
 //! When a server needs a newer T7: find a release that speaks its protocol,
 //! fetch it, and restart into it, connecting to that server.
 
+use rune::{TextStyle, row, text};
+use rune_kit::Loader;
+
 use super::App;
 use super::root::{DialogKind, Ui};
 use super::widgets;
+use crate::theme::{kit, space};
 use crate::update::Status;
 
 /// A server refused this build as too old.
@@ -45,9 +49,80 @@ fn capitalized(text: &str) -> String {
     chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
 }
 
-/// The server needs a newer T7. U2 stub; S4 draws it.
-pub(super) fn outdated_dialog(_app: &App, ui: &mut Ui) {
-    widgets::stub_dialog(DialogKind::Outdated, "Update T7", None, ui);
+impl Offer {
+    /// What the dialog says about it.
+    fn text(&self) -> String {
+        match self {
+            Self::Manual => "This build of T7 doesn't update itself. Install a newer one, then connect again.".into(),
+            Self::Looking => "Looking for a newer version…".into(),
+            Self::Downloading(version) => format!("Downloading T7 {version}…"),
+            Self::Restart(version) => format!("T7 {version} is ready. T7 restarts with it and joins this server."),
+            Self::NoRelease => {
+                "No released version of T7 can join this server yet. It may run a build that hasn't been released."
+                    .into()
+            }
+            Self::Failed(e) => capitalized(e),
+        }
+    }
+
+    /// Still on its way: the dialog spins while it is.
+    fn working(&self) -> bool {
+        matches!(self, Self::Looking | Self::Downloading(_))
+    }
+}
+
+/// The server needs a newer T7: T7 looks for one that can join it, fetches
+/// it, and offers to restart into it. The line under the title follows
+/// along, so the dialog grows no buttons until there is something to do.
+pub(super) fn outdated_dialog(app: &App, ui: &mut Ui) {
+    let Some(outdated) = &app.outdated else { return };
+    let kind = DialogKind::Outdated;
+    let k = kit();
+    let offer = offer(app.updater.enabled(), app.updater.status(), outdated.min_protocol);
+    let line = row()
+        .key("outdated-status")
+        .w_full()
+        .gap(space::MD)
+        .items_start()
+        .children(offer.working().then(|| {
+            Loader::new().size(14.0).color(k.c.text_accent).essential(true).build(k).mt(2.0).key("outdated-working")
+        }))
+        .child(
+            text(offer.text())
+                .font(TextStyle::new(12.5, 400.0).lh(18.0))
+                .color(k.c.text_muted)
+                .wrap()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        );
+    let close = |label: &str| {
+        widgets::secondary(label)
+            .on_press(move |app: &mut App| app.dismiss(kind))
+            .build(k)
+            .key(format!("{}-cancel", kind.key()))
+    };
+    let main = |label: &str, press: fn(&mut App)| {
+        widgets::primary(label).on_press(press).build(k).key(format!("{}-submit", kind.key()))
+    };
+    let buttons = match &offer {
+        Offer::Restart(_) => vec![close("Not now"), main("Restart and connect", App::restart_into_update)],
+        Offer::Failed(_) => vec![close("Close"), main("Try again", |app| app.updater.check_now())],
+        _ => vec![close("Close")],
+    };
+    widgets::dialog(kind, &format!("{} needs a newer T7", outdated.address))
+        .child(line)
+        .footer(widgets::footer(buttons))
+        .build(k, ui.layer);
+}
+
+impl App {
+    /// Restarts into the update that can join the server that asked for it.
+    fn restart_into_update(&mut self) {
+        if let Some(outdated) = self.outdated.take() {
+            self.restart_to_update(Some(&outdated.address));
+        }
+    }
 }
 
 #[cfg(test)]
