@@ -246,8 +246,17 @@ pub(super) fn sidebar(app: &App, ui: &mut Ui) -> El {
         Conn::Connecting(_) => skeleton(),
         Conn::Connected { .. } | Conn::Lost { .. } => super::tree::channel_tree(app, ui),
     };
-    let banner = super::whats_new::banner(app, ui)
-        .map(|banner| el().w_full().px(space::MD).pt(space::XXS).pb(space::MD).child(banner));
+    // The banner is a direct child of a column, so its slot closes as it
+    // leaves instead of a wrapper popping out around it.
+    let middle = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(space::MD)
+        .pb(space::SM)
+        .gap(space::SM)
+        .child(col().w_full().grow(1.0).min_h(0.0).child(body))
+        .children(super::whats_new::banner(app, ui));
     col()
         .key("sidebar")
         .w(width)
@@ -255,8 +264,7 @@ pub(super) fn sidebar(app: &App, ui: &mut Ui) -> El {
         .min_h(0.0)
         .fill(k.c.bg_base)
         .child(header(app, ui))
-        .child(col().w_full().grow(1.0).min_h(0.0).px(space::MD).pb(space::SM).child(body))
-        .children(banner)
+        .child(middle)
         .child(you(app, width, ui))
         .child(resize_handle(width, ui))
 }
