@@ -359,16 +359,32 @@ fn title(app: &App, ui: &Ui) -> El {
         (Some([_, _, title, _]), Some([_, _, name, _])) => title - name - 16.0 - 2.0 * space::MD,
         _ => f32::INFINITY,
     };
-    let aside = (!aside.is_empty() && room >= 48.0)
-        .then(|| text(aside).font(ASIDE).color(c.text_faint).truncate().shrink().min_w(0.0));
     let name = text(name).font(NAME).color(c.text_base).truncate().shrink_by(0.01).min_w(0.0);
-    place.child(lead).child(name.key("pane-title-name")).children(aside.map(|aside| aside.ml(space::XXS)))
+    let place = place.child(lead).child(name.key("pane-title-name"));
+    match aside {
+        aside if aside.is_empty() => place,
+        // Hidden for room, it still shows on hover.
+        aside if room < 48.0 => place.help(aside),
+        aside => place.child(text(aside).font(ASIDE).color(c.text_faint).truncate().shrink().min_w(0.0).ml(space::XXS)),
+    }
 }
 
 /// The chat tabs: the server, your channel, and each private chat.
 fn tabs(app: &App, ui: &mut Ui) -> El {
     let strip = row().key("chat-tabs").gap(space::XXS).items_center().pr(space::LG);
-    let tabs = app.tabs.iter().enumerate().map(|(i, tab)| tab_button(app, ui, i, tab));
+    // Each tab enters and leaves inside a box keyed by whom it's for, so
+    // closing one never animates its neighbour, whose `tab-{i}` shifts down.
+    let tabs = app.tabs.iter().enumerate().map(|(i, tab)| {
+        let whom = match tab.kind {
+            TabKind::Server => "server".to_owned(),
+            TabKind::Channel => "channel".to_owned(),
+            TabKind::Private(id) => format!("private-{id}"),
+        };
+        row()
+            .key(format!("chat-tab-{whom}"))
+            .transition(Transition::scale(0.9).combined(Transition::opacity()))
+            .child(tab_button(app, ui, i, tab))
+    });
     row().key("chat-tabs-scroll").shrink().min_w(0.0).scroll_x().child(strip.children(tabs))
 }
 
@@ -401,8 +417,7 @@ fn tab_button(app: &App, ui: &mut Ui, i: usize, tab: &Tab) -> El {
         .on_press(move |app: &mut App| app.open_tab(i))
         .child(label)
         .children(unread)
-        .children(close)
-        .transition(Transition::scale(0.9).combined(Transition::opacity()));
+        .children(close);
     if !private {
         return button;
     }
@@ -967,6 +982,22 @@ mod tests {
                 "{size:?}: {medium} {tall} {taller}"
             );
             assert!((height("") - empty).abs() < 1.0);
+        }
+    }
+
+    #[test]
+    fn a_closing_tab_shrinks_away_unless_motion_is_reduced() {
+        for reduced in [false, true] {
+            let mut rt = harness::runtime(harness::connected(), harness::LARGE);
+            rt.set_system_reduced_motion(reduced);
+            harness::settle(&mut rt);
+            harness::click(&mut rt, "tab-2");
+            harness::settle(&mut rt);
+            harness::click(&mut rt, "tab-2-close");
+            assert_eq!(rt.state.tabs.len(), 2, "the private chat closed");
+            let leaving = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("tab-2") && e.exiting);
+            let scale = leaving.expect("the tab leaves, not vanishes").scale;
+            assert_eq!(scale < 0.999, !reduced, "reduced motion {reduced}: scale {scale}");
         }
     }
 }
