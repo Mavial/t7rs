@@ -89,7 +89,7 @@ pub(super) fn danger(label: &str) -> Button {
 }
 
 /// A round avatar: the person's colour and initial.
-pub(super) fn avatar(name: &str, size: f32) -> El {
+pub(crate) fn avatar(name: &str, size: f32) -> El {
     let initial: String = name.chars().next().map_or_default(|c| c.to_uppercase().collect());
     el().size(size, size)
         .radius(size / 2.0)

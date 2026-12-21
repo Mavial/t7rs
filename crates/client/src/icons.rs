@@ -48,6 +48,12 @@ pub enum Icon {
     Kick,
     Ban,
     Warning,
+    /// Four corners pointing out: fill the screen.
+    FullScreen,
+    /// Four corners pointing in: back from full screen.
+    ExitFullScreen,
+    /// Four squares: every screen side by side.
+    Grid,
 }
 
 /// The icon as an element `size` points square, drawn in `color`.
@@ -284,6 +290,26 @@ fn draw(pen: &mut Pen, icon: Icon) {
             pen.poly(&[(12.0, 3.5), (21.5, 20.0), (2.5, 20.0)], true);
             pen.line((12.0, 9.5), (12.0, 14.0));
             pen.line((12.0, 16.8), (12.0, 17.2));
+        }
+        Icon::FullScreen | Icon::ExitFullScreen => {
+            let (near, far, arm) = (3.5, 20.5, 6.0);
+            for (x, y, dx, dy) in
+                [(near, near, 1.0, 1.0), (far, near, -1.0, 1.0), (near, far, 1.0, -1.0), (far, far, -1.0, -1.0)]
+            {
+                if icon == Icon::ExitFullScreen {
+                    let (ex, ey) = (x + dx * arm, y + dy * arm);
+                    pen.poly(&[(x, ey), (ex, ey), (ex, y)], false);
+                } else {
+                    pen.poly(&[(x, y + dy * arm), (x, y), (x + dx * arm, y)], false);
+                }
+            }
+        }
+        Icon::Grid => {
+            let (start, cell, gap) = (4.0, 7.0, 2.0);
+            for (col, row) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+                let (x, y) = (start + col * (cell + gap), start + row * (cell + gap));
+                pen.poly(&[(x, y), (x + cell, y), (x + cell, y + cell), (x, y + cell)], true);
+            }
         }
         Icon::Crown => pen
             .poly(&[(3.0, 18.5), (3.0, 7.5), (8.0, 12.0), (12.0, 5.0), (16.0, 12.0), (21.0, 7.5), (21.0, 18.5)], true),
