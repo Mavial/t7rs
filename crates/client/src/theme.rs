@@ -34,6 +34,8 @@ const ACCENT_TEXT: u32 = 0x6ab4ea;
 const GREEN: u32 = 0x49c970;
 const AMBER: u32 = 0xf6c251;
 const RED: u32 = 0xf1484f;
+/// How dark the window goes behind a dialog: black at 150 of 255.
+const SCRIM: f32 = 150.0 / 255.0;
 
 /// Corner radius of controls, rows and cards.
 pub const RADIUS: f32 = 6.0;
@@ -94,6 +96,8 @@ fn theme() -> &'static Theme {
         (c.bg_accent, c.text_accent, c.icon_accent) = (rgb(ACCENT), rgb(ACCENT_TEXT), rgb(ACCENT_TEXT));
         // A dialog's main button is T7's blue, as it always was.
         (c.bg_icon_button_contrast, c.submit_fg) = (rgb(ACCENT), Color::WHITE);
+        // A dialog dims the window behind it as far as T7's dialogs always did.
+        c.scrim = Color::BLACK.alpha(SCRIM);
         for (state, color) in [(&mut c.success, GREEN), (&mut c.warning, AMBER), (&mut c.danger, RED)] {
             (state.fg, state.icon) = (rgb(color), rgb(color));
         }
