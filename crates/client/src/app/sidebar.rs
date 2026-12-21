@@ -4,18 +4,55 @@
 
 use std::time::Duration;
 
-use rune::{El, col, row};
+use rune::{Color, Cursor, Drag, El, Phase, TextStyle, Tx, col, el, row, text};
+use rune_kit::{IconButton, IconButtonVariant, Menu, MenuItem, Placement, Skeleton, TextInput};
+use t7_proto::model::ServerView;
+use t7_proto::perms::{Perm, Scope};
+use t7_proto::{ClientStatus, MAX_NICKNAME_LEN, Speech};
 
 use super::chat::LineKind;
 use super::root::Ui;
 use super::widgets;
-use super::{App, Conn, Lost};
-use crate::theme::{kit, space};
+use super::{App, Conn, Lost, manages};
+use crate::bindings::{Action, Binding};
+use crate::icons::{self, Icon};
+use crate::theme::{self, RADIUS, kit, space};
 
 pub(super) const HEADER_H: f32 = 52.0;
+/// The sidebar's width until the person drags its edge, and how narrow they may make it.
+const DEFAULT_W: f32 = 280.0;
+const MIN_W: f32 = 220.0;
+/// The panel with you in it, at the bottom.
+const YOU_H: f32 = 56.0;
+/// A voice toggle in your panel.
+const TOGGLE: f32 = 32.0;
+/// The "you" area shows your avatar only when it has this much room.
+const WHO_WITH_AVATAR: f32 = 150.0;
+/// The server's name in the header.
+const SERVER_NAME: TextStyle = TextStyle::new(14.5, 500.0).lh(19.0);
+/// Section labels and faint notes: 11.
+const TINY: TextStyle = TextStyle::new(11.0, 400.0).lh(14.0);
 
 const NO_VOICE: &str = "Voice packets aren't getting through. The server's UDP port (same number as the TCP \
                         port, 9988 by default) is probably blocked by a firewall.";
+
+/// What the sidebar keeps between frames.
+#[derive(Default)]
+pub(super) struct Sidebar {
+    /// The width the person dragged the sidebar's edge to.
+    width: Option<f32>,
+    /// The nickname as typed in your menu.
+    nickname: rune::TextEdit,
+    /// Which side menu of a person's menu is open.
+    pub(super) submenu: Option<Submenu>,
+}
+
+/// The side menus of a person's menu in the channel tree.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Submenu {
+    MoveTo,
+    Roles,
+}
 
 pub(super) enum Banner {
     UpdateReady(String),
@@ -105,6 +142,70 @@ impl App {
             }
         }
     }
+
+    fn apply_server_action(&mut self, action: ServerAction, tx: &mut Tx) {
+        self.close_menu();
+        match action {
+            ServerAction::Connect => self.open_connect_form(),
+            ServerAction::CreateChannel => self.open_create_channel(None),
+            ServerAction::ServerSettings => self.open_server_settings(),
+            ServerAction::ClaimOwnership => self.open_claim_ownership(),
+            ServerAction::CopyAddress => {
+                if let Some(address) = self.address() {
+                    tx.copy(address.to_owned());
+                }
+            }
+            ServerAction::Disconnect => self.disconnect(),
+            ServerAction::Reconnect => self.reconnect(),
+            ServerAction::BackToServers => {
+                self.conn = Conn::Disconnected;
+                self.active_tab = 0;
+            }
+        }
+    }
+
+    fn apply_you_action(&mut self, action: YouAction) {
+        self.close_menu();
+        match action {
+            YouAction::Away => {
+                let s = self.settings.status;
+                self.set_status(ClientStatus { away: !s.away, ..s });
+            }
+            YouAction::Settings => self.open_voice_settings(),
+        }
+    }
+
+    /// Opens your menu with the nickname you go by now in its field.
+    fn toggle_your_menu(&mut self) {
+        if self.menu("you").is_some() {
+            self.close_menu();
+        } else {
+            self.sidebar.nickname = rune::TextEdit::new(self.settings.nickname.clone());
+            self.open_menu("you", None);
+        }
+    }
+
+    /// What your panel says under your name.
+    fn status_line(&self) -> (String, Color) {
+        let s = self.settings.status;
+        let (text, color) = match &self.conn {
+            Conn::Connected { .. } => match self.my_speech() {
+                Speech::ServerMuted => ("Muted on the server", theme::red()),
+                Speech::NotHere => ("Can't speak here", theme::amber()),
+                Speech::Allowed if s.away => ("Away", theme::amber()),
+                Speech::Allowed if s.deafened => ("Sound off", theme::red()),
+                Speech::Allowed if s.muted => ("Microphone muted", theme::red()),
+                Speech::Allowed if self.sharing.is_some() => ("Sharing your screen", theme::red()),
+                Speech::Allowed => {
+                    let channel = self.view.as_ref().and_then(ServerView::my_channel).map(|c| self.channel_name(c));
+                    return (channel.map_or_else(|| "Online".to_owned(), |c| format!("In {c}")), theme::green());
+                }
+            },
+            Conn::Connecting(_) => ("Connecting…", kit().c.text_faint),
+            Conn::Disconnected | Conn::Lost { .. } => ("Offline", kit().c.text_faint),
+        };
+        (text.to_owned(), color)
+    }
 }
 
 /// How the connection is doing, under the server's name.
@@ -135,32 +236,479 @@ fn address_in_menu(address: &str) -> Option<&str> {
     (address.chars().count() <= ADDRESS_SHOWN_IN_MENU).then_some(address)
 }
 
-/// Height of a banner's row: its small button's, and the one line of text beside it.
-const BANNER_ROW_H: f32 = 24.0;
-/// Where a banner's text starts, right of its icon.
-const BANNER_TEXT_X: f32 = 22.0;
-
-/// The sidebar: the server header, you, the banners, and the channel tree or
-/// the saved servers. U2 stub; S1 draws it.
+/// The sidebar: the server header, the channel tree or the saved servers, a
+/// banner when something needs you, and you.
 pub(super) fn sidebar(app: &App, ui: &mut Ui) -> El {
     let k = kit();
+    let width = width(app, ui);
+    let body = match app.conn {
+        Conn::Disconnected => saved_servers(app, ui),
+        Conn::Connecting(_) => skeleton(),
+        Conn::Connected { .. } | Conn::Lost { .. } => super::tree::channel_tree(app, ui),
+    };
+    let banner = super::whats_new::banner(app, ui)
+        .map(|banner| el().w_full().px(space::MD).pt(space::XXS).pb(space::MD).child(banner));
     col()
         .key("sidebar")
-        .w(280.0)
+        .w(width)
         .h_full()
         .min_h(0.0)
         .fill(k.c.bg_base)
-        .padding(space::MD)
-        .gap(space::MD)
+        .child(header(app, ui))
+        .child(col().w_full().grow(1.0).min_h(0.0).px(space::MD).pb(space::SM).child(body))
+        .children(banner)
+        .child(you(app, width, ui))
+        .child(resize_handle(width, ui))
+}
+
+/// How wide the sidebar is: as the person left it, or 280 points, kept
+/// within a third of the window.
+fn width(app: &App, ui: &Ui) -> f32 {
+    app.sidebar.width.unwrap_or(DEFAULT_W).clamp(MIN_W, max_width(ui))
+}
+
+fn max_width(ui: &Ui) -> f32 {
+    (ui.cx.window_size().0 * 0.32).clamp(232.0, 480.0)
+}
+
+/// The sidebar's right edge, which drags it wider or narrower.
+fn resize_handle(width: f32, ui: &Ui) -> El {
+    let max = max_width(ui);
+    el().key("sidebar-edge")
+        .w(4.0)
+        .pin(None, Some(0.0), Some(-2.0), Some(0.0))
+        .cursor(Cursor::ResizeEw)
+        .hover_fill(kit().c.border_strong)
+        .on_drag(move |app: &mut App, drag: &mut Drag, _tx: &mut Tx| {
+            if drag.phase == Phase::Down {
+                drag.data = width;
+            }
+            app.sidebar.width = Some((drag.data + drag.dx).clamp(MIN_W, max));
+        })
+}
+
+/// The server's name, how the connection is doing, and the server menu.
+fn header(app: &App, ui: &mut Ui) -> El {
+    let k = kit();
+    let presence = app.presence().map(|Presence { signal, label, tooltip }| {
+        let color = match signal {
+            Signal::Off => k.c.text_faint,
+            Signal::Warn => theme::amber(),
+            Signal::Good => theme::green(),
+        };
+        row()
+            .key("presence")
+            .h(20.0)
+            .gap(space::SM)
+            .items_center()
+            .child(widgets::dot(color, 7.0))
+            .children((!label.is_empty()).then(|| text(label).font(theme::text().small).color(k.c.text_faint)))
+            .help(tooltip)
+    });
+    row()
+        .key("sidebar-header")
+        .w_full()
+        .h(HEADER_H)
+        .pl(space::XL)
+        .pr(10.0)
+        .gap(10.0)
+        .items_center()
+        .child(text(app.server_name()).font(SERVER_NAME).color(k.c.text_base).truncate().grow(1.0).min_w(0.0))
+        .children(presence)
+        .child(server_button(app, ui))
+}
+
+/// The ⋯ menu for the server you're on, or a + to connect to one.
+fn server_button(app: &App, ui: &mut Ui) -> El {
+    let k = kit();
+    let Some(address) = app.address() else {
+        let tip = app.settings.bindings.hint(Action::OpenConnect, "Connect to a server");
+        return widgets::icon_button(Icon::Plus, "Connect to a server")
+            .help(tip)
+            .side(TOGGLE)
+            .on_press(|app: &mut App| app.open_connect_form())
+            .build(k)
+            .key("server-connect");
+    };
+    let open = app.menu("server").is_some();
+    let button = widgets::icon_button(Icon::Dots, "Server menu")
+        .side(TOGGLE)
+        .expanded(open)
+        .on_press(|app: &mut App| {
+            if app.menu("server").is_some() {
+                app.close_menu();
+            } else {
+                app.open_menu("server", None);
+            }
+        })
+        .build(k)
+        .key("server-menu");
+    let lost = matches!(app.conn, Conn::Lost { .. });
+    let menu = Menu::new("menu-server")
+        .trigger(button)
+        .open(open)
+        .placement(Placement::BottomEnd)
+        .min_width(if lost { 220.0 } else { 240.0 })
+        .on_close(|app: &mut App| app.close_menu());
+    let menu = if !open {
+        menu
+    } else if lost {
+        lost_menu(menu, address)
+    } else {
+        server_menu(menu, app.view.as_ref(), address)
+    };
+    menu.build(k, ui.layer)
+}
+
+/// A server-menu entry that does `action`.
+fn server_item(key: &str, label: &str, icon: Icon, action: ServerAction) -> MenuItem {
+    menu_item(label, icon, false)
+        .key(key)
+        .on_select_tx(move |app: &mut App, tx: &mut Tx| app.apply_server_action(action, tx))
+}
+
+fn copy_address(address: &str) -> MenuItem {
+    let copy = server_item("menu-server-copy", "Copy address", Icon::Copy, ServerAction::CopyAddress);
+    match address_in_menu(address) {
+        Some(address) => copy.shortcut(address),
+        None => copy,
+    }
+}
+
+fn lost_menu(menu: Menu, address: &str) -> Menu {
+    menu.item(server_item("menu-server-reconnect", "Reconnect", Icon::ArrowRight, ServerAction::Reconnect))
+        .item(copy_address(address))
+        .item(server_item("menu-server-back", "Back to servers", Icon::Cross, ServerAction::BackToServers))
+}
+
+fn server_menu(mut menu: Menu, view: Option<&ServerView>, address: &str) -> Menu {
+    if let Some(view) = view {
+        let create = if manages(view, Scope::Server) {
+            Some("Create channel…")
+        } else {
+            view.may(Perm::CreateTemporary).then_some("Create temporary channel…")
+        };
+        if let Some(label) = create {
+            menu = menu
+                .item(server_item("menu-server-create", label, Icon::Plus, ServerAction::CreateChannel))
+                .separator();
+        }
+        if view.may(Perm::ManageRoles) || view.may(Perm::Ban) {
+            let action = ServerAction::ServerSettings;
+            menu = menu.item(server_item("menu-server-settings", "Server settings…", Icon::Sliders, action));
+        }
+        menu = if view.is_owner() {
+            menu.item(menu_item("You own this server", Icon::Key, false).key("menu-server-owner").disabled(true))
+        } else {
+            let action = ServerAction::ClaimOwnership;
+            menu.item(server_item("menu-server-claim", "Claim ownership…", Icon::Key, action))
+        };
+        menu = menu.separator();
+    }
+    let leave = if view.is_some() { "Disconnect" } else { "Cancel" };
+    menu.item(copy_address(address)).item(
+        menu_item(leave, Icon::Power, true)
+            .key("menu-server-disconnect")
+            .on_select_tx(|app: &mut App, tx: &mut Tx| app.apply_server_action(ServerAction::Disconnect, tx)),
+    )
+}
+
+/// A menu entry with a T7 icon in front, red when it ends or removes something.
+pub(super) fn menu_item(label: &str, icon: Icon, danger: bool) -> MenuItem {
+    let ink = if danger { theme::red() } else { kit().c.icon_muted };
+    MenuItem::new(label).lead(icons::icon(icon, 14.0, ink)).danger(danger)
+}
+
+/// The servers you've been on, newest first; pressing one connects.
+fn saved_servers(app: &App, ui: &mut Ui) -> El {
+    let k = kit();
+    if app.settings.recent.is_empty() {
+        return col()
+            .w_full()
+            .pt(14.0)
+            .pl(space::MD)
+            .child(text("Servers you join show up here.").font(theme::text().small.lh(16.0)).color(k.c.text_faint));
+    }
+    let rows = app.settings.recent.iter().enumerate().map(|(i, r)| {
+        let row_key = format!("server-{i}");
+        let address = r.address.clone();
+        let open = app.menu(&row_key);
+        let lit = open.is_some();
+        let fill = if lit { k.c.layer_02 } else { k.c.layer_02.alpha(0.0) };
+        let menu_key = row_key.clone();
+        let el = row()
+            .key(row_key)
+            .w_full()
+            .h(44.0)
+            .gap(space::MD)
+            .pl(space::MD)
+            .pr(space::MD)
+            .items_center()
+            .radius(RADIUS)
+            .fill(fill)
+            .hover_fill(k.c.layer_02)
+            .cursor(Cursor::Pointer)
+            .child(widgets::avatar(&r.server_name, 24.0))
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(
+                        text(r.server_name.clone()).font(theme::text().body.lh(17.0)).color(k.c.text_base).truncate(),
+                    )
+                    .child(text(r.address.clone()).font(TINY).color(k.c.text_faint).truncate()),
+            )
+            .on_press(move |app: &mut App| {
+                let nickname = app.settings.nickname.clone();
+                app.connect(address.clone(), nickname, String::new());
+            })
+            .on_secondary_press(move |app: &mut App, at: rune::PointerPress, _tx: &mut Tx| {
+                app.open_menu(menu_key.clone(), Some(at));
+            });
+        if let Some(at) = open.and_then(|m| m.at) {
+            let address = r.address.clone();
+            Menu::new("menu-saved")
+                .open(true)
+                .min_width(180.0)
+                .at(at.x, at.y)
+                .on_close(|app: &mut App| app.close_menu())
+                .item(menu_item("Connect", Icon::ArrowRight, false).key("menu-saved-connect").on_select(
+                    move |app: &mut App| {
+                        app.close_menu();
+                        let nickname = app.settings.nickname.clone();
+                        app.connect(address.clone(), nickname, String::new());
+                    },
+                ))
+                .item(menu_item("Remove from list", Icon::Trash, true).key("menu-saved-remove").on_select(
+                    move |app: &mut App| {
+                        app.close_menu();
+                        if i < app.settings.recent.len() {
+                            app.settings.recent.remove(i);
+                        }
+                    },
+                ))
+                .build_overlay(k, ui.layer);
+        }
+        el.transition(rune::Transition::opacity())
+    });
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .pt(space::XS)
+        .child(row().h(28.0).pl(space::MD).items_center().child(text("SERVERS").font(TINY).color(k.c.text_faint)))
         .child(
-            row()
-                .gap(space::MD)
-                .items_center()
-                .child(crate::brand::logo(24.0))
-                .child(widgets::heading(app.shown_view().map_or("T7", |view| view.info.name.as_str()))),
+            col().key("saved-servers").w_full().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec::default()).children(rows),
         )
-        .child(widgets::stub("Sidebar (S1)"))
-        .children(super::whats_new::banner(app, ui))
-        .child(super::sharing::share_button(app, ui))
-        .children(app.shown_view().is_some().then(|| super::tree::channel_tree(app, ui)))
+}
+
+/// Where the channels will be while the server sends them: a few rows that pulse.
+fn skeleton() -> El {
+    let k = kit();
+    let shade = k.c.layer_01;
+    let rows = [0.7, 0.4, 0.55, 0.45, 0.6, 0.35, 0.5].into_iter().enumerate().map(|(i, width)| {
+        let member = i % 3 != 0;
+        let mark = if member {
+            Skeleton::new().circle(16.0).color(shade).build(k)
+        } else {
+            Skeleton::new().size(14.0, 10.0).radius(3.0).color(shade).build(k)
+        };
+        // The bars' lengths stand in for names, as a fraction of the sidebar.
+        let bar = Skeleton::new().size(240.0 * width, 10.0).radius(4.0).color(shade).build(k);
+        row()
+            .w_full()
+            .h(30.0)
+            .pl(if member { 30.0 } else { space::MD })
+            .items_center()
+            .child(row().w(24.0).items_center().child(mark))
+            .child(bar)
+    });
+    col().key("channel-skeleton").w_full().children(rows)
+}
+
+/// You at the bottom: your name and how you're doing, your menu, and the mic,
+/// sound and screen-share buttons.
+fn you(app: &App, width: f32, ui: &mut Ui) -> El {
+    let k = kit();
+    let who_w = width - 14.0 - 3.0 * (TOGGLE + space::XXS);
+    row()
+        .key("you")
+        .w_full()
+        .h(YOU_H)
+        .pl(space::SM)
+        .pr(space::MD)
+        .gap(space::XXS)
+        .items_center()
+        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
+        .child(who(app, who_w >= WHO_WITH_AVATAR, ui))
+        .children(voice_buttons(app))
+        // S7's button, in a toggle's slot so your name keeps the rest of the row.
+        .child(el().w(TOGGLE).max_w(TOGGLE).h(TOGGLE).child(super::sharing::share_button(app, ui)))
+}
+
+/// Your avatar, name and status line; pressing it opens your menu.
+fn who(app: &App, with_avatar: bool, ui: &mut Ui) -> El {
+    let k = kit();
+    let open = app.menu("you").is_some();
+    let me = app.view.as_ref().and_then(ServerView::me);
+    let nick = me.map_or(app.settings.nickname.as_str(), |c| &c.nickname);
+    let (status, color) = app.status_line();
+    let talking = app.voice.shared.transmitting();
+    let fill = if open { k.c.layer_02 } else { k.c.layer_02.alpha(0.0) };
+    let trigger = row()
+        .key("your-menu")
+        .grow(1.0)
+        .min_w(0.0)
+        .h(44.0)
+        // The talking ring takes 2.5 points around the avatar; the padding and
+        // the gap give them back so your status line keeps its room.
+        .pl(if with_avatar { space::SM - 2.5 } else { space::SM })
+        .pr(space::SM)
+        .gap(9.0 - 2.5)
+        .items_center()
+        .radius(8.0)
+        .fill(fill)
+        .hover_fill(k.c.layer_02)
+        .cursor(Cursor::Pointer)
+        .children(with_avatar.then(|| widgets::talking_avatar(nick, 32.0, talking)))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(
+                    row()
+                        .min_w(0.0)
+                        .gap(space::SM)
+                        .items_center()
+                        .child(
+                            text(nick.to_owned())
+                                .font(TextStyle::new(13.0, 500.0).lh(17.0))
+                                .color(k.c.text_base)
+                                .truncate()
+                                .shrink(),
+                        )
+                        .child(icons::icon(Icon::ChevronDown, 11.0, k.c.text_faint).rotate(if open {
+                            std::f32::consts::PI
+                        } else {
+                            0.0
+                        })),
+                )
+                .child(text(status).font(theme::text().small).color(color).truncate()),
+        )
+        .on_press(|app: &mut App| app.toggle_your_menu());
+    let menu = Menu::new("menu-you")
+        .trigger(trigger)
+        .open(open)
+        .placement(Placement::TopStart)
+        .min_width(250.0)
+        .on_close(|app: &mut App| app.close_menu());
+    let menu = if open { your_menu(app, menu) } else { menu };
+    menu.build(k, ui.layer).grow(1.0).min_w(0.0)
+}
+
+fn your_menu(app: &App, menu: Menu) -> Menu {
+    let k = kit();
+    let connected = matches!(app.conn, Conn::Connected { .. });
+    let away = app.settings.status.away;
+    let nickname = col()
+        .px(space::MD)
+        .pt(space::SM)
+        .pb(space::MD)
+        .gap(5.0)
+        .child(text("Nickname").font(TINY).color(k.c.text_faint))
+        .child(
+            TextInput::new(&app.sidebar.nickname)
+                .label("Nickname")
+                .on_edit(|app: &mut App| &mut app.sidebar.nickname)
+                .on_change(|app: &mut App, _tx: &mut Tx| app.settings.nickname = app.sidebar.nickname.text.clone())
+                .on_submit(|app: &mut App, _tx: &mut Tx| app.close_menu())
+                .max_len(MAX_NICKNAME_LEN)
+                .build(k)
+                .key("menu-you-nickname"),
+        )
+        .children(connected.then(|| text("Used the next time you connect").font(TINY).color(k.c.text_faint)));
+    let shortcut = |action| app.settings.bindings.get(action, None).map_or_else(String::new, Binding::label);
+    let moon = if away { theme::amber() } else { k.c.icon_muted };
+    menu.custom(nickname)
+        .separator()
+        .item(
+            MenuItem::new("Away")
+                .key("menu-you-away")
+                .lead(icons::icon(Icon::Moon, 14.0, moon))
+                .checked(away)
+                .shortcut(shortcut(Action::ToggleAway))
+                .on_select(|app: &mut App| app.apply_you_action(YouAction::Away)),
+        )
+        .item(
+            menu_item("Settings…", Icon::Sliders, false)
+                .key("menu-you-settings")
+                .shortcut(shortcut(Action::OpenSettings))
+                .on_select(|app: &mut App| app.apply_you_action(YouAction::Settings)),
+        )
+}
+
+/// The mic and sound toggles, or the mic held off when you may not speak.
+fn voice_buttons(app: &App) -> [El; 2] {
+    let s = app.settings.status;
+    let mic = match app.my_speech() {
+        Speech::Allowed => {
+            let tip = app
+                .settings
+                .bindings
+                .hint(Action::ToggleMic, if s.muted { "Unmute microphone" } else { "Mute microphone" });
+            toggle("mic", s.muted, Icon::Mic, Icon::MicOff, &tip, |s| ClientStatus { muted: !s.muted, ..s })
+        }
+        Speech::NotHere => held("You can't speak in this channel", Icon::MicOff),
+        Speech::ServerMuted => {
+            held("A moderator muted you on the server. Only a moderator can unmute you.", Icon::MicLocked)
+        }
+    };
+    let tip =
+        app.settings.bindings.hint(Action::ToggleSound, if s.deafened { "Turn sound on" } else { "Turn sound off" });
+    let sound = toggle("sound", s.deafened, Icon::Headphones, Icon::HeadphonesOff, &tip, |s| ClientStatus {
+        deafened: !s.deafened,
+        ..s
+    });
+    [mic, sound]
+}
+
+/// A voice toggle: its icon, red and on a red wash while it's off.
+fn toggle(
+    key: &str,
+    off: bool,
+    on_icon: Icon,
+    off_icon: Icon,
+    tip: &str,
+    flip: impl Fn(ClientStatus) -> ClientStatus + 'static,
+) -> El {
+    let k = kit();
+    let red = theme::red();
+    let icon = if off { off_icon } else { on_icon };
+    let button = IconButton::from_el_with(move |ink| icons::icon(icon, 16.0, if off { red } else { ink }))
+        .variant(IconButtonVariant::Ghost)
+        .label(tip)
+        .help(tip)
+        .side(TOGGLE)
+        .pressed(off)
+        .on_press(move |app: &mut App| {
+            let s = flip(app.settings.status);
+            app.set_status(s);
+        })
+        .build(k)
+        .key(key.to_owned());
+    let wash = if off { red.alpha(0.18) } else { red.alpha(0.0) };
+    el().radius(RADIUS).fill(wash).child(button)
+}
+
+/// The mic when you may not turn it on, with why.
+fn held(why: &str, icon: Icon) -> El {
+    let faint = kit().c.text_faint;
+    IconButton::from_el_with(move |_| icons::icon(icon, 16.0, faint))
+        .variant(IconButtonVariant::Ghost)
+        .label(why)
+        .help(why)
+        .side(TOGGLE)
+        .disabled(true)
+        .build(kit())
+        .key("mic")
 }

@@ -122,6 +122,8 @@ pub struct App {
     quit: bool,
     sharing: Option<sharing::Sharing>,
     watching: Vec<sharing::Watching>,
+    /// The sidebar's width, your menu's nickname field, and the open side menu of a person's menu.
+    sidebar: sidebar::Sidebar,
     /// Wakes the UI from other threads once the shell hands over Rune's waker.
     wake: crate::Wake,
     waker: Arc<OnceLock<rune::Waker>>,
@@ -198,6 +200,7 @@ impl App {
             quit: false,
             sharing: None,
             watching: Vec::new(),
+            sidebar: sidebar::Sidebar::default(),
             wake,
             waker,
             wake_in: None,
