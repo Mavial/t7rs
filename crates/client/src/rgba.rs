@@ -8,6 +8,13 @@ pub struct Image {
     pub pixels: Vec<[u8; 4]>,
 }
 
+impl Image {
+    /// The picture as Rune shows it.
+    pub fn to_pixels(&self) -> rune::Pixels {
+        rune::Pixels::from_rgba(self.size[0] as u32, self.size[1] as u32, self.pixels.as_flattened().to_vec())
+    }
+}
+
 /// Straight alpha from premultiplied, rounded to the nearest value.
 #[cfg_attr(not(any(windows, test)), allow(dead_code, reason = "only Windows draws premultiplied icons"))]
 pub fn unmultiply([r, g, b, a]: [u8; 4]) -> [u8; 4] {

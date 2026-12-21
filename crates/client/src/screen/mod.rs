@@ -183,7 +183,7 @@ pub struct ShareStats {
 pub struct Picture {
     pub width: u32,
     pub height: u32,
-    /// `0x00RRGGBB`, row by row, as softbuffer takes them.
+    /// `0x00RRGGBB`, row by row.
     pub pixels: Vec<u32>,
 }
 

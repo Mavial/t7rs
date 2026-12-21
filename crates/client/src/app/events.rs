@@ -13,12 +13,15 @@ use crate::settings::Recent;
 use crate::sounds::Sound;
 
 impl App {
-    pub(super) fn poll_network(&mut self, ctx: &egui::Context) {
+    /// Applies what the network thread reported; true when anything arrived.
+    pub(super) fn poll_network(&mut self) -> bool {
+        let mut arrived = false;
         while let Ok(ev) = self.net.rx.try_recv() {
+            arrived = true;
             match ev {
                 NetEvent::Message(s, msg) if s == self.session => self.on_message(msg),
                 NetEvent::File(s, id, update) if s == self.session => {
-                    self.files.transfer_update(id, update, ctx, &self.net);
+                    self.files.transfer_update(id, update, &self.net);
                 }
                 NetEvent::Ping(s, rtt) if s == self.session => self.ping = Some(rtt),
                 NetEvent::VoicePing(s, rtt) if s == self.session => self.voice.pong(rtt),
@@ -33,6 +36,7 @@ impl App {
                 _ => {} // stale session
             }
         }
+        arrived
     }
 
     pub(super) fn on_closed(&mut self, ended: Ended) {

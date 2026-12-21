@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![allow(dead_code, reason = "the window returns on Rune in the next commit, and with it the code that uses the rest")]
 
 mod app;
 mod audio;
@@ -21,9 +22,7 @@ mod resample;
 mod rgba;
 mod screen;
 mod settings;
-mod shell;
 mod sounds;
-mod theme;
 mod update;
 mod watch;
 
@@ -37,20 +36,16 @@ fn main() {
 
     // Separate settings per profile, e.g. to run two clients on one machine.
     let profile = std::env::var("T7_PROFILE").ok().filter(|p| !p.trim().is_empty());
-    let (store, settings, notice) = settings::Store::open(profile.as_deref().map(str::trim));
+    let (mut store, settings, notice) = settings::Store::open(profile.as_deref().map(str::trim));
     let launch = parse_args();
 
-    let result = shell::run(store, |ctx, wake| {
-        let mut app = app::App::new(ctx, settings, launch, wake);
-        if let Some(notice) = notice {
-            app.tell(notice);
-        }
-        app
-    });
-    if let Err(e) = result {
-        tracing::error!("{e}");
-        std::process::exit(1);
+    let mut app = app::App::new(settings, launch);
+    if let Some(notice) = notice {
+        app.tell(notice);
     }
+    // The window comes back on Rune; until then the client only loads its settings.
+    store.save(app.settings());
+    app.on_exit();
 }
 
 /// `t7-client [ADDRESS] [--nick NAME]`: optionally connect right away.

@@ -1,35 +1,6 @@
 //! The T7 mark: the in-app logo and the window icon.
 
-use egui::{Color32, CornerRadius, Rect, Stroke, pos2};
-
 include!("brand_mark.rs");
-
-pub fn paint(p: &egui::Painter, rect: Rect) {
-    let unit = rect.width() / GRID as f32;
-    let at = |(x, y): (u8, u8)| pos2(rect.left() + f32::from(x) * unit, rect.top() + f32::from(y) * unit);
-    for k in MARK {
-        let rgb = k.rgb();
-        let color = Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
-        match *k {
-            Shape::Rect { x, y, w, h, radius, .. } => {
-                let shape = Rect::from_min_max(at((x, y)), at((x + w, y + h)));
-                let radius = (f32::from(radius) * unit).round().min(255.0) as u8;
-                p.rect_filled(shape, CornerRadius::same(radius), color);
-            }
-            Shape::Line { a, b, width, .. } => {
-                let (a, b, w) = (at(a), at(b), f32::from(width) * unit);
-                p.line_segment([a, b], Stroke::new(w, color));
-                p.circle_filled(a, w / 2.0, color);
-                p.circle_filled(b, w / 2.0, color);
-            }
-        }
-    }
-}
-
-pub fn window_icon() -> Option<winit::window::Icon> {
-    const SIZE: u32 = 64;
-    winit::window::Icon::from_rgba(rasterize(SIZE), SIZE, SIZE).ok()
-}
 
 #[cfg(test)]
 mod tests {

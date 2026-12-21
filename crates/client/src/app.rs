@@ -1,10 +1,9 @@
-//! The client UI: the app's state, and what the window shell calls each frame.
+//! The client UI: the app's state, and what the window shell calls on it.
 //! Each part of the window lives in a submodule.
 
 mod channel_dialog;
 mod chat;
 mod connect;
-pub(crate) mod egui_adapter;
 mod events;
 mod files;
 mod history;
@@ -18,14 +17,12 @@ mod share_picker;
 mod sharing;
 mod shelf;
 mod sidebar;
-#[cfg(test)]
-mod snapshot;
 mod tree;
 mod voice;
 mod whats_new;
-mod widgets;
 
 use std::collections::BTreeSet;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use t7_proto::model::ServerView;
@@ -37,7 +34,7 @@ use crate::hotkey::{Target, Want};
 use crate::net::{Net, ServerKey, SessionId};
 use crate::settings::{Notice, Settings};
 use crate::sounds::{Pack, Resolved, Sound};
-use crate::{audio, sounds, theme};
+use crate::{audio, sounds};
 use channel_dialog::ChannelDialog;
 use chat::{Tab, base_tabs};
 use connect::{CertChange, ConnectForm};
@@ -83,8 +80,7 @@ pub struct App {
     ping: Option<Duration>,
     tabs: Vec<Tab>,
     active_tab: usize,
-    input: String,
-    markdown_cache: egui_commonmark::CommonMarkCache,
+    input: rune::TextEdit,
     files: files::Files,
     focus_input: bool,
     form: Option<ConnectForm>,
@@ -119,9 +115,13 @@ pub struct App {
     quit: bool,
     sharing: Option<sharing::Sharing>,
     watching: Vec<sharing::Watching>,
-    screen_wake: crate::Wake,
-    /// Repaints the window from other threads.
-    repaint: crate::Wake,
+    /// Wakes the UI from other threads once the shell hands over Rune's waker.
+    wake: crate::Wake,
+    waker: Arc<OnceLock<rune::Waker>>,
+    /// The soonest a timer wants the UI to look again, for the shell to schedule.
+    wake_in: Option<Duration>,
+    /// Pixels per point on the window's screen.
+    scale: f32,
     share_picker: Option<share_picker::Picker>,
     share_sources: fn() -> crate::screen::PickerSources,
     shelf: shelf::Shelf,
@@ -132,18 +132,22 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(ctx: &egui::Context, mut settings: Settings, launch: Option<Launch>, screen_wake: crate::Wake) -> Self {
-        theme::apply(ctx);
-        let repaint: crate::Wake = {
-            let ctx = ctx.clone();
-            std::sync::Arc::new(move || ctx.request_repaint())
+    pub fn new(mut settings: Settings, launch: Option<Launch>) -> Self {
+        let waker = Arc::new(OnceLock::<rune::Waker>::new());
+        let wake: crate::Wake = {
+            let waker = waker.clone();
+            Arc::new(move || {
+                if let Some(wake) = waker.get() {
+                    wake();
+                }
+            })
         };
         if settings.nickname.is_empty() {
             settings.nickname =
                 std::env::var("USERNAME").or_else(|_| std::env::var("USER")).unwrap_or_else(|_| "User".into());
         }
-        let playback = audio::Playback::new(repaint.clone());
-        let net = Net::spawn(repaint.clone(), playback.clone());
+        let playback = audio::Playback::new(wake.clone());
+        let net = Net::spawn(wake.clone(), playback.clone());
         let voice = Voice::new(settings.audio.clone(), playback, net.voice_sink());
         let mut app = Self {
             net,
@@ -154,8 +158,7 @@ impl App {
             ping: None,
             tabs: base_tabs(),
             active_tab: 0,
-            input: String::new(),
-            markdown_cache: egui_commonmark::CommonMarkCache::default(),
+            input: rune::TextEdit::default(),
             files: files::Files::default(),
             focus_input: false,
             form: None,
@@ -177,12 +180,14 @@ impl App {
             whats_new: None,
             version: crate::update::VERSION,
             attention: false,
-            updater: crate::update::Updater::start(repaint.clone()),
+            updater: crate::update::Updater::start(wake.clone()),
             quit: false,
             sharing: None,
             watching: Vec::new(),
-            screen_wake,
-            repaint,
+            wake,
+            waker,
+            wake_in: None,
+            scale: 1.0,
             share_picker: None,
             share_sources: crate::screen::picker_sources,
             shelf: shelf::Shelf::new(),
@@ -320,15 +325,14 @@ impl App {
         }
     }
 
-    pub(crate) fn sync_hotkeys(&mut self, ctx: &egui::Context) {
+    /// Registers the background shortcuts the settings ask for; true when one changed.
+    pub(crate) fn sync_hotkeys(&mut self) -> bool {
         if !cfg!(windows) {
-            return;
+            return false;
         }
         let recording = self.capturing_binding();
         let settings = &self.settings;
-        if self.hotkeys.sync(|action| Self::hotkey_want(settings, recording, action)) {
-            ctx.request_repaint();
-        }
+        self.hotkeys.sync(|action| Self::hotkey_want(settings, recording, action))
     }
 
     #[cfg(windows)]
@@ -357,29 +361,19 @@ fn manages(view: &ServerView, scope: Scope) -> bool {
 
 /// What the window shell needs from the app.
 impl App {
-    pub fn ui(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
-        self.poll_network(&ctx);
-        self.sync_screens();
-        self.poll_file_workers(&ctx);
-        self.sync_shelf(&ctx);
-        self.drive_audio(&ctx);
-        self.shortcuts();
-        self.sidebar(ui);
-        self.main_pane(ui);
-        self.connect_dialog(&ctx);
-        self.settings_dialog(&ctx);
-        self.poke_dialog(&ctx);
-        self.moderation_dialog(&ctx);
-        self.server_settings_dialog(&ctx);
-        self.poke_card(&ctx);
-        self.channel_dialog(&ctx);
-        self.file_detail(&ctx);
-        self.delete_dialog(&ctx);
-        self.cert_change_dialog(&ctx);
-        self.outdated_dialog(&ctx);
-        self.whats_new_dialog(&ctx);
-        self.sync_hotkeys(&ctx);
+    /// Hands the app Rune's waker: every thread the app started wakes the UI through it.
+    pub fn set_waker(&self, waker: rune::Waker) {
+        let _ = self.waker.set(waker);
+    }
+
+    /// Asks the shell to look again after `delay`, unless something sooner is due.
+    fn wake_after(&mut self, delay: Duration) {
+        self.wake_in = Some(self.wake_in.map_or(delay, |at| at.min(delay)));
+    }
+
+    /// The soonest a timer wants the UI to look again, once.
+    pub fn take_wake_in(&mut self) -> Option<Duration> {
+        self.wake_in.take()
     }
 
     /// True once after a poke arrived: the shell flashes the taskbar entry.

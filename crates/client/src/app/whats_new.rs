@@ -1,20 +1,13 @@
 //! What's new: the notes in `CHANGELOG.md`, offered once in the sidebar after
 //! T7 updates, and shown again from Settings → About.
 
-use std::ops::Range;
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 
-use egui::text::{LayoutJob, TextFormat};
-use egui::{FontId, Galley, Painter, Rect, Sense, pos2, vec2};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use t7_proto::changelog::{self, Entry};
 use t7_proto::update::parse_version;
 
 use super::App;
-use super::key_bindings::modal_closed;
-use super::widgets::{dialog_footer, dialog_header};
-use crate::bindings::Action;
-use crate::theme::{self, Btn};
 
 /// Built into T7, so no server or `latest.json` can change them.
 static CHANGELOG: LazyLock<Vec<Entry<'static>>> = LazyLock::new(|| {
@@ -37,29 +30,29 @@ fn unseen<'e, 'a>(notes_seen: Option<&str>, running: (u64, u64, u64), entries: &
 
 /// Every entry, newest first, read once when the dialog opens.
 pub(super) struct Dialog {
-    notes: Vec<Note>,
+    pub(super) notes: Vec<Note>,
 }
 
-struct Note {
-    version: String,
+pub(super) struct Note {
+    pub(super) version: String,
     /// What the heading says after the version: its date.
-    date: Option<String>,
+    pub(super) date: Option<String>,
     /// Unseen when the dialog opened.
-    new: bool,
-    sections: Vec<Section>,
+    pub(super) new: bool,
+    pub(super) sections: Vec<Section>,
 }
 
 /// The items under a `### ` heading.
 #[derive(Debug, PartialEq)]
-struct Section {
+pub(super) struct Section {
     /// Empty for items before the first heading.
-    title: String,
-    items: Vec<Vec<Span>>,
+    pub(super) title: String,
+    pub(super) items: Vec<Vec<Span>>,
 }
 
 /// A run of an item's text, styled by what it was in the Markdown.
 #[derive(Debug, PartialEq)]
-enum Span {
+pub(super) enum Span {
     /// `**…**`: the item's lead-in, or the name of something to click.
     Strong(String),
     Text(String),
@@ -135,7 +128,7 @@ fn sections(markdown: &str) -> Vec<Section> {
 }
 
 impl Span {
-    fn text(&self) -> &str {
+    pub(super) fn text(&self) -> &str {
         match self {
             Self::Strong(t) | Self::Text(t) | Self::Code(t) => t,
         }
@@ -177,232 +170,6 @@ fn end_item(sections: &mut Vec<Section>, spans: &mut Vec<Span>) {
     sections.last_mut().expect("a section").items.push(item);
 }
 
-/// Outer width of the dialog, and its least distance from the window's edges.
-const DIALOG_W: f32 = 520.0;
-const WINDOW_MARGIN: f32 = 24.0;
-/// Height of every row of an item, whatever fonts it mixes, so rows are evenly spaced.
-const LINE_H: f32 = 20.0;
-const BULLET_D: f32 = 4.0;
-/// From the bullets' left edge to the items' text.
-const TEXT_X: f32 = 16.0;
-/// Kept clear on the right for the scroll bar.
-const BAR_GUTTER: f32 = 10.0;
-const ITEM_GAP: f32 = 8.0;
-const LABEL_ABOVE: f32 = 14.0;
-const LABEL_BELOW: f32 = 6.0;
-/// Above and below the line between two versions.
-const RULE_GAP: f32 = 16.0;
-const PILL_H: f32 = 18.0;
-const PILL_PAD: f32 = 7.0;
-const TEXT_SIZE: f32 = 13.5;
-const CODE_SIZE: f32 = 12.0;
-const CODE_BG_H: f32 = 16.0;
-/// Left under the last row a viewport shows, clear of the next row's ink and
-/// code backgrounds.
-const BREAK_AIR: f32 = 2.0;
-
-/// The notes laid out at one width, top to bottom.
-struct Page {
-    blocks: Vec<(f32, Block)>,
-    height: f32,
-    /// Where the viewport can end without cutting through a line: under each row.
-    breaks: Vec<f32>,
-}
-
-enum Block {
-    Version {
-        version: Arc<Galley>,
-        date: Option<Arc<Galley>>,
-        new: Option<Arc<Galley>>,
-    },
-    Label(Arc<Galley>),
-    /// `text` leaves room for the code spans, which `code` paints.
-    Item {
-        text: Arc<Galley>,
-        code: Vec<Code>,
-    },
-    Rule,
-}
-
-/// A code span's part on one row of an item, relative to the item's text.
-struct Code {
-    background: Rect,
-    pos: egui::Pos2,
-    text: Arc<Galley>,
-}
-
-impl Page {
-    fn new(p: &Painter, notes: &[Note], width: f32) -> Self {
-        let mut page = Self { blocks: Vec::new(), height: 0.0, breaks: Vec::new() };
-        let text_w = width - TEXT_X - BAR_GUTTER;
-        let row_baseline = baseline(&p.layout_job(LayoutJob::single_section(" ".into(), row_format(theme::TEXT))));
-        for (i, note) in notes.iter().enumerate() {
-            if i > 0 {
-                page.height += RULE_GAP;
-                page.add(Block::Rule, 1.0);
-                page.height += RULE_GAP;
-            }
-            let version = p.layout_no_wrap(note.version.clone(), FontId::proportional(15.0), theme::TEXT);
-            let date = note.date.clone().map(|d| p.layout_no_wrap(d, FontId::proportional(12.0), theme::TEXT_FAINT));
-            let new = note.new.then(|| p.layout_no_wrap("New".into(), FontId::proportional(11.0), theme::ACCENT_TEXT));
-            let height = version.size().y.max(PILL_H);
-            page.add(Block::Version { version, date, new }, height);
-            page.breaks.push(page.height + BREAK_AIR);
-            for section in &note.sections {
-                if section.title.is_empty() {
-                    page.height += ITEM_GAP;
-                } else {
-                    page.height += LABEL_ABOVE;
-                    // The sidebar's group labels, like SERVERS.
-                    let label = section.title.to_uppercase();
-                    let label = p.layout_no_wrap(label, FontId::proportional(11.0), theme::TEXT_FAINT);
-                    let height = label.size().y;
-                    page.add(Block::Label(label), height);
-                    page.height += LABEL_BELOW;
-                }
-                for (i, item) in section.items.iter().enumerate() {
-                    if i > 0 {
-                        page.height += ITEM_GAP;
-                    }
-                    let (job, code) = item_job(item, text_w);
-                    let text = p.layout_job(job);
-                    let code = code_spans(p, &text, &code, row_baseline);
-                    let top = page.height;
-                    page.breaks.extend(text.rows.iter().map(|row| top + row.rect().bottom() + BREAK_AIR));
-                    let height = text.size().y;
-                    page.add(Block::Item { text, code }, height);
-                }
-            }
-        }
-        page
-    }
-
-    fn add(&mut self, block: Block, height: f32) {
-        self.blocks.push((self.height, block));
-        self.height += height;
-    }
-
-    /// The tallest viewport up to `max` that ends under a row.
-    fn viewport(&self, max: f32) -> f32 {
-        if self.height <= max {
-            return self.height;
-        }
-        self.breaks.iter().copied().filter(|&b| b <= max).reduce(f32::max).unwrap_or(max)
-    }
-
-    fn show(&self, ui: &mut egui::Ui) {
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), self.height), Sense::hover());
-        let p = ui.painter();
-        for (y, block) in &self.blocks {
-            let top = rect.left_top() + vec2(0.0, *y);
-            match block {
-                Block::Version { version, date, new } => {
-                    let center_y = top.y + version.size().y.max(PILL_H) / 2.0;
-                    let pos = pos2(top.x, center_y - version.size().y / 2.0);
-                    let mut right = pos.x + version.size().x;
-                    if let Some(date) = date {
-                        // On the version's baseline.
-                        let y = pos.y + baseline(version) - baseline(date);
-                        p.galley(pos2(right + 8.0, y), date.clone(), theme::TEXT_FAINT);
-                        right += 8.0 + date.size().x;
-                    }
-                    p.galley(pos, version.clone(), theme::TEXT);
-                    if let Some(new) = new {
-                        let pill = Rect::from_min_size(
-                            pos2(right + 8.0, center_y - PILL_H / 2.0),
-                            vec2(new.size().x + 2.0 * PILL_PAD, PILL_H),
-                        );
-                        p.rect_filled(pill, PILL_H / 2.0, theme::ACCENT_BG);
-                        p.galley(pill.center() - new.size() / 2.0, new.clone(), theme::ACCENT_TEXT);
-                    }
-                }
-                Block::Label(label) => {
-                    p.galley(top, label.clone(), theme::TEXT_FAINT);
-                }
-                Block::Item { text, code } => {
-                    let first = text.rows.first().map_or(LINE_H / 2.0, |row| row.rect().center().y);
-                    p.circle_filled(pos2(top.x + BULLET_D / 2.0, top.y + first), BULLET_D / 2.0, theme::TEXT_FAINT);
-                    let origin = top + vec2(TEXT_X, 0.0);
-                    p.galley(origin, text.clone(), theme::TEXT_DIM);
-                    for code in code {
-                        p.rect_filled(code.background.translate(origin.to_vec2()), 4.0, theme::SURFACE_ACTIVE);
-                        p.galley(origin + code.pos.to_vec2(), code.text.clone(), theme::TEXT);
-                    }
-                }
-                Block::Rule => {
-                    p.rect_filled(Rect::from_min_size(top, vec2(rect.width(), 1.0)), 0.0, theme::BORDER);
-                }
-            }
-        }
-    }
-}
-
-/// Distance from a one-line galley's top to its baseline.
-fn baseline(galley: &Galley) -> f32 {
-    galley.rows.first().and_then(|row| row.glyphs.first()).map_or(0.0, |g| g.pos.y)
-}
-
-/// Every row of an item is `LINE_H` tall, whatever fonts it mixes.
-fn row_format(color: egui::Color32) -> TextFormat {
-    TextFormat { font_id: FontId::proportional(TEXT_SIZE), color, line_height: Some(LINE_H), ..Default::default() }
-}
-
-/// One item as one job, and the characters of each code span with the
-/// no-break space on either side that pads its background. The job only
-/// keeps room for the code: centered in the row like the job would put it,
-/// it would sit higher than the text around it.
-fn item_job(item: &[Span], width: f32) -> (LayoutJob, Vec<Range<usize>>) {
-    let mut job = LayoutJob::default();
-    job.wrap.max_width = width;
-    let mut code = Vec::new();
-    let mut chars = 0;
-    for span in item {
-        let text = span.text();
-        let count = text.chars().count();
-        match span {
-            Span::Strong(_) => job.append(text, 0.0, row_format(theme::TEXT)),
-            Span::Text(_) => job.append(text, 0.0, row_format(theme::TEXT_DIM)),
-            Span::Code(_) => {
-                let font_id = FontId::monospace(CODE_SIZE);
-                job.append("\u{a0}", 0.0, row_format(theme::TEXT));
-                job.append(text, 0.0, TextFormat { font_id, ..row_format(egui::Color32::TRANSPARENT) });
-                job.append("\u{a0}", 0.0, row_format(theme::TEXT));
-                code.push(chars..chars + count + 2);
-                chars += 2;
-            }
-        }
-        chars += count;
-    }
-    (job, code)
-}
-
-/// Each row's part of each code span: its text on the row's baseline, and a
-/// background `CODE_BG_H` tall that never makes the row taller.
-fn code_spans(p: &Painter, galley: &Galley, code: &[Range<usize>], row_baseline: f32) -> Vec<Code> {
-    let mut spans = Vec::new();
-    let mut first = 0;
-    for row in &galley.rows {
-        let in_row = |range: Range<usize>| {
-            row.glyphs.iter().enumerate().filter(move |(i, _)| range.contains(&(first + i))).map(|(_, g)| g)
-        };
-        for range in code {
-            let padded = in_row(range.clone());
-            let Some((left, right)) = padded.map(|g| (g.pos.x, g.max_x())).reduce(|(l, _), (_, r)| (l, r)) else {
-                continue;
-            };
-            let mut inner = in_row(range.start + 1..range.end - 1).peekable();
-            let Some(x) = inner.peek().map(|g| g.pos.x) else { continue };
-            let text = p.layout_no_wrap(inner.map(|g| g.chr).collect(), FontId::monospace(CODE_SIZE), theme::TEXT);
-            let pos = row.pos + vec2(x, row_baseline - baseline(&text));
-            let center = pos2(row.pos.x + f32::midpoint(left, right), pos.y + text.size().y / 2.0);
-            let background = Rect::from_center_size(center, vec2(right - left, CODE_BG_H));
-            spans.push(Code { background, pos, text });
-        }
-        first += row.glyphs.len() + usize::from(row.ends_with_newline);
-    }
-    spans
-}
-
 impl App {
     /// What T7 offers until the person opens or closes it.
     pub(super) fn unseen_notes(&self) -> &'static [Entry<'static>] {
@@ -422,39 +189,10 @@ impl App {
             self.settings.notes_seen = Some(self.version.to_owned());
         }
     }
-
-    pub(super) fn whats_new_dialog(&mut self, ctx: &egui::Context) {
-        let Some(dialog) = &self.whats_new else { return };
-        let window = ctx.content_rect().size();
-        let width = DIALOG_W.min(window.x - 2.0 * WINDOW_MARGIN);
-        let max_h = (window.y - 200.0).clamp(140.0, 520.0);
-        let mut close = false;
-        let modal = theme::modal("whats-new").show(ctx, |ui| {
-            ui.set_width(width - theme::modal_frame().total_margin().sum().x);
-            dialog_header(ui, "What's new", "");
-            let page = Page::new(ui.painter(), &dialog.notes, ui.available_width());
-            let viewport = page.viewport(max_h);
-            // Exactly `viewport` tall from the first frame, while the modal
-            // still has less room than that.
-            let scroll = egui::ScrollArea::vertical().min_scrolled_height(viewport).max_height(viewport);
-            let scroll = scroll.auto_shrink(false);
-            let shown = scroll.show(ui, |ui| page.show(ui)).inner_rect;
-            if page.height > viewport {
-                let line = Rect::from_min_size(shown.left_bottom(), vec2(shown.width(), 1.0));
-                ui.painter().rect_filled(line, 0.0, theme::BORDER);
-            }
-            dialog_footer(ui, |ui| close = ui.add(Btn::secondary("Close")).clicked());
-        });
-        if close || modal_closed(&modal, self.pressed.contains(&Action::DismissDialog)) {
-            self.whats_new = None;
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use t7_proto::model::ServerView;
     use t7_proto::perms::Permissions;
     use t7_proto::{PROTOCOL_VERSION, ServerInfo};
@@ -531,7 +269,7 @@ mod tests {
     /// T7 0.12.0, whose notes are in `CHANGELOG.md`.
     fn running_0_12(notes_seen: Option<&str>) -> App {
         let settings = Settings { notes_seen: notes_seen.map(str::to_owned), ..Settings::default() };
-        let mut app = App::new(&egui::Context::default(), settings, None, Arc::new(|| {}));
+        let mut app = App::new(settings, None);
         app.version = "0.12.0";
         app
     }

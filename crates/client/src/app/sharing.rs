@@ -1,16 +1,14 @@
 use std::sync::Arc;
 
-use egui::{Align2, Color32, CornerRadius, FontId, PopupCloseBehavior, RectAlign, RichText, Sense, vec2};
 use t7_proto::model::ServerView;
 use t7_proto::{C2S, ClientId, MAX_WATCHED, Speech};
 
 use super::chat::LineKind;
 use super::share_picker::Picker;
-use super::widgets::{icon_button, mic_held, toggle};
+
 use super::{App, Conn};
-use crate::icons::Icon;
 use crate::screen::{Quality, Share, Source};
-use crate::theme;
+
 use crate::watch::{self, Frames, Stream};
 
 pub(super) const QUALITIES: [(Quality, &str); 3] =
@@ -21,7 +19,7 @@ pub(super) struct Sharing {
     state: ShareState,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ShareState {
     Requested,
     Live,
@@ -38,7 +36,8 @@ pub(super) struct Watching {
     pub(super) frames: Arc<Frames>,
 }
 
-fn cannot_share(app: &App) -> Option<&'static str> {
+/// Why you can't share your screen right now, if you can't.
+pub(super) fn cannot_share(app: &App) -> Option<&'static str> {
     if !cfg!(windows) {
         Some("Screen sharing is Windows-only for now")
     } else if !matches!(app.conn, Conn::Connected { .. }) {
@@ -83,7 +82,7 @@ impl App {
             let line = format!("You can watch {MAX_WATCHED} screens at once. Close one to watch {name}'s.");
             return self.push(tab, LineKind::System, line);
         }
-        match watch::start(self.screen_wake.clone()) {
+        match watch::start(self.wake.clone()) {
             Ok((frames, sink)) => {
                 self.net.watch(sharer, sink);
                 self.watching.push(Watching { sharer, frames });
@@ -95,10 +94,35 @@ impl App {
         }
     }
 
-    fn start_sharing(&mut self, source: Source, ctx: &egui::Context) {
+    /// Opens the list of what to share, gathering it if it isn't open yet.
+    pub(super) fn open_share_picker(&mut self) {
+        if self.share_picker.is_none() {
+            self.share_picker = Some(Picker::open(self.wake.clone(), self.share_sources));
+        }
+    }
+
+    pub(super) fn close_share_picker(&mut self) {
+        self.share_picker = None;
+    }
+
+    /// True when the open picker's sources arrived.
+    pub(super) fn poll_share_picker(&mut self) -> bool {
+        if cannot_share(self).is_some() {
+            return self.share_picker.take().is_some();
+        }
+        self.share_picker.as_mut().is_some_and(Picker::poll_arrived)
+    }
+
+    /// Shares `source`, closing the picker.
+    pub(super) fn share(&mut self, source: Source) {
+        self.share_picker = None;
+        self.start_sharing(source);
+    }
+
+    fn start_sharing(&mut self, source: Source) {
         let video = self.net.video_sink();
-        let ctx = ctx.clone();
-        match Share::start(source, self.settings.screen_quality, move |au| video(au), move || ctx.request_repaint()) {
+        let wake = self.wake.clone();
+        match Share::start(source, self.settings.screen_quality, move |au| video(au), move || wake()) {
             Ok(share) => {
                 tracing::info!(encoder = share.encoder(), "sharing the screen");
                 self.net.send(C2S::SetSharing(true));
@@ -111,7 +135,7 @@ impl App {
         }
     }
 
-    fn stop_sharing(&mut self) {
+    pub(super) fn stop_sharing(&mut self) {
         let Some(sharing) = self.sharing.take() else { return };
         self.net.send(C2S::SetSharing(false));
         let stats = sharing.share.take_stats();
@@ -141,8 +165,12 @@ impl App {
         }
     }
 
-    pub(super) fn sync_screens(&mut self) {
+    /// Ends a share the server or the system ended, and stops watching who left;
+    /// true when anything stopped.
+    pub(super) fn sync_screens(&mut self) -> bool {
         let shared = self.view.as_ref().and_then(ServerView::me).map(|c| c.sharing);
+        let watched = self.watching.len();
+        let was_sharing = self.sharing.as_ref().map(|s| s.state);
         if let Some(sharing) = &mut self.sharing {
             if shared == Some(true) {
                 sharing.state = ShareState::Live;
@@ -163,64 +191,6 @@ impl App {
         for sharer in gone {
             self.stop_watching(sharer);
         }
+        self.watching.len() != watched || self.sharing.as_ref().map(|s| s.state) != was_sharing
     }
-
-    pub(super) fn share_button(&mut self, ui: &mut egui::Ui) {
-        if let Some(tip) = cannot_share(self) {
-            self.share_picker = None;
-            return mic_held(ui, Icon::Screen, theme::TEXT_FAINT, tip);
-        }
-        if self.sharing.is_some() {
-            let mut on = true;
-            if toggle(ui, &mut on, Icon::Screen, Icon::ScreenStop, theme::RED, "Stop sharing your screen") {
-                self.stop_sharing();
-            }
-            return;
-        }
-        let resp = icon_button(ui, Icon::Screen, "Share your screen");
-        let mut picked = None;
-        let arrived = self.share_picker.as_mut().is_some_and(|picker| picker.poll_arrived(ui.ctx()));
-        let popup = egui::Popup::menu(&resp)
-            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-            .align(RectAlign::TOP_END)
-            .sizing_pass(arrived)
-            .show(|ui| {
-                ui.set_width(320.0);
-                ui.strong("Share your screen");
-                ui.label(RichText::new("Quality").size(11.5).color(theme::TEXT_FAINT));
-                theme::segmented(ui, &mut self.settings.screen_quality, &QUALITIES);
-                let picker = self.share_picker.get_or_insert_with(|| Picker::open(ui.ctx(), self.share_sources));
-                picked = picker.show(ui);
-                if picked.is_some() {
-                    ui.close();
-                }
-            });
-        if popup.is_none() || !egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp)) {
-            self.share_picker = None;
-        }
-        if let Some(source) = picked {
-            self.start_sharing(source, ui.ctx());
-        }
-    }
-}
-
-/// LIVE in white on red, or WATCHING in red outline once you watch it.
-pub(super) fn live_badge(p: &egui::Painter, at: egui::Pos2, watching: bool) -> egui::Rect {
-    let (text, color) = if watching { ("WATCHING", theme::RED) } else { ("LIVE", Color32::WHITE) };
-    let galley = p.layout_no_wrap(text.into(), FontId::proportional(9.5), color);
-    let rect = egui::Rect::from_min_size(at - vec2(0.0, 7.0), vec2(galley.size().x + 8.0, 14.0));
-    if watching {
-        p.rect_stroke(rect, CornerRadius::same(3), egui::Stroke::new(1.0, theme::RED), egui::StrokeKind::Inside);
-    } else {
-        p.rect_filled(rect, CornerRadius::same(3), theme::RED);
-    }
-    p.galley(Align2::CENTER_CENTER.anchor_size(rect.center(), galley.size()).min, galley, color);
-    rect
-}
-
-pub(super) fn live_badge_clicked(ui: &egui::Ui, rect: egui::Rect, id: egui::Id, tip: &str, watchable: bool) -> bool {
-    let sense = if watchable { Sense::click() } else { Sense::hover() };
-    let resp = ui.interact(rect, id, sense).on_hover_text(tip);
-    let resp = if watchable { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
-    resp.clicked()
 }
