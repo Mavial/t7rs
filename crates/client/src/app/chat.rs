@@ -1013,4 +1013,32 @@ mod tests {
             assert_eq!(scale < 0.999, !reduced, "reduced motion {reduced}: scale {scale}");
         }
     }
+
+    #[test]
+    fn typing_reaches_the_message_box_and_the_editor_without_a_click() {
+        use rune::{Key, Mods};
+        let mut app = harness::connected();
+        // As joining a server asks.
+        app.focus_input = true;
+        let mut rt = harness::runtime(app, harness::LARGE);
+        harness::settle(&mut rt);
+        harness::type_text(&mut rt, "hi");
+        assert_eq!(rt.state.input.text, "hi", "the message box has the keys on joining");
+        harness::click(&mut rt, "tab-0");
+        harness::type_text(&mut rt, " all");
+        assert_eq!(rt.state.input.text, "hi all", "and after choosing a tab");
+        harness::press(&mut rt, Key::Enter, Mods::NONE);
+        assert_eq!(rt.state.input.text, "", "sent");
+        harness::type_text(&mut rt, "again");
+        assert_eq!(rt.state.input.text, "again", "and after sending");
+
+        harness::click(&mut rt, "tab-1");
+        harness::press(&mut rt, Key::Backspace, Mods::CMD);
+        harness::settle(&mut rt);
+        harness::press(&mut rt, Key::Up, Mods::NONE);
+        harness::settle(&mut rt);
+        harness::type_text(&mut rt, "!");
+        let text = rt.state.editing.as_ref().map(|e| e.text.text.as_str());
+        assert_eq!(text, Some("two minutes, grabbing a drink!"), "the editor has the keys once it opens");
+    }
 }
