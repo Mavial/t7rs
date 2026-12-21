@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use rune::{Color, Cursor, El, Live, PointerButton, ScrollSpec, Transition, col, el, row, text};
 use rune_kit::{
-    CodecDraft, ControlSize, Kit, Link, NumberField, NumberFieldCodec, NumberFieldState, SegmentedControl, Select,
-    SelectAppearance, SelectOption, SelectState, Slider, Switch,
+    CodecDraft, ControlSize, Kit, Link, NumberField, NumberFieldCodec, NumberFieldState, ScrollBar, ScrollBarStyle,
+    SegmentedControl, Select, SelectAppearance, SelectOption, SelectState, Slider, Switch,
 };
 use t7_proto::{ClientId, Speech};
 
@@ -459,7 +459,13 @@ pub(super) fn settings_dialog(app: &App, ui: &mut Ui) {
         .transition(Transition::offset(0.0, 6.0).combined(Transition::opacity()))
         // The page's left inset sits inside the scroll area, so a row's
         // highlight can reach past the text it lights up.
-        .child(body.pl(space::SM).pr(space::MD).pb(space::XS));
+        .child(body.pl(space::SM).pr(space::MD).pb(space::XS))
+        // A page taller than the dialog fades at the cut edge and keeps its
+        // scroll bar showing, as egui's did.
+        .scroll_edge_fade(24.0)
+        .scroll_bar_styled(
+            ScrollBarStyle::from_kit(kit()).thumb(c.text_faint).thumb_hover(c.text_muted).always_visible(),
+        );
     let done = widgets::primary("Done")
         .on_press(|app: &mut App| app.close_settings())
         .build(kit())
