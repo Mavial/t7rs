@@ -21,6 +21,8 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use sha2::{Digest, Sha256};
 use t7_proto::update::{Manifest, current_target, from_hex, parse_version, signed_message, to_hex};
 
+use crate::Wake;
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const ENABLED: bool = option_env!("T7_RELEASE").is_some();
 const MANIFEST_URL: &str = "https://github.com/Mavial/t7rs/releases/latest/download/latest.json";
@@ -57,7 +59,7 @@ pub struct Updater {
 }
 
 impl Updater {
-    pub fn start(ctx: egui::Context) -> Self {
+    pub fn start(repaint: Wake) -> Self {
         remove_previous_version();
         let status = Arc::new(Mutex::new(Status::Idle));
         if !ENABLED {
@@ -73,7 +75,7 @@ impl Updater {
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 }
                 if !matches!(*shared.lock().unwrap(), Status::Ready(_)) {
-                    check(&shared, &ctx);
+                    check(&shared, &repaint);
                 }
                 wait = CHECK_EVERY;
             }
@@ -128,17 +130,17 @@ impl Updater {
     }
 }
 
-fn set(status: &Mutex<Status>, ctx: &egui::Context, value: Status) {
+fn set(status: &Mutex<Status>, repaint: &Wake, value: Status) {
     *status.lock().unwrap() = value;
-    ctx.request_repaint();
+    repaint();
 }
 
-fn check(status: &Mutex<Status>, ctx: &egui::Context) {
-    set(status, ctx, Status::Checking);
+fn check(status: &Mutex<Status>, repaint: &Wake) {
+    set(status, repaint, Status::Checking);
     let result = match fetch_newer() {
         Ok(None) => Status::UpToDate,
         Ok(Some((release, url, sha256, signature))) => {
-            set(status, ctx, Status::Downloading(release.clone()));
+            set(status, repaint, Status::Downloading(release.clone()));
             match download(&release.version, &url, &sha256, &signature) {
                 Ok(()) => Status::Ready(release),
                 Err(e) => Status::Failed(e),
@@ -149,7 +151,7 @@ fn check(status: &Mutex<Status>, ctx: &egui::Context) {
     if let Status::Failed(e) = &result {
         tracing::warn!("update check: {e}");
     }
-    set(status, ctx, result);
+    set(status, repaint, result);
 }
 
 fn agent() -> ureq::Agent {

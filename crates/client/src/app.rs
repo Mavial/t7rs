@@ -119,7 +119,9 @@ pub struct App {
     quit: bool,
     sharing: Option<sharing::Sharing>,
     watching: Vec<sharing::Watching>,
-    screen_wake: crate::watch::Wake,
+    screen_wake: crate::Wake,
+    /// Repaints the window from other threads.
+    repaint: crate::Wake,
     share_picker: Option<share_picker::Picker>,
     share_sources: fn() -> crate::screen::PickerSources,
     shelf: shelf::Shelf,
@@ -130,19 +132,18 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(
-        ctx: &egui::Context,
-        mut settings: Settings,
-        launch: Option<Launch>,
-        screen_wake: crate::watch::Wake,
-    ) -> Self {
+    pub fn new(ctx: &egui::Context, mut settings: Settings, launch: Option<Launch>, screen_wake: crate::Wake) -> Self {
         theme::apply(ctx);
+        let repaint: crate::Wake = {
+            let ctx = ctx.clone();
+            std::sync::Arc::new(move || ctx.request_repaint())
+        };
         if settings.nickname.is_empty() {
             settings.nickname =
                 std::env::var("USERNAME").or_else(|_| std::env::var("USER")).unwrap_or_else(|_| "User".into());
         }
-        let playback = audio::Playback::new(ctx.clone());
-        let net = Net::spawn(ctx.clone(), playback.clone());
+        let playback = audio::Playback::new(repaint.clone());
+        let net = Net::spawn(repaint.clone(), playback.clone());
         let voice = Voice::new(settings.audio.clone(), playback, net.voice_sink());
         let mut app = Self {
             net,
@@ -176,11 +177,12 @@ impl App {
             whats_new: None,
             version: crate::update::VERSION,
             attention: false,
-            updater: crate::update::Updater::start(ctx.clone()),
+            updater: crate::update::Updater::start(repaint.clone()),
             quit: false,
             sharing: None,
             watching: Vec::new(),
             screen_wake,
+            repaint,
             share_picker: None,
             share_sources: crate::screen::picker_sources,
             shelf: shelf::Shelf::new(),

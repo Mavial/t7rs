@@ -101,7 +101,7 @@ impl App {
     fn ask_still(&mut self, sharer: ClientId, ctx: &egui::Context) {
         self.shelf.card(sharer).expect("a card for each sharer asked").asked = Some(Instant::now());
         let size = still_size(ctx.pixels_per_point());
-        let sink = preview::spawn_decode(sharer, size, self.shelf.still_tx.clone(), ctx.clone());
+        let sink = preview::spawn_decode(sharer, size, self.shelf.still_tx.clone(), self.repaint.clone());
         self.net.preview(sharer, sink);
     }
 

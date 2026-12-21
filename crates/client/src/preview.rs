@@ -4,13 +4,14 @@ use std::time::Instant;
 use egui::{Color32, ColorImage};
 use t7_proto::ClientId;
 
+use crate::Wake;
 use crate::net::PreviewSink;
 use crate::screen::scale::{Area, Scaler};
 use crate::screen::{AccessUnit, Decoder, Picture};
 
 pub type Still = (ClientId, ColorImage);
 
-pub fn spawn_decode(sharer: ClientId, size: [usize; 2], stills: Sender<Still>, ctx: egui::Context) -> PreviewSink {
+pub fn spawn_decode(sharer: ClientId, size: [usize; 2], stills: Sender<Still>, repaint: Wake) -> PreviewSink {
     Box::new(move |au| {
         let decode = move || {
             let started = Instant::now();
@@ -18,7 +19,7 @@ pub fn spawn_decode(sharer: ClientId, size: [usize; 2], stills: Sender<Still>, c
                 Ok(image) => {
                     tracing::debug!(sharer, bytes = au.data.len(), took = ?started.elapsed(), "screen preview");
                     if stills.send((sharer, image)).is_ok() {
-                        ctx.request_repaint();
+                        repaint();
                     }
                 }
                 Err(e) => tracing::warn!("screen preview: {e}"),

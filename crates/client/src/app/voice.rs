@@ -189,7 +189,7 @@ impl App {
         let finishing = v.engine.is_some() && v.playback.effects_active();
         let wanted = connected || self.settings_dialog.is_some() || finishing;
         if wanted && v.engine.is_none() {
-            v.engine = Some(audio::Engine::start(&v.shared, &v.playback, v.sink.clone(), ctx));
+            v.engine = Some(audio::Engine::start(&v.shared, &v.playback, v.sink.clone(), &self.repaint));
         } else if !wanted {
             v.engine = None;
             v.playback.clear_effects();

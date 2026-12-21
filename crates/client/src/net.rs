@@ -1,6 +1,6 @@
 //! Networking runs on its own thread with a small single-threaded tokio
 //! runtime, so the UI thread never blocks on I/O. The UI talks to it through
-//! channels and gets woken up (`request_repaint`) only when something arrives.
+//! channels and wakes it only when something arrives.
 //!
 //! Each session has a TLS control connection and, once welcomed, a UDP voice
 //! link to the same server address.
@@ -23,6 +23,7 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 
+use crate::Wake;
 use crate::audio::{Playback, VoiceSink};
 use crate::file_transfer;
 use crate::screen::AccessUnit;
@@ -122,7 +123,7 @@ pub struct VideoSent {
 }
 
 impl Net {
-    pub fn spawn(ctx: egui::Context, playback: Arc<Playback>) -> Self {
+    pub fn spawn(repaint: Wake, playback: Arc<Playback>) -> Self {
         let (tx, cmd_rx) = mpsc::unbounded_channel();
         let (ev_tx, rx) = std_mpsc::channel();
         let viewer = Arc::new(Mutex::new(Viewer::default()));
@@ -136,7 +137,7 @@ impl Net {
                     .enable_all()
                     .build()
                     .expect("failed to start network runtime");
-                rt.block_on(command_loop(cmd_rx, Events { tx: ev_tx, ctx }, playback, net_viewer, net_sent));
+                rt.block_on(command_loop(cmd_rx, Events { tx: ev_tx, repaint }, playback, net_viewer, net_sent));
             })
             .expect("failed to spawn network thread");
         Self {
@@ -312,13 +313,13 @@ impl Viewer {
 #[derive(Clone)]
 struct Events {
     tx: std_mpsc::Sender<NetEvent>,
-    ctx: egui::Context,
+    repaint: Wake,
 }
 
 impl Events {
     fn emit(&self, ev: NetEvent) {
         if self.tx.send(ev).is_ok() {
-            self.ctx.request_repaint();
+            (self.repaint)();
         }
     }
 }
@@ -692,8 +693,8 @@ mod tests {
             write_frame(&mut stream, &S2C::UpdateRequired { min_protocol: PROTOCOL_VERSION + 1 }).await.unwrap();
             let _ = read_frame::<_, C2S>(&mut stream, &mut Vec::new()).await;
         });
-        let ctx = egui::Context::default();
-        let mut net = Net::spawn(ctx.clone(), Playback::new(ctx));
+        let repaint: Wake = Arc::new(|| {});
+        let mut net = Net::spawn(repaint.clone(), Playback::new(repaint));
         let session = net.connect(address, "a".into(), None, None, IdentityKey::from_seed([1; 32]));
         let ended = loop {
             match net.rx.recv_timeout(Duration::from_secs(5)).expect("the session ends") {

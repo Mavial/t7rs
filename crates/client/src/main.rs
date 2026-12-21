@@ -26,6 +26,9 @@ mod theme;
 mod update;
 mod watch;
 
+/// Wakes the UI from another thread, so it looks at what changed.
+pub type Wake = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()))
@@ -36,7 +39,7 @@ fn main() {
     let (store, settings, notice) = settings::Store::open(profile.as_deref().map(str::trim));
     let launch = parse_args();
 
-    let result = shell::run(egui::Context::default(), store, |ctx, wake| {
+    let result = shell::run(store, |ctx, wake| {
         let mut app = app::App::new(ctx, settings, launch, wake);
         if let Some(notice) = notice {
             app.tell(notice);

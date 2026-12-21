@@ -51,10 +51,10 @@ struct Shell {
 /// Runs the UI until the window closes. `make_app` runs after the repaint
 /// wakeup is wired, so nothing the app starts can miss a repaint.
 pub fn run(
-    ctx: egui::Context,
     store: Store,
-    make_app: impl FnOnce(&egui::Context, watch::Wake) -> App,
+    make_app: impl FnOnce(&egui::Context, crate::Wake) -> App,
 ) -> Result<(), winit::error::EventLoopError> {
+    let ctx = egui::Context::default();
     let mut builder = EventLoop::<Wake>::with_user_event();
     // The proxy only exists once the loop is built, and the hook is installed before that.
     #[cfg(windows)]

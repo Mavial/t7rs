@@ -23,8 +23,6 @@ use crate::screen::scale::{Area, Scaler};
 use crate::screen::{AccessUnit, Decoder, Picture};
 use crate::theme;
 
-pub type Wake = Arc<dyn Fn() + Send + Sync>;
-
 const QUEUE: usize = 4;
 
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
@@ -61,7 +59,7 @@ impl Frames {
 
 /// Starts decoding a screen on its own thread. The returned sink goes to the
 /// net layer; the thread ends when the sink is dropped.
-pub fn start(wake: Wake) -> Result<(Arc<Frames>, ScreenSink), String> {
+pub fn start(wake: crate::Wake) -> Result<(Arc<Frames>, ScreenSink), String> {
     let decoder = Decoder::new()?;
     let frames = Arc::new(Frames::default());
     let failed = Arc::new(AtomicBool::new(false));
