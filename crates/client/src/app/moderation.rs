@@ -236,6 +236,7 @@ fn reason_field(reason: &rune::TextEdit) -> El {
             Some(Moderation::Kick { reason, .. } | Moderation::Ban { reason, .. }) => Some(reason),
             None => None,
         })
+        .autofocus()
         .build(kit())
         .key("dialog-moderation-reason");
     widgets::field("Reason", input)
@@ -250,6 +251,7 @@ pub(super) fn poke_dialog(app: &App, ui: &mut Ui) {
         .max_len(t7_proto::MAX_POKE_LEN)
         .width(None)
         .on_edit_opt(|app: &mut App| app.poke_form.as_mut().map(|form| &mut form.message))
+        .autofocus()
         .build(kit())
         .key("dialog-poke-message");
     widgets::dialog(kind, &format!("Poke {}", form.name))
@@ -544,5 +546,22 @@ mod tests {
     fn the_ban_button_says_how_long() {
         assert_eq!(ban_button(Some(86_400)), "Ban for 1 day");
         assert_eq!(ban_button(None), "Ban permanently");
+    }
+
+    #[test]
+    fn kicking_or_poking_opens_with_the_caret_in_the_text_field() {
+        use super::super::harness::{LARGE, connected, runtime, settle, type_text};
+        let mut rt = runtime(connected(), LARGE);
+        settle(&mut rt);
+        rt.state.open_kick(4, false);
+        settle(&mut rt);
+        type_text(&mut rt, "afk");
+        let Some(Moderation::Kick { reason, .. }) = &rt.state.moderation else { panic!("the kick is open") };
+        assert_eq!(reason.text, "afk", "typing right away gives the reason");
+        rt.state.moderation = None;
+        rt.state.open_poke(4);
+        settle(&mut rt);
+        type_text(&mut rt, "hey");
+        assert_eq!(rt.state.poke_form.as_ref().expect("the poke is open").message.text, "hey");
     }
 }

@@ -398,6 +398,7 @@ pub(super) fn channel_dialog(app: &App, ui: &mut Ui) {
                     Some(ChannelDialog::Password { password, .. }) => Some(password),
                     _ => None,
                 })
+                .autofocus()
                 .build(kit())
                 .key("dialog-channel-password");
             let ready = !password.text.is_empty();
@@ -429,6 +430,7 @@ pub(super) fn channel_dialog(app: &App, ui: &mut Ui) {
                     Some(ChannelDialog::ClaimOwnership { token, .. }) => Some(token),
                     _ => None,
                 })
+                .autofocus()
                 .build(kit())
                 .key("dialog-channel-token");
             let ready = !token.text.trim().is_empty();
@@ -549,6 +551,7 @@ fn channel_fields(form: &ChannelForm, cx: &FormContext) -> El {
         .width(None)
         .disabled(!cx.may_rename)
         .on_edit_opt(|app: &mut App| form_mut(app).map(|form| &mut form.name))
+        .autofocus()
         .build(kit())
         .key("channel-name");
     let topic = TextInput::new(&form.topic)
@@ -899,5 +902,26 @@ mod tests {
             delete_note(&names(&["A", "B", "C", "D"]), 1, "Lobby"),
             "A, B and 2 more are deleted with it. The person inside moves to Lobby."
         );
+    }
+
+    #[test]
+    fn a_channel_dialog_opens_with_the_caret_in_its_first_field() {
+        use super::super::harness::{LARGE, connected, runtime, settle, type_text};
+        let mut rt = runtime(connected(), LARGE);
+        settle(&mut rt);
+        rt.state.open_create_channel(Some(2));
+        settle(&mut rt);
+        type_text(&mut rt, "Squad");
+        let Some(ChannelDialog::Form(form)) = &rt.state.channel_dialog else { panic!("the form is open") };
+        assert_eq!(form.name.text, "Squad", "typing right away names the channel");
+        rt.state.channel_dialog = None;
+        settle(&mut rt);
+        rt.state.open_claim_ownership();
+        settle(&mut rt);
+        type_text(&mut rt, "t0ken");
+        let Some(ChannelDialog::ClaimOwnership { token, .. }) = &rt.state.channel_dialog else {
+            panic!("the claim is open")
+        };
+        assert_eq!(token.text, "t0ken", "the hidden token field takes the paste right away");
     }
 }

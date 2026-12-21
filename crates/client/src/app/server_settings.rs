@@ -372,7 +372,10 @@ fn new_role(app: &App, s: &ServerSettings) -> El {
             .control_size(ControlSize::Small)
             .on_press(|app: &mut App| {
                 if let Some(settings) = settings_mut(app) {
-                    settings.adding_role = Some(rune::TextEdit::default());
+                    // The field takes the caret as it replaces the button.
+                    let mut name = rune::TextEdit::default();
+                    name.focused = true;
+                    settings.adding_role = Some(name);
                 }
             })
             .build(kit())
@@ -385,8 +388,7 @@ fn new_role(app: &App, s: &ServerSettings) -> El {
         .width(None)
         .on_edit_opt(|app: &mut App| settings_mut(app)?.adding_role.as_mut())
         .build(kit())
-        .key(ROLE_NAME)
-        .autofocus();
+        .key(ROLE_NAME);
     let ready = !name.text.trim().is_empty();
     let add = widgets::primary("Add")
         .control_size(ControlSize::Small)
@@ -727,5 +729,19 @@ mod tests {
         ] {
             assert_eq!(s.role_submit_action(focus), expected);
         }
+    }
+
+    #[test]
+    fn new_role_puts_the_caret_in_its_name_field() {
+        use super::super::harness::{LARGE, click, connected, runtime, settle, type_text};
+        let mut app = connected();
+        app.open_server_settings();
+        let mut rt = runtime(app, LARGE);
+        settle(&mut rt);
+        click(&mut rt, "role-new");
+        settle(&mut rt);
+        type_text(&mut rt, "Friends");
+        let settings = rt.state.server_settings.as_ref().expect("still open");
+        assert_eq!(settings.adding_role.as_ref().map(|name| name.text.as_str()), Some("Friends"));
     }
 }
