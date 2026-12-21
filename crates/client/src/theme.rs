@@ -64,6 +64,9 @@ pub struct Text {
     pub body: TextStyle,
     /// A row's name, a button: 13.5 medium.
     pub strong: TextStyle,
+    /// A dialog's or the start screen's note beside a warning or a spinner:
+    /// 12.5.
+    pub note: TextStyle,
     /// Dialog titles and the pane header: 17 semibold.
     pub heading: TextStyle,
     /// Code: 12.5.
@@ -82,6 +85,7 @@ fn theme() -> &'static Theme {
             small: TextStyle::new(11.5, 400.0).lh(15.0),
             body: TextStyle::new(13.5, 400.0).lh(19.0),
             strong: TextStyle::new(13.5, 500.0).lh(19.0),
+            note: TextStyle::new(12.5, 400.0).lh(18.0),
             heading: TextStyle::new(17.0, 600.0).lh(22.0),
             mono: TextStyle::new(12.5, 400.0).mono().lh(18.0),
         };

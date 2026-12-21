@@ -152,6 +152,19 @@ pub(super) fn live_badge(watching: bool) -> El {
         .child(text(label).font(rune::TextStyle::new(9.5, 600.0)).color(ink))
 }
 
+/// A muted note with a mark ahead of it, a warning sign or a spinner `mark_h`
+/// tall, which sits on the middle of the note's first line however many
+/// lines it runs to.
+pub(super) fn note(mark: Option<El>, mark_h: f32, s: impl Into<String>) -> El {
+    let style = theme::text().note;
+    row()
+        .w_full()
+        .gap(space::MD)
+        .items_start()
+        .children(mark.map(|mark| mark.mt((style.line_height - mark_h) / 2.0)))
+        .child(text(s.into()).font(style).color(kit().c.text_muted).wrap().grow(1.0).shrink().min_w(0.0))
+}
+
 /// The side of a toggle in your panel: the mic, the sound and the share
 /// button.
 pub(super) const TOGGLE: f32 = 32.0;

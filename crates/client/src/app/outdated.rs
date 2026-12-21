@@ -1,13 +1,12 @@
 //! When a server needs a newer T7: find a release that speaks its protocol,
 //! fetch it, and restart into it, connecting to that server.
 
-use rune::{TextStyle, row, text};
 use rune_kit::Loader;
 
 use super::App;
 use super::root::{DialogKind, Ui};
 use super::widgets;
-use crate::theme::{kit, space};
+use crate::theme::kit;
 use crate::update::Status;
 
 /// A server refused this build as too old.
@@ -79,23 +78,10 @@ pub(super) fn outdated_dialog(app: &App, ui: &mut Ui) {
     let kind = DialogKind::Outdated;
     let k = kit();
     let offer = offer(app.updater.enabled(), app.updater.status(), outdated.min_protocol);
-    let line = row()
-        .key("outdated-status")
-        .w_full()
-        .gap(space::MD)
-        .items_start()
-        .children(offer.working().then(|| {
-            Loader::new().size(14.0).color(k.c.text_accent).essential(true).build(k).mt(2.0).key("outdated-working")
-        }))
-        .child(
-            text(offer.text())
-                .font(TextStyle::new(12.5, 400.0).lh(18.0))
-                .color(k.c.text_muted)
-                .wrap()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0),
-        );
+    let working = offer
+        .working()
+        .then(|| Loader::new().size(14.0).color(k.c.text_accent).essential(true).build(k).key("outdated-working"));
+    let line = widgets::note(working, 14.0, offer.text()).key("outdated-status");
     let close = |label: &str| {
         widgets::secondary(label)
             .on_press(move |app: &mut App| app.dismiss(kind))
