@@ -59,7 +59,7 @@ machine with separate settings, set `T7_PROFILE=<name>`.
 | Format a message | Type Markdown or paste formatted text into chat. By default, **Enter** sends and **Shift+Enter** adds a line. Start a line with three backticks and an optional language such as `python` to write a code block. Inside the block, **Enter** adds a line, **Tab** indents, **Shift+Tab** outdents, and the **↑** send button or **Ctrl+Enter** (**⌘+Enter** on Mac) sends the draft |
 | Share an image | Paste its public HTTP(S) URL into chat, or paste an image into the channel message field. Check the thumbnail, optionally add a caption, then click the **↑** send button. T7 previews PNG, JPEG, GIF and WebP images up to 8 MiB and 4096 pixels per side. Larger images can still be attached as files |
 | View shared media | Click an attached image to enlarge it. Click a video's play button to download the clip and open it in your system player. On Windows, clips up to 8 MiB can show a poster frame. Click the video's filename for save options |
-| Upload or save a file | In channel chat, choose **+**, select files, optionally enter a caption and click the **↑** send button. Select a posted file and choose **Save file**. Linux uses Zenity for file dialogs |
+| Upload or save a file | In channel chat, choose **+**, select files, optionally enter a caption and click the **↑** send button. Select a posted file and choose **Save file**. On Linux the file dialogs come from the desktop's file portal |
 | Edit or delete a message or file | Hover a message or file in the chat and click the pencil or the bin, or right-click it. A message is edited where it is: Enter saves, Shift+Enter adds a line, Escape cancels. Up in an empty message box edits your last message, and saving an empty message offers to delete it. In the file list, open a file and use the pencil or the bin at the top. Editing a file renames it or changes its message. You can change your own messages and files. With **Manage messages** you can also change those of people whose role is below yours, except private messages. Everyone who can read a message sees the change, and edited messages say so |
 | Find a file | **Files** opens the current channel's drawer beside chat. **All files** searches accessible channels by filename, uploader or channel name. Select a file to save it or show its post in chat |
 | Set the upload limit | A server admin with the server-wide **Manage roles** permission can open **Server settings → Files** and set the maximum GB per file. The default is 4 GB (4,000,000,000 bytes) |
@@ -314,14 +314,14 @@ Set log verbosity with `RUST_LOG=debug`.
 crates/
   proto/    wire protocol + shared client-side state model (ServerView)
   server/   t7-server: tokio, a single core task owning all state
-  client/   t7-client: egui UI, CPU-rendered, + background network thread
+  client/   t7-client: Rune UI drawn on the GPU, + background network thread
 ```
 
 The design notes sit in the module docs next to the code: framing in
 `crates/proto/src/lib.rs`, voice and video datagrams in
 `crates/proto/src/voice.rs`, the server core in `crates/server/src/state.rs`,
 the voice pipeline in `crates/client/src/audio.rs` and `dsp.rs`, networking in
-`net.rs`, and CPU rendering in `shell.rs`. What they don't say:
+`net.rs`, and the window in `shell.rs`. What they don't say:
 
 - **Screen sharing:** once one part of a frame is over the sharer's bitrate
   limit, the rest of that frame is dropped too. Every watched screen draws in
@@ -332,8 +332,11 @@ the voice pipeline in `crates/client/src/audio.rs` and `dsp.rs`, networking in
   one, never on a timer. In testing a 1080p still's keyframe was 10 to 41 KB.
 - **Sound cleanup:** in an offline comparison on synthetic scenes, AEC3 +
   RNNoise removed ~69 dB of speaker echo.
-- **Client:** a full redraw takes ~1.0 ms (median, 1100×720, the `frame_time`
-  test), so the client sits at ~0% CPU when idle.
+- **Client:** the window is drawn with [Rune](https://github.com/anomalyco/rune)
+  and redraws only when something changes. A full redraw of the connected
+  window takes 0.8 to 1.2 ms (median of each of three runs, 1100×720, the
+  `frame_time` test, Apple silicon Mac), and the client sits at 0% CPU when
+  idle.
 
 Measured on Windows 11 (release build, median of 5 runs, other apps running).
 On a call, one other person talks the whole time:
@@ -344,6 +347,11 @@ On a call, one other person talks the whole time:
 | t7-client, not connected | 10.7 MB | 6.2 MB | 7.1 MB | 0% |
 | t7-client, connected and alone | | 9.7 MB | 11.1 MB | ~2% of one core |
 | t7-client, on a call | | 9.9 MB | 11.1 MB | ~4% of one core |
+
+The client rows are from 0.12.0, which drew its window on the CPU with egui.
+The Rune client hasn't been measured on Windows yet. On an Apple silicon Mac
+it is 31.6 MB stripped, against 13.7 MB for the egui client, and settles at a
+56 MB memory footprint when not connected, at 0% CPU.
 
 ## Development
 
@@ -358,7 +366,7 @@ cargo test --workspace --doc --locked
 
 Install [cargo-nextest](https://nexte.st) with `cargo install cargo-nextest --locked`.
 `cargo test --release -p t7-client frame_time -- --ignored --nocapture` times a
-full redraw. `crates/server/examples/bot.rs` and `crates/client/src/app/snapshot.rs`
+full redraw. `crates/server/examples/bot.rs` and `crates/client/src/app/harness.rs`
 say how to run the demo bots and the UI snapshots.
 
 On macOS, four end-to-end ban tests are skipped. They connect from 127.0.0.2
