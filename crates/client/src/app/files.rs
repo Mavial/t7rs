@@ -1765,11 +1765,19 @@ fn edit_detail(editing: &Editing, ui: &mut Ui) {
     let fields = col()
         .w_full()
         .gap(space::LG)
+        // Escape, wherever focus is, leaves the edit for the file behind it.
+        // It is heard here before the dialog's own close, which a click
+        // outside also sends.
+        .on_escape(move |app: &mut App, _: &mut Tx| app.dismiss(kind))
         .child(col().w_full().gap(space::XS).child(widgets::field("Name", name)).children(warning))
         .child(widgets::field("Message", message));
     widgets::dialog(kind, "Edit file")
         .description("Everyone who can see the channel's files sees the change.")
         .width(kind.width().min(window_w - 48.0).max(1.0))
+        // A click on the dimmed window closes the file too. No close
+        // button: Cancel is it.
+        .close_button(false)
+        .on_close(|app: &mut App| app.close_file_detail())
         .child(fields)
         .footer(widgets::footer([widgets::cancel(kind), widgets::submit(kind, "Save", editing.ready())]))
         .build(kit(), ui.layer);
@@ -1959,5 +1967,34 @@ mod tests {
         assert_eq!(lib.rows.len(), 51);
         assert_eq!(lib.rows[49], delayed);
         assert_eq!(lib.rows[50].attachment.key.posted_ms, 0);
+    }
+
+    /// While a file is being edited, Escape leaves only the edit, and a click
+    /// on the dimmed window around it closes the file as well, as in egui.
+    #[test]
+    fn a_click_outside_the_file_edit_closes_the_file() {
+        let editing = || {
+            let mut app = harness::attachment_thread();
+            let file = harness::shared_file(&app);
+            app.files.open_detail(file.clone());
+            app.editing = Some(Editing::new(Owned::File(file)));
+            let mut rt = harness::runtime(app, harness::FILES);
+            settle(&mut rt);
+            rt
+        };
+        let mut rt = editing();
+        harness::press(&mut rt, rune::Key::Escape, rune::Mods::NONE);
+        assert!(rt.state.editing.is_none(), "Escape leaves the edit");
+        assert!(rt.state.files.detail.is_some(), "and goes back to the file");
+
+        let mut rt = editing();
+        let (x, y) = (8.0, 300.0);
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.frame(DT);
+        rt.pointer_up(x, y);
+        rt.frame(DT);
+        assert!(rt.state.editing.is_none(), "a click outside leaves the edit");
+        assert!(rt.state.files.detail.is_none(), "and closes the file");
     }
 }

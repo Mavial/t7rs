@@ -47,7 +47,7 @@ pub(super) const DT: f64 = 1.0 / 60.0;
 pub(super) const LARGE: (f32, f32) = (1100.0, 720.0);
 pub(super) const SMALL: (f32, f32) = (760.0, 480.0);
 const TALL: (f32, f32) = (1100.0, 760.0);
-const FILES: (f32, f32) = (1100.0, 820.0);
+pub(super) const FILES: (f32, f32) = (1100.0, 820.0);
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -290,7 +290,7 @@ fn editing_message(mut app: App) -> App {
     app
 }
 
-fn shared_file(app: &App) -> t7_proto::files::ChannelFile {
+pub(super) fn shared_file(app: &App) -> t7_proto::files::ChannelFile {
     app.tabs[1]
         .lines
         .iter()
@@ -407,7 +407,7 @@ fn two_versions_of_notes() -> App {
 }
 
 /// Three files posted in Games, the first two with thumbnails.
-fn attachment_thread() -> App {
+pub(super) fn attachment_thread() -> App {
     use t7_proto::files::{Attachment, ChannelFile, Cursor, Event};
     let screenshot = picture(860, 480, [0x10, 0x10, 0x10]).to_pixels();
     let mut app = connected();
