@@ -1,5 +1,5 @@
-//! Keys and the input events T7 acts on, apart from any UI toolkit. Keys
-//! carry egui 0.37's names, which settings files store.
+//! Keys and the input events T7 acts on, apart from any UI toolkit. Key
+//! names are stored in settings files, so they never change.
 
 use serde::{Deserialize, Serialize};
 
@@ -26,8 +26,7 @@ impl Mods {
     }
 }
 
-/// How a shortcut reads, as egui 0.37 wrote it: "Shift+Cmd+M" on a Mac,
-/// "Ctrl+Shift+M" elsewhere.
+/// How a shortcut reads: "Shift+Cmd+M" on a Mac, "Ctrl+Shift+M" elsewhere.
 pub fn shortcut_label(mods: Mods, key: Key, mac: bool) -> String {
     let ctrl = mods.ctrl();
     let names: &[(bool, &str)] = if mac {
@@ -79,7 +78,7 @@ macro_rules! keys {
                 match self { $(Self::$key => $name,)* }
             }
 
-            /// Reads a name, a symbol or a browser or winit key name, as egui does.
+            /// Reads a key's name, its symbol, or a browser or winit key name.
             pub fn from_name(name: &str) -> Option<Self> {
                 Some(match name { $($($accepted)|+ => Self::$key,)* _ => return None })
             }
@@ -91,7 +90,7 @@ macro_rules! keys {
     };
 }
 
-// Generated from egui 0.37's `Key::name` and `Key::from_name`.
+// Each key: the name settings files store, then every string `from_name` reads.
 keys! {
     ArrowDown => "Down", "⏷" | "ArrowDown" | "Down";
     ArrowLeft => "Left", "⏴" | "ArrowLeft" | "Left";
