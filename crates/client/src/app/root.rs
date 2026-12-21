@@ -2,7 +2,7 @@
 //! and which dialog is on top. Each surface draws itself in its own module;
 //! this file only decides where each one goes and in what order.
 
-use rune::{Cx, El, PointerPress, col, row};
+use rune::{Cx, El, PointerButton, PointerPress, col, row};
 
 use super::{
     App, channel_dialog, chat, connect, files, moderation, outdated, posts, server_settings, shelf, sidebar, voice,
@@ -22,8 +22,13 @@ pub(super) struct Ui<'a> {
 pub(crate) fn view(app: &App, cx: &mut Cx<App>) -> El {
     let mut layer = Vec::new();
     let mut ui = Ui { cx, layer: &mut layer };
-    let body =
-        row().w_full().h_full().fill(kit().c.page).child(sidebar::sidebar(app, &mut ui)).child(main_pane(app, &mut ui));
+    let body = row()
+        .w_full()
+        .h_full()
+        .fill(kit().c.page)
+        .child(sidebar::sidebar(app, &mut ui))
+        .child(main_pane(app, &mut ui))
+        .on_button(|app: &mut App, button: PointerButton, _| app.mouse_button(button));
     dialogs(app, &mut ui);
     rune_kit::root(body, layer)
 }

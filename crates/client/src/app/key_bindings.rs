@@ -130,11 +130,12 @@ impl App {
         self.voice.shared.finish_binding_capture();
     }
 
-    /// A middle or side mouse button pressed while the hold-to-talk key is
-    /// being recorded: it becomes the key. Rune reports these presses but not
-    /// their releases, so the press counts as pressed and released. True when
-    /// it was taken.
-    pub(super) fn capture_button(&mut self, button: PointerButton) -> bool {
+    /// A middle or side mouse button pressed in the window. While the
+    /// hold-to-talk key is being recorded it becomes the key: Rune reports
+    /// these presses but not their releases, so the press counts as pressed
+    /// and released. The hold-to-talk button itself is taken too, so holding
+    /// the middle one to talk doesn't scroll. True when it was taken.
+    pub(super) fn mouse_button(&mut self, button: PointerButton) -> bool {
         let button = match button {
             PointerButton::Middle => MouseButton::Middle,
             PointerButton::Back => MouseButton::Extra1,
@@ -142,7 +143,15 @@ impl App {
             _ => return false,
         };
         if !self.capturing_binding() {
-            return false;
+            let pressed = Input::Mouse { button, pressed: true };
+            return self.settings.audio.ptt_key.is_some_and(|key| ptt::transition(key.vk, pressed).is_some());
+        }
+        if !cfg!(any(windows, target_os = "macos")) {
+            // Windows and macOS say when the button comes up; Linux doesn't tell T7.
+            if let Some(capture) = self.settings_dialog.as_mut().and_then(|dialog| dialog.capture.as_mut()) {
+                capture.error = Some("A mouse button can't be held to talk on Linux yet.".into());
+            }
+            return true;
         }
         for pressed in [true, false] {
             if self.capturing_binding() {
@@ -400,6 +409,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any(windows, target_os = "macos"))]
     fn hold_to_talk_records_a_side_mouse_button() {
         let mut rt = open("47-key-bindings-small");
         assert_eq!(rt.state.settings.audio.ptt_key, None);
@@ -415,5 +425,45 @@ mod tests {
         rt.settle_all();
         rt.frame(DT);
         assert!(visible_strings(&rt).contains("Mouse 4"), "the row shows the button it recorded");
+    }
+
+    #[test]
+    #[cfg(not(any(windows, target_os = "macos")))]
+    fn hold_to_talk_says_a_mouse_button_cannot_be_held_on_linux() {
+        let mut rt = open("47-key-bindings-small");
+        click(&mut rt, "binding-hold-to-talk");
+        let (x, y) = center(&rt, "settings-content");
+        rt.button_down(x, y, PointerButton::Back);
+        rt.frame(DT);
+        rt.button_up(x, y, PointerButton::Back);
+        rt.frame(DT);
+        assert!(rt.state.capturing_binding(), "recording goes on for a key");
+        assert_eq!(rt.state.settings.audio.ptt_key, None);
+        assert!(visible_strings(&rt).contains("A mouse button can't be held to talk on Linux yet."));
+    }
+
+    /// Where every drawn element sits, to see whether anything moved.
+    fn layout(rt: &Rt) -> Vec<(String, [f32; 4])> {
+        rt.elements().iter().map(|e| (e.path.clone(), e.rect)).collect()
+    }
+
+    #[test]
+    fn holding_the_middle_button_to_talk_leaves_the_chat_still() {
+        let mut app = super::super::harness::connected();
+        app.settings.audio.ptt_key = Some(PttKey { vk: 0x04 });
+        let mut rt = super::super::harness::runtime(app, super::super::harness::SMALL);
+        // A middle press autoscrolls on Windows and Linux.
+        rt.core_mut().set_autoscroll_enabled(true);
+        super::super::harness::settle(&mut rt);
+        let before = layout(&rt);
+        let (x, y) = center(&rt, "chat-scroll");
+        rt.button_down(x, y, PointerButton::Middle);
+        for step in 1..=30 {
+            rt.pointer_move(x, y - 4.0 * step as f32);
+            rt.frame(DT);
+        }
+        rt.button_up(x, y - 120.0, PointerButton::Middle);
+        rt.frame(DT);
+        assert!(layout(&rt) == before, "holding the button to talk scrolled the chat");
     }
 }

@@ -490,9 +490,8 @@ pub(super) fn settings_dialog(app: &App, ui: &mut Ui) {
         .child(nav(page, recording))
         .child(el().w(1.0).fill(c.border_base))
         .child(page_column)
-        // A middle or side mouse button can be the hold-to-talk key. Rune
-        // reports their presses only, so one is taken as pressed and released.
-        .on_button(|app: &mut App, button: PointerButton, _| app.capture_button(button));
+        // A middle or side mouse button can be the hold-to-talk key.
+        .on_button(|app: &mut App, button: PointerButton, _| app.mouse_button(button));
     widgets::dialog(DialogKind::Settings, "Settings")
         .header(false)
         .body_padded(false)

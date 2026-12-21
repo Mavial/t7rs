@@ -650,7 +650,27 @@ fn key_down_global(vk: u16) -> bool {
     unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(i32::from(vk)) as u16 & 0x8000 != 0 }
 }
 
-#[cfg(not(windows))]
+/// A middle or side mouse button, wherever the pointer is. Rune reports these
+/// buttons' presses in the window but not their releases. A key's state on a
+/// Mac would need the Input Monitoring permission, so keys stay in-window.
+#[cfg(target_os = "macos")]
+fn key_down_global(vk: u16) -> bool {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
+    }
+    const COMBINED_SESSION_STATE: i32 = 0;
+    let button = match vk {
+        0x04 => 2,
+        0x05 => 3,
+        0x06 => 4,
+        _ => return false,
+    };
+    // SAFETY: a read of the session's button state, with no pointers.
+    unsafe { CGEventSourceButtonState(COMBINED_SESSION_STATE, button) }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn key_down_global(_vk: u16) -> bool {
     false
 }
@@ -658,6 +678,16 @@ fn key_down_global(_vk: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Mac's button state links and reads; a key's isn't read at all.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_mac_reads_mouse_buttons_but_not_keys() {
+        assert!(!key_down_global(0x41), "a key needs Input Monitoring, so it is never read");
+        for vk in [0x04, 0x05, 0x06] {
+            assert!(!key_down_global(vk), "no mouse button is held during the tests");
+        }
+    }
 
     #[test]
     fn capture_suspends_push_to_talk_until_the_key_is_released() {

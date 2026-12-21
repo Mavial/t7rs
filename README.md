@@ -84,7 +84,9 @@ Changing chat paste moves formatted text conversion and image attachments to
 the new shortcut. Your system's text paste shortcut still inserts plain text.
 
 A green ring around an avatar means that person is talking. On Windows the
-push-to-talk key works while another app, like a game, has focus.
+push-to-talk key works while another app, like a game, has focus. On a Mac, a
+middle or side mouse button set as the push-to-talk key does too. On Linux, a
+mouse button can't be the push-to-talk key yet.
 
 On Windows, click the globe next to a mute shortcut to make it work while
 another app has focus or T7 is minimized. Both globes start off. Use a
