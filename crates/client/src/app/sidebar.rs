@@ -712,13 +712,5 @@ fn toggle(
 
 /// The mic when you may not turn it on, with why.
 fn held(why: &str, icon: Icon) -> El {
-    let faint = kit().c.text_faint;
-    IconButton::from_el_with(move |_| icons::icon(icon, 16.0, faint))
-        .variant(IconButtonVariant::Ghost)
-        .label(why)
-        .help(why)
-        .side(widgets::TOGGLE)
-        .disabled(true)
-        .build(kit())
-        .key("mic")
+    widgets::icon_button(icon, why).side(widgets::TOGGLE).disabled(true).build(kit()).key("mic")
 }

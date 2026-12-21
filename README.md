@@ -352,8 +352,8 @@ On a call, one other person talks the whole time:
 
 The client rows are from 0.12.0, which drew its window on the CPU with egui.
 The Rune client hasn't been measured on Windows yet. On an Apple silicon Mac
-it is 31.6 MB stripped, against 13.7 MB for the egui client, and settles at a
-56 MB memory footprint when not connected, at 0% CPU.
+it is 33.6 MB stripped, against 13.7 MB for the egui client, and settles at a
+57 MB memory footprint when not connected, at 0% CPU.
 
 ## Development
 

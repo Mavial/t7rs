@@ -18,6 +18,9 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "640520839402b30ab448e
     "cpu-boot",
     "dbus",
     "embedded-fonts",
+    # Fades an element as one picture. Without it each line and fill in it fades
+    # by itself, and greyed-out icons blotch where their lines cross.
+    "layer-effects",
     "metal-backend",
     "metal-wgsl-compiler",
     "native-file-dialog",

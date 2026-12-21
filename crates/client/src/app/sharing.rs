@@ -213,9 +213,7 @@ const PICKER: &str = "share-picker";
 pub(super) fn share_button(app: &App, ui: &mut Ui) -> El {
     let red = theme::red();
     if let Some(tip) = cannot_share(app) {
-        let button = IconButton::from_el_with(|_| icons::icon(Icon::Screen, 16.0, kit().c.text_faint))
-            .variant(IconButtonVariant::Ghost)
-            .label("Share your screen")
+        let button = widgets::icon_button(Icon::Screen, "Share your screen")
             .help(tip)
             .side(widgets::TOGGLE)
             .aria_disabled(true)

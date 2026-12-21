@@ -331,3 +331,37 @@ fn draw(pen: &mut Pen, icon: Icon) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use rune::tooling::headless::HeadlessStepperConfig;
+    use rune::{AppSpec, Cx, row};
+
+    use super::*;
+
+    const SIZE: (f32, f32) = (64.0, 32.0);
+
+    struct Page;
+
+    /// The share icon at half opacity, as a greyed-out button shows it.
+    fn greyed_out(_: &Page, _: &mut Cx<Page>) -> El {
+        let icon = icon(Icon::Screen, 16.0, Color::WHITE);
+        row().w_full().h_full().fill(Color::BLACK).center().child(row().child(icon).layer_opacity(0.5))
+    }
+
+    #[test]
+    fn a_greyed_out_icon_is_no_brighter_where_its_lines_cross() {
+        let config = HeadlessStepperConfig { size: Some(SIZE), scale: 2.0, ..Default::default() };
+        let app = rune::App::new(AppSpec::new("Icon", SIZE, || Page, greyed_out));
+        let mut stepper = match app.headless_stepper(config) {
+            Ok(stepper) => stepper,
+            // CI's Linux machine has no GPU, not even a software one.
+            Err(e) if cfg!(target_os = "linux") => return eprintln!("not checked: {e}"),
+            Err(e) => panic!("no headless GPU: {e}"),
+        };
+        stepper.step_frames(3).expect("frames");
+        let frame = stepper.read_rgba_buffer().expect("the frame");
+        let brightest = frame.bytes.as_chunks::<4>().0.iter().map(|pixel| pixel[0]).max().expect("pixels");
+        assert!((120..=136).contains(&brightest), "half of white is about 128, but a pixel is {brightest}");
+    }
+}
