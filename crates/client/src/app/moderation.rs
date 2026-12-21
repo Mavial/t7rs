@@ -303,6 +303,7 @@ pub(super) fn moderation_dialog(app: &App, ui: &mut Ui) {
                 })
                 .build(kit());
             let ip = switch_row(
+                "dialog-moderation-ip",
                 "Also ban their IP address",
                 Some("Stops them making a new identity. Can also block others on the same network."),
                 *include_ip,
@@ -312,8 +313,7 @@ pub(super) fn moderation_dialog(app: &App, ui: &mut Ui) {
                         *include_ip = !*include_ip;
                     }
                 },
-            )
-            .key("dialog-moderation-ip");
+            );
             let body = col()
                 .w_full()
                 .gap(space::LG)
@@ -333,8 +333,10 @@ pub(super) fn moderation_dialog(app: &App, ui: &mut Ui) {
 }
 
 /// A setting that's on or off: its label (and a note under it) on the left,
-/// the switch on the right. `toggle` flips it.
+/// the switch on the right. `toggle` flips it. The row is keyed `key` and
+/// the switch `{key}-switch`.
 pub(super) fn switch_row(
+    key: &str,
     label: &str,
     note: Option<&str>,
     on: bool,
@@ -349,8 +351,14 @@ pub(super) fn switch_row(
         .gap(space::XXS)
         .child(text(label.to_owned()).font(theme::text().body).color(ink).wrap())
         .children(note.map(widgets::hint));
-    let switch = Switch::new(on).label(label).hide_label().disabled(!enabled).on_toggle(toggle).build(kit());
-    row().w_full().min_h(CONTROL_H).gap(space::LG).items_center().child(words).child(switch)
+    let switch = Switch::new(on)
+        .label(label)
+        .hide_label()
+        .disabled(!enabled)
+        .on_toggle(toggle)
+        .build(kit())
+        .key(format!("{key}-switch"));
+    row().w_full().min_h(CONTROL_H).gap(space::LG).items_center().child(words).child(switch).key(key)
 }
 
 /// Where the poke card sits: under the pane's header, at the right.
