@@ -17,7 +17,7 @@ use t7_proto::perms::{Perm, Rank, RoleChange, RoleId, Roles, Scope};
 use t7_proto::{C2S, ChannelId, ChannelInfo, ChannelKind, ClientId, ClientInfo, Identity, MAX_CHANNEL_DEPTH, Speech};
 
 use super::root::{OpenMenu, Ui};
-use super::sidebar::Submenu;
+use super::sidebar::{Submenu, menu_item as item};
 use super::widgets::{self, key};
 use super::{App, Conn, manages, sharing};
 use crate::channel_drop::{self, DropTarget, Outcome, Zone};
@@ -1007,13 +1007,6 @@ fn refusal(why: &str, x: f32, y: f32) -> El {
 /// A menu of the tree, closed by Escape or a press outside.
 fn tree_menu(key: &str, width: f32) -> Menu {
     Menu::new(key).open(true).min_width(width).on_close(|app: &mut App| app.close_tree_menu())
-}
-
-/// A menu entry with a T7 icon in front, in the danger ink when it removes someone or something.
-fn item(label: &str, icon: Icon, danger: bool) -> MenuItem {
-    let k = kit();
-    let ink = if danger { theme::red() } else { k.c.icon_muted };
-    MenuItem::new(label).lead(icons::icon(icon, 14.0, ink)).danger(danger)
 }
 
 /// A menu entry keyed `key` that closes the menu and does `action`.
