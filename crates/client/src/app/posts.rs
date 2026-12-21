@@ -300,14 +300,13 @@ pub(super) fn post_menu(
 ) -> Menu {
     let noun = picked.noun();
     let edit = rights.edit.then(|| {
-        widgets::menu_item(&format!("Edit {noun}"), Some(Icon::Pencil))
+        widgets::menu_item(&format!("Edit {noun}"), Icon::Pencil, false)
             .key("menu-message-edit")
             .on_select(move |app: &mut App| app.act_on(target, true))
     });
     let delete = rights.delete.then(|| {
-        widgets::menu_item(&format!("Delete {noun}…"), Some(Icon::Trash))
+        widgets::menu_item(&format!("Delete {noun}…"), Icon::Trash, true)
             .key("menu-message-delete")
-            .danger(true)
             .on_select(move |app: &mut App| app.act_on(target, false))
     });
     let menu = context_menu(key, face, at).min_width(180.0).on_close(|app: &mut App| app.close_menu());

@@ -152,6 +152,16 @@ pub(super) fn live_badge(watching: bool) -> El {
         .child(text(label).font(rune::TextStyle::new(9.5, 600.0)).color(ink))
 }
 
+/// The side of a toggle in your panel: the mic, the sound and the share
+/// button.
+pub(super) const TOGGLE: f32 = 32.0;
+
+/// A toggle in your panel that's on in red, as muted or sharing is: it sits
+/// on a red wash, which fades in and out.
+pub(super) fn red_wash(on: bool, button: El) -> El {
+    el().radius(RADIUS).fill(theme::red().alpha(if on { 0.18 } else { 0.0 })).child(button)
+}
+
 /// A small round status light.
 pub(super) fn dot(color: Color, size: f32) -> El {
     el().size(size, size).radius(size / 2.0).fill(color)
@@ -178,13 +188,10 @@ pub(super) fn list_row(label_text: &str, note: &str, picked: bool) -> El {
         .child(text(note.to_owned()).font(theme::text().small).color(c.text_faint))
 }
 
-/// A menu entry with a T7 icon in front.
-pub(super) fn menu_item(label: &str, icon: Option<Icon>) -> MenuItem {
-    let item = MenuItem::new(label);
-    match icon {
-        Some(icon) => item.lead(icons::icon(icon, 14.0, kit().c.icon_muted)),
-        None => item,
-    }
+/// A menu entry with a T7 icon in front, red when it ends or removes something.
+pub(super) fn menu_item(label: &str, icon: Icon, danger: bool) -> MenuItem {
+    let ink = if danger { theme::red() } else { kit().c.icon_muted };
+    MenuItem::new(label).lead(icons::icon(icon, 14.0, ink)).danger(danger)
 }
 
 /// T7's dialog shell: the kit's dialog sized to its content, with padding,

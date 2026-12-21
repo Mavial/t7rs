@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use rune::{El, Tx, col, el, text};
+use rune::{El, Tx, col, text};
 use rune_kit::{IconButton, IconButtonVariant, Placement, Popover, SegmentedControl};
 use t7_proto::model::ServerView;
 use t7_proto::{C2S, ClientId, MAX_WATCHED, Speech};
@@ -207,27 +207,21 @@ impl App {
 /// The menu key of the share picker.
 const PICKER: &str = "share-picker";
 
-/// The share button's side, in points: the sidebar's slot for it, beside the
-/// mic and sound toggles it matches.
-const SIDE: f32 = 32.0;
-
 /// The sidebar's share button, keyed `share-button` whatever it shows: why
 /// you can't share, the way to stop, or the picker of what to share. Like
 /// the voice toggles beside it, it sits on a red wash while it's on.
 pub(super) fn share_button(app: &App, ui: &mut Ui) -> El {
     let red = theme::red();
-    let wash =
-        |on: bool, button: El| el().radius(theme::RADIUS).fill(red.alpha(if on { 0.18 } else { 0.0 })).child(button);
     if let Some(tip) = cannot_share(app) {
         let button = IconButton::from_el_with(|_| icons::icon(Icon::Screen, 16.0, kit().c.text_faint))
             .variant(IconButtonVariant::Ghost)
             .label("Share your screen")
             .help(tip)
-            .side(SIDE)
+            .side(widgets::TOGGLE)
             .aria_disabled(true)
             .build(kit())
             .key("share-button");
-        return wash(false, button);
+        return widgets::red_wash(false, button);
     }
     if app.sharing.is_some() {
         let tip = "Stop sharing your screen";
@@ -235,16 +229,16 @@ pub(super) fn share_button(app: &App, ui: &mut Ui) -> El {
             .variant(IconButtonVariant::Ghost)
             .label(tip)
             .help(tip)
-            .side(SIDE)
+            .side(widgets::TOGGLE)
             .pressed(true)
             .on_press(|app: &mut App| app.stop_sharing())
             .build(kit())
             .key("share-button");
-        return wash(true, button);
+        return widgets::red_wash(true, button);
     }
     let open = app.menu(PICKER).is_some();
     let button = widgets::icon_button(Icon::Screen, "Share your screen")
-        .side(SIDE)
+        .side(widgets::TOGGLE)
         .expanded(open)
         .on_press(move |app: &mut App| if open { app.close_share_picker() } else { app.open_share_picker() })
         .build(kit())
@@ -273,7 +267,7 @@ pub(super) fn share_button(app: &App, ui: &mut Ui) -> El {
         )
         .on_close(|app: &mut App| app.close_share_picker())
         .build(kit(), ui.layer);
-    wash(false, picker)
+    widgets::red_wash(false, picker)
 }
 
 impl App {
@@ -455,7 +449,7 @@ mod tests {
         // The scene clicks the share button with fake screens and apps to share.
         let mut rt = harness::open("59-share-picker");
         let button = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("share-button")).expect("the button");
-        assert_eq!(button.rect[2..], [SIDE, SIDE], "fits the sidebar's toggle slot");
+        assert_eq!(button.rect[2..], [widgets::TOGGLE, widgets::TOGGLE], "fits the sidebar's toggle slot");
         assert!(harness::shows(&rt, "Share your screen") && harness::shows(&rt, "1080p 60"));
         assert!(harness::shows(&rt, "Screen 1 (2560 × 1440)") && harness::shows(&rt, "2 windows"));
         assert!(!harness::shows(&rt, "Tournament bracket - Google Chrome"), "Chrome's windows wait in it");

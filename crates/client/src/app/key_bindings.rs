@@ -239,7 +239,7 @@ fn binding_row(app: &App, dialog: &SettingsDialog, action: Action, ui: &mut Ui) 
         })
         .on_close(|app: &mut App| app.close_menu())
         .item(
-            widgets::menu_item("Clear shortcut", Some(Icon::Cross))
+            widgets::menu_item("Clear shortcut", Icon::Cross, false)
                 .key(format!("{menu_key}-clear"))
                 .aria_disabled(binding.is_none())
                 .on_select(move |app: &mut App| {
@@ -247,7 +247,7 @@ fn binding_row(app: &App, dialog: &SettingsDialog, action: Action, ui: &mut Ui) 
                 }),
         )
         .item(
-            widgets::menu_item("Restore default", Some(Icon::Update))
+            widgets::menu_item("Restore default", Icon::Update, false)
                 .key(format!("{menu_key}-reset"))
                 .aria_disabled(s.bindings.is_default(action, s.audio.ptt_key))
                 .on_select(move |app: &mut App| {

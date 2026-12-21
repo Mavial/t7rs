@@ -24,8 +24,6 @@ const DEFAULT_W: f32 = 280.0;
 const MIN_W: f32 = 220.0;
 /// The panel with you in it, at the bottom.
 const YOU_H: f32 = 56.0;
-/// A voice toggle in your panel.
-const TOGGLE: f32 = 32.0;
 /// The "you" area shows your avatar only when it has this much room.
 const WHO_WITH_AVATAR: f32 = 150.0;
 /// The server's name in the header.
@@ -331,14 +329,14 @@ fn server_button(app: &App, ui: &mut Ui) -> El {
         let tip = app.settings.bindings.hint(Action::OpenConnect, "Connect to a server");
         return widgets::icon_button(Icon::Plus, "Connect to a server")
             .help(tip)
-            .side(TOGGLE)
+            .side(widgets::TOGGLE)
             .on_press(|app: &mut App| app.open_connect_form())
             .build(k)
             .key("server-connect");
     };
     let open = app.menu("server").is_some();
     let button = widgets::icon_button(Icon::Dots, "Server menu")
-        .side(TOGGLE)
+        .side(widgets::TOGGLE)
         .expanded(open)
         .on_press(|app: &mut App| {
             if app.menu("server").is_some() {
@@ -368,7 +366,7 @@ fn server_button(app: &App, ui: &mut Ui) -> El {
 
 /// A server-menu entry that does `action`.
 fn server_item(key: &str, label: &str, icon: Icon, action: ServerAction) -> MenuItem {
-    menu_item(label, icon, false)
+    widgets::menu_item(label, icon, false)
         .key(key)
         .on_select_tx(move |app: &mut App, tx: &mut Tx| app.apply_server_action(action, tx))
 }
@@ -404,7 +402,9 @@ fn server_menu(mut menu: Menu, view: Option<&ServerView>, address: &str) -> Menu
             menu = menu.item(server_item("menu-server-settings", "Server settings…", Icon::Sliders, action));
         }
         menu = if view.is_owner() {
-            menu.item(menu_item("You own this server", Icon::Key, false).key("menu-server-owner").disabled(true))
+            menu.item(
+                widgets::menu_item("You own this server", Icon::Key, false).key("menu-server-owner").disabled(true),
+            )
         } else {
             let action = ServerAction::ClaimOwnership;
             menu.item(server_item("menu-server-claim", "Claim ownership…", Icon::Key, action))
@@ -413,16 +413,10 @@ fn server_menu(mut menu: Menu, view: Option<&ServerView>, address: &str) -> Menu
     }
     let leave = if view.is_some() { "Disconnect" } else { "Cancel" };
     menu.item(copy_address(address)).item(
-        menu_item(leave, Icon::Power, true)
+        widgets::menu_item(leave, Icon::Power, true)
             .key("menu-server-disconnect")
             .on_select_tx(|app: &mut App, tx: &mut Tx| app.apply_server_action(ServerAction::Disconnect, tx)),
     )
-}
-
-/// A menu entry with a T7 icon in front, red when it ends or removes something.
-pub(super) fn menu_item(label: &str, icon: Icon, danger: bool) -> MenuItem {
-    let ink = if danger { theme::red() } else { kit().c.icon_muted };
-    MenuItem::new(label).lead(icons::icon(icon, 14.0, ink)).danger(danger)
 }
 
 /// The servers you've been on, newest first; pressing one connects.
@@ -478,14 +472,14 @@ fn saved_servers(app: &App, ui: &mut Ui) -> El {
                 .min_width(180.0)
                 .at(at.x, at.y)
                 .on_close(|app: &mut App| app.close_menu())
-                .item(menu_item("Connect", Icon::ArrowRight, false).key("menu-saved-connect").on_select(
+                .item(widgets::menu_item("Connect", Icon::ArrowRight, false).key("menu-saved-connect").on_select(
                     move |app: &mut App| {
                         app.close_menu();
                         let nickname = app.settings.nickname.clone();
                         app.connect(address.clone(), nickname, String::new());
                     },
                 ))
-                .item(menu_item("Remove from list", Icon::Trash, true).key("menu-saved-remove").on_select(
+                .item(widgets::menu_item("Remove from list", Icon::Trash, true).key("menu-saved-remove").on_select(
                     move |app: &mut App| {
                         app.close_menu();
                         if i < app.settings.recent.len() {
@@ -536,7 +530,7 @@ fn skeleton() -> El {
 /// sound and screen-share buttons.
 fn you(app: &App, width: f32, ui: &mut Ui) -> El {
     let k = kit();
-    let who_w = width - 14.0 - 3.0 * (TOGGLE + space::XXS);
+    let who_w = width - 14.0 - 3.0 * (widgets::TOGGLE + space::XXS);
     row()
         .key("you")
         .w_full()
@@ -549,7 +543,12 @@ fn you(app: &App, width: f32, ui: &mut Ui) -> El {
         .child(who(app, who_w >= WHO_WITH_AVATAR, ui))
         .children(voice_buttons(app))
         // S7's button, in a toggle's slot so your name keeps the rest of the row.
-        .child(el().w(TOGGLE).max_w(TOGGLE).h(TOGGLE).child(super::sharing::share_button(app, ui)))
+        .child(
+            el().w(widgets::TOGGLE)
+                .max_w(widgets::TOGGLE)
+                .h(widgets::TOGGLE)
+                .child(super::sharing::share_button(app, ui)),
+        )
 }
 
 /// Your avatar, name and status line; pressing it opens your menu.
@@ -646,7 +645,7 @@ fn your_menu(app: &App, menu: Menu) -> Menu {
                 .on_select(|app: &mut App| app.apply_you_action(YouAction::Away)),
         )
         .item(
-            menu_item("Settings…", Icon::Sliders, false)
+            widgets::menu_item("Settings…", Icon::Sliders, false)
                 .key("menu-you-settings")
                 .shortcut(shortcut(Action::OpenSettings))
                 .on_select(|app: &mut App| app.apply_you_action(YouAction::Settings)),
@@ -694,7 +693,7 @@ fn toggle(
         .variant(IconButtonVariant::Ghost)
         .label(tip)
         .help(tip)
-        .side(TOGGLE)
+        .side(widgets::TOGGLE)
         .pressed(off)
         .on_press(move |app: &mut App| {
             let s = flip(app.settings.status);
@@ -702,8 +701,7 @@ fn toggle(
         })
         .build(k)
         .key(key.to_owned());
-    let wash = if off { red.alpha(0.18) } else { red.alpha(0.0) };
-    el().radius(RADIUS).fill(wash).child(button)
+    widgets::red_wash(off, button)
 }
 
 /// The mic when you may not turn it on, with why.
@@ -713,7 +711,7 @@ fn held(why: &str, icon: Icon) -> El {
         .variant(IconButtonVariant::Ghost)
         .label(why)
         .help(why)
-        .side(TOGGLE)
+        .side(widgets::TOGGLE)
         .disabled(true)
         .build(kit())
         .key("mic")

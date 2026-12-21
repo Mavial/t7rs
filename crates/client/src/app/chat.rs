@@ -423,7 +423,7 @@ fn tab_button(app: &App, ui: &mut Ui, i: usize, tab: &Tab) -> El {
     let key = format!("menu-tab-{i}");
     let at = app.menu(&key).map(|menu| menu.at);
     context_menu(key, button, at.flatten())
-        .item(widgets::menu_item("Close", Some(Icon::Cross)).key(format!("menu-tab-{i}-close")).on_select(
+        .item(widgets::menu_item("Close", Icon::Cross, false).key(format!("menu-tab-{i}-close")).on_select(
             move |app: &mut App| {
                 app.close_menu();
                 app.close_tab(i);

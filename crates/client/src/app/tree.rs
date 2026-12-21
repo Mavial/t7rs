@@ -15,7 +15,8 @@ use t7_proto::perms::{Perm, Rank, RoleChange, RoleId, Roles, Scope};
 use t7_proto::{C2S, ChannelId, ChannelInfo, ChannelKind, ClientId, ClientInfo, Identity, MAX_CHANNEL_DEPTH, Speech};
 
 use super::root::{OpenMenu, Ui};
-use super::sidebar::{Submenu, menu_item as item};
+use super::sidebar::Submenu;
+use super::widgets::menu_item as item;
 use super::widgets::{self, key};
 use super::{App, Conn, manages, sharing};
 use crate::channel_drop::{self, DropTarget, Outcome, Zone};
