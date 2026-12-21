@@ -6,7 +6,7 @@ use rune::{Cx, El, PointerButton, PointerPress, col, row};
 
 use super::{
     App, channel_dialog, chat, connect, files, moderation, outdated, posts, server_settings, shelf, sidebar, voice,
-    whats_new,
+    whats_new, widgets,
 };
 use crate::bindings::Action;
 use crate::theme::kit;
@@ -45,7 +45,7 @@ fn main_pane(app: &App, ui: &mut Ui) -> El {
         .border_sides([0.0, 0.0, 1.0, 0.0], kit().c.border_base)
         .child(chat::pane_header(app, ui))
         .child(files::header_tools(app, ui));
-    let pane = pane.child(header).child(files::transfers(app, ui));
+    let pane = pane.child(widgets::moves_window(header, ui)).child(files::transfers(app, ui));
     if let Some(library) = files::library(app, ui) {
         return pane.child(library);
     }

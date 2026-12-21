@@ -16,12 +16,11 @@ use super::markdown::{self, Body};
 use super::posts::{self, EditKeys, Picked, Post, Rights};
 use super::root::Ui;
 use super::shortcuts::{COMPOSER, SEND_BUTTON};
-use super::sidebar::HEADER_H;
 use super::widgets;
 use super::{App, Conn};
 use crate::bindings::{Action, Binding};
 use crate::icons::Icon;
-use crate::theme::{self, RADIUS, kit, space};
+use crate::theme::{self, HEADER_H, RADIUS, kit, space};
 
 pub(super) const MAX_LINES: usize = 1000;
 const GROUP_GAP: TimeDelta = TimeDelta::minutes(5);

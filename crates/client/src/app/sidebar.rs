@@ -16,9 +16,8 @@ use super::widgets;
 use super::{App, Conn, Lost, manages};
 use crate::bindings::{Action, Binding};
 use crate::icons::{self, Icon};
-use crate::theme::{self, RADIUS, kit, space};
+use crate::theme::{self, HEADER_H, RADIUS, kit, space};
 
-pub(super) const HEADER_H: f32 = 52.0;
 /// The sidebar's width until the person drags its edge, and how narrow they may make it.
 const DEFAULT_W: f32 = 280.0;
 const MIN_W: f32 = 220.0;
@@ -26,6 +25,9 @@ const MIN_W: f32 = 220.0;
 const YOU_H: f32 = 56.0;
 /// The "you" area shows your avatar only when it has this much room.
 const WHO_WITH_AVATAR: f32 = 150.0;
+/// The header shows the ping in figures only with this much room, which the
+/// narrowest sidebar has unless a Mac's window buttons take some of it.
+const HEADER_WITH_PING: f32 = MIN_W - space::XL;
 /// The server's name in the header.
 const SERVER_NAME: TextStyle = TextStyle::new(14.5, 500.0).lh(19.0);
 
@@ -257,16 +259,25 @@ pub(super) fn sidebar(app: &App, ui: &mut Ui) -> El {
         .h_full()
         .min_h(0.0)
         .fill(k.c.bg_base)
-        .child(header(app, ui))
+        .child(header(app, width, ui))
         .child(middle)
         .child(you(app, width, ui))
         .child(resize_handle(width, ui))
 }
 
-/// How wide the sidebar is: as the person left it, or 280 points, kept
-/// within a third of the window.
+/// How wide the sidebar is: as the person left it, or 280 points, a little
+/// more where the header needs it for the ping, kept within a third of the
+/// window.
 fn width(app: &App, ui: &Ui) -> f32 {
-    app.sidebar.width.unwrap_or(DEFAULT_W).clamp(MIN_W, max_width(ui))
+    let default = DEFAULT_W.max(header_start(ui) + HEADER_WITH_PING);
+    app.sidebar.width.unwrap_or(default).clamp(MIN_W, max_width(ui))
+}
+
+/// Where the header's text starts: at the edge, or after the window's own
+/// buttons where a Mac puts them in the header.
+fn header_start(ui: &Ui) -> f32 {
+    let window_buttons = ui.cx.titlebar_inset();
+    if window_buttons > 0.0 { window_buttons + space::LG } else { space::XL }
 }
 
 fn max_width(ui: &Ui) -> f32 {
@@ -290,9 +301,16 @@ fn resize_handle(width: f32, ui: &Ui) -> El {
 }
 
 /// The server's name, how the connection is doing, and the server menu.
-fn header(app: &App, ui: &mut Ui) -> El {
+fn header(app: &App, width: f32, ui: &mut Ui) -> El {
     let k = kit();
+    let start = header_start(ui);
     let presence = app.presence().map(|Presence { signal, label, tooltip }| {
+        // The name needs the room more than the ping does, and hovering the dot still tells it.
+        let (label, tooltip) = if signal == Signal::Good && width - start < HEADER_WITH_PING && !label.is_empty() {
+            (String::new(), format!("{tooltip} · {label}"))
+        } else {
+            (label, tooltip)
+        };
         let color = match signal {
             Signal::Off => k.c.text_faint,
             Signal::Warn => theme::amber(),
@@ -307,17 +325,19 @@ fn header(app: &App, ui: &mut Ui) -> El {
             .children((!label.is_empty()).then(|| text(label).font(theme::text().small).color(k.c.text_faint)))
             .help(tooltip)
     });
-    row()
+    let name = text(app.server_name()).font(SERVER_NAME).color(k.c.text_base).truncate().grow(1.0).min_w(0.0);
+    let header = row()
         .key("sidebar-header")
         .w_full()
         .h(HEADER_H)
-        .pl(space::XL)
+        .pl(start)
         .pr(10.0)
         .gap(10.0)
         .items_center()
-        .child(text(app.server_name()).font(SERVER_NAME).color(k.c.text_base).truncate().grow(1.0).min_w(0.0))
+        .child(name.key("server-name"))
         .children(presence)
-        .child(server_button(app, ui))
+        .child(server_button(app, ui));
+    widgets::moves_window(header, ui)
 }
 
 /// The ⋯ menu for the server you're on, or a + to connect to one.
@@ -713,4 +733,67 @@ fn toggle(
 /// The mic when you may not turn it on, with why.
 fn held(why: &str, icon: Icon) -> El {
     widgets::icon_button(icon, why).side(widgets::TOGGLE).disabled(true).build(kit()).key("mic")
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Env, Runtime, TitlebarAction};
+
+    use super::super::harness;
+    use super::*;
+
+    fn rect(rt: &Runtime<App>, key: &str) -> [f32; 4] {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("no {key}")).rect
+    }
+
+    /// T7's window as a Mac draws it, on any system.
+    fn on_a_mac(app: App, size: (f32, f32)) -> Runtime<App> {
+        let mut rt = crate::shell::app(app).headless_runtime(size, Env::new(true, 1.0));
+        harness::settle(&mut rt);
+        rt
+    }
+
+    /// Whether dragging from this point moves the window.
+    fn moves_window(rt: &mut Runtime<App>, (x, y): (f32, f32)) -> bool {
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        let pressed = rt.take_titlebar_action();
+        rt.pointer_move(x + 10.0, y);
+        let dragged = rt.take_titlebar_action();
+        rt.pointer_up(x + 10.0, y);
+        pressed.or(dragged) == Some(TitlebarAction::Drag)
+    }
+
+    #[test]
+    fn the_header_rows_move_a_macs_window_and_their_buttons_dont() {
+        let mut rt = on_a_mac(harness::connected(), harness::LARGE);
+        let name = harness::center(&rt, "server-name");
+        assert!(moves_window(&mut rt, name), "the server's name");
+        let beside_the_title = (rect(&rt, "pane-header")[0] + 4.0, name.1);
+        assert!(moves_window(&mut rt, beside_the_title), "the pane's header");
+        for button in ["server-menu", "tab-0"] {
+            let button_at = harness::center(&rt, button);
+            assert!(!moves_window(&mut rt, button_at), "{button} is for pressing");
+        }
+
+        let mut start = on_a_mac(harness::disconnected(), harness::LARGE);
+        assert!(moves_window(&mut start, (700.0, 20.0)), "the start screen, above its form");
+
+        let mut elsewhere = harness::runtime(harness::connected(), harness::LARGE);
+        assert!(!moves_window(&mut elsewhere, name), "other systems have their own title bar for it");
+    }
+
+    #[test]
+    fn the_server_name_sits_beside_a_macs_window_buttons() {
+        for (size, ping) in [(harness::LARGE, true), (crate::shell::MIN_SIZE, false)] {
+            let rt = on_a_mac(harness::connected(), size);
+            let chrome = crate::shell::CHROME;
+            let [_, y, _, h] = chrome.traffic_light_rects().expect("a Mac's window buttons")[2];
+            let name = rect(&rt, "server-name");
+            assert!(name[0] >= chrome.titlebar_inset() + space::MD, "{size:?}: the name at {} is under them", name[0]);
+            assert!((y + h / 2.0 - (name[1] + name[3] / 2.0)).abs() <= 0.5, "{size:?}: they are level with the name");
+            assert!(name[2] >= 84.0, "{size:?}: \"Friday Night\" wants 84 points and has {}", name[2]);
+            assert_eq!(harness::shows(&rt, "23 ms"), ping, "{size:?}: the ping gives way to the name");
+        }
+    }
 }

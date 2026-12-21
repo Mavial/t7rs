@@ -7,10 +7,11 @@ pub(crate) mod input;
 
 use std::cell::RefCell;
 
-use rune::{AppSpec, ColorScheme, KeyEvent, Mods, Tx, Waker, WindowHandle};
+use rune::{AppSpec, Chrome, ColorScheme, KeyEvent, Mods, Tx, Waker, WindowHandle};
 
 use crate::app::{self, App};
 use crate::keys::Input;
+use crate::theme;
 
 pub const SIZE: (f32, f32) = (1100.0, 720.0);
 pub const MIN_SIZE: (f32, f32) = (760.0, 480.0);
@@ -26,9 +27,20 @@ thread_local! {
     static SHELL: RefCell<Shell> = RefCell::new(Shell::default());
 }
 
+/// How a Mac draws the window; other systems keep their own frame. The three
+/// window buttons sit in the sidebar's header, level with its text. Only what
+/// `widgets::moves_window` marks moves the window, so a drag that starts on a
+/// tab beside them doesn't.
+pub(crate) const CHROME: Chrome = Chrome {
+    full_size_content: true,
+    traffic_lights: Some((theme::space::XL, (theme::HEADER_H - Chrome::TRAFFIC_LIGHT) / 2.0)),
+    drag_regions: true,
+};
+
 /// T7's window, ready to run or to drive headless.
 pub fn app(state: App) -> rune::App<App> {
     rune::App::new(spec())
+        .chrome(CHROME)
         .with_state(state)
         .on_key_capture(key_down)
         .on_key_up_capture(key_up)

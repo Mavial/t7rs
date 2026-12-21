@@ -164,14 +164,16 @@ pub(super) fn start_screen(app: &App, ui: &mut Ui) -> El {
         _ if app.first_run() => ("start-first-run", 0.16, first_run(app)),
         _ => ("start-join", 0.22, join_a_server(app)),
     };
+    // There is no header row here to move the window by, so the space above does.
+    let above = el().key("start-above").w_full().h((window_h * from_top).max(space::XXL));
     let state = col()
         .key(key)
         .w_full()
         .items_center()
         .px(space::XL)
-        .pt((window_h * from_top).max(space::XXL))
         .pb(space::XXL)
         .transition(Transition::opacity())
+        .child(widgets::moves_window(above, ui))
         .child(content);
     col().key("start").grow(1.0).min_h(0.0).w_full().scroll(ScrollSpec::default()).child(state)
 }

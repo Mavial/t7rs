@@ -43,6 +43,8 @@ pub const RADIUS: f32 = 6.0;
 pub const DIALOG_RADIUS: f32 = 12.0;
 /// Height of a button, field or list row.
 pub const CONTROL_H: f32 = 30.0;
+/// The rows along the top of the window: the server's name and the pane's title.
+pub const HEADER_H: f32 = 52.0;
 
 /// The spacing scale, in points. Gaps and padding use these, not new numbers.
 pub mod space {

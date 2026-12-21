@@ -7,7 +7,7 @@ use rune::{Color, El, TextEdit, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Dialog, IconButton, IconButtonVariant, MenuItem, Switch};
 
 use super::App;
-use super::root::DialogKind;
+use super::root::{DialogKind, Ui};
 use crate::icons::{self, Icon};
 use crate::theme::{self, CONTROL_H, RADIUS, kit, space};
 
@@ -29,6 +29,12 @@ pub(super) fn hint(s: impl Into<String>) -> El {
 /// A dialog title or the pane header.
 pub(super) fn heading(s: impl Into<String>) -> El {
     text(s.into()).font(theme::text().heading).color(kit().c.text_base)
+}
+
+/// `el`, moving the window when its empty part is dragged, where the window's
+/// buttons sit over T7's own header. Elsewhere the system's title bar does it.
+pub(super) fn moves_window(el: El, ui: &Ui) -> El {
+    if ui.cx.titlebar_inset() > 0.0 { el.window_drag() } else { el }
 }
 
 /// Starts a group of settings or menu entries: a small caps label.

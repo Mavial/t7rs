@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use rune::tooling::headless::{HeadlessStepper, HeadlessStepperConfig};
-use rune::{Env, KeyEvent, Runtime};
+use rune::{Chrome, Env, KeyEvent, Runtime};
 use t7_proto::perms::{ChannelPerms, Member, Override, Perm, Permissions, Perms, RoleId, Roles, Setting};
 use t7_proto::tls::Fingerprint;
 use t7_proto::{
@@ -904,9 +904,15 @@ fn picked(name: &str, when_unset: &str) -> bool {
 // ---------------------------------------------------------------------------
 // Driving a scene headless
 
+/// T7's window around `app` with the system's own frame around it, as Windows
+/// and Linux draw it on every machine that runs the tests.
+fn window(app: App) -> rune::App<App> {
+    crate::shell::app(app).chrome(Chrome { full_size_content: false, traffic_lights: None, drag_regions: false })
+}
+
 /// T7's window around `app`, headless at `size`, after its first frame.
 pub(super) fn runtime(app: App, size: (f32, f32)) -> Rt {
-    let mut rt = crate::shell::app(app).headless_runtime(size, Env::new(true, 1.0));
+    let mut rt = window(app).headless_runtime(size, Env::new(true, 1.0));
     rt.frame(0.0);
     rt
 }
@@ -1084,7 +1090,7 @@ fn workspace() -> PathBuf {
 /// The GPU-rendered window for `scene` at `scale`, settled and stepped.
 fn stepper(scene: &Scene, scale: f32) -> HeadlessStepper<App> {
     let config = HeadlessStepperConfig { size: Some(scene.size), scale, ..Default::default() };
-    let mut stepper = crate::shell::app((scene.make)()).headless_stepper(config).expect("a headless GPU");
+    let mut stepper = window((scene.make)()).headless_stepper(config).expect("a headless GPU");
     stepper.step_frames(30).expect("frames");
     for &step in scene.steps {
         match inputs(stepper.runtime(), step) {
