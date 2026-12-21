@@ -75,7 +75,7 @@ pub struct SourceInfo {
 
 pub(crate) struct AppWindows {
     pub name: String,
-    pub icon: Option<egui::ColorImage>,
+    pub icon: Option<crate::rgba::Image>,
     pub windows: Vec<SourceInfo>,
 }
 

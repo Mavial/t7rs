@@ -40,7 +40,10 @@ impl Picker {
                     .apps
                     .into_iter()
                     .map(|app| AppRow {
-                        icon: app.icon.map(|image| ctx.load_texture("share app icon", image, TextureOptions::LINEAR)),
+                        icon: app.icon.map(|image| {
+                            let image = super::egui_adapter::color_image(&image);
+                            ctx.load_texture("share app icon", image, TextureOptions::LINEAR)
+                        }),
                         name: app.name,
                         windows: app.windows,
                         expanded: false,

@@ -10,16 +10,17 @@ use t7_proto::model::ServerView;
 use t7_proto::{C2S, ChannelId};
 use ureq::http::Uri;
 
-use super::App;
 use super::chat::{Line, LineKind};
 use super::key_bindings::{EDITOR, EDITOR_NAME, modal_closed};
 use super::posts::{Editing, Owned, PostAction, Rights};
 use super::widgets::{dialog_footer, dialog_header, field_label, text_input};
+use super::{App, egui_adapter};
 use crate::bindings::Action;
 use crate::file_transfer::{self, Cancel, Download, Operation, Outcome, Source, Task, Update};
 use crate::icons::{self, Icon};
 use crate::image_preview::ImageSize;
 use crate::net::Net;
+use crate::rgba::Image;
 use crate::theme::{self, Btn};
 use crate::{file_dialog, image_preview};
 
@@ -141,7 +142,7 @@ enum WorkerResult {
     Pick(ChannelId, Result<Vec<Result<Staged, String>>, String>),
     Paste(u64, Result<Vec<u8>, String>),
     Save(ChannelFile, Result<Option<PathBuf>, String>),
-    Image(PreviewKey, Result<Option<ColorImage>, String>),
+    Image(PreviewKey, Result<Option<Image>, String>),
 }
 
 impl Files {
@@ -392,6 +393,7 @@ impl Files {
             self.error(format!("Attach up to {MAX_STAGED} files per message"));
             return;
         }
+        let image = egui_adapter::image(&image);
         let thumb = match image_preview::clipboard_thumbnail(&image) {
             Ok(thumb) => thumb,
             Err(error) => return self.error(error),
@@ -401,7 +403,11 @@ impl Files {
             name: "Clipboard image.png".into(),
             size: 0,
             source: DraftSource::Preparing(id),
-            thumbnail: Some(ctx.load_texture("Clipboard thumbnail", thumb, egui::TextureOptions::LINEAR)),
+            thumbnail: Some(ctx.load_texture(
+                "Clipboard thumbnail",
+                egui_adapter::color_image(&thumb),
+                egui::TextureOptions::LINEAR,
+            )),
         });
         self.worker(ctx, move || WorkerResult::Paste(id, image_preview::clipboard_png(&image)));
     }
@@ -617,9 +623,13 @@ impl Files {
         self.previews.insert(key, (self.preview_touch, state));
     }
 
-    fn finish_image(&mut self, ctx: &egui::Context, key: PreviewKey, result: Result<ColorImage, String>) {
+    fn finish_image(&mut self, ctx: &egui::Context, key: PreviewKey, result: Result<Image, String>) {
         let state = match result {
-            Ok(image) => Preview::Ready(ctx.load_texture("file-preview", image, egui::TextureOptions::LINEAR)),
+            Ok(image) => Preview::Ready(ctx.load_texture(
+                "file-preview",
+                egui_adapter::color_image(&image),
+                egui::TextureOptions::LINEAR,
+            )),
             Err(_) => Preview::Failed,
         };
         self.track_image(key, state);

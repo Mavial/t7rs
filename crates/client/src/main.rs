@@ -18,6 +18,7 @@ mod ptt;
 #[cfg(test)]
 mod readme;
 mod resample;
+mod rgba;
 mod screen;
 mod settings;
 mod shell;

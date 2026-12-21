@@ -76,6 +76,7 @@ impl App {
         self.shelf.follow(&sharers);
         while let Ok((sharer, image)) = self.shelf.still_rx.try_recv() {
             if let Some(card) = self.shelf.card(sharer) {
+                let image = super::egui_adapter::color_image(&image);
                 card.still = Some(ctx.load_texture(format!("still {sharer}"), image, TextureOptions::LINEAR));
             }
         }

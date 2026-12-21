@@ -1,6 +1,9 @@
 //!     cargo run --release --example screenloop -- [SECONDS] [--monitor N | --window TITLE] [--quality 720p30|1080p30|1080p60] [--at X,Y]
 //!     cargo run --release --example screenloop -- --decode-bench [SECONDS]
 
+#[path = "../src/rgba.rs"]
+#[allow(dead_code, reason = "screen sharing only needs it for app icons on Windows")]
+mod rgba;
 #[path = "../src/screen/mod.rs"]
 #[allow(dead_code, reason = "the example has no network, so no use for the packet half")]
 mod screen;

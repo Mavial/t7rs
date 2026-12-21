@@ -178,10 +178,10 @@ fn fake_share_sources() -> crate::screen::PickerSources {
             .map(|i| {
                 let (x, y) = (i % 32, i / 32);
                 let inside = (4..28).contains(&x) && (4..28).contains(&y);
-                if inside { Color32::from_rgb(r, g, b) } else { Color32::TRANSPARENT }
+                if inside { [r, g, b, 255] } else { [0; 4] }
             })
             .collect();
-        Some(ColorImage::new([32, 32], pixels))
+        Some(crate::rgba::Image { size: [32, 32], pixels })
     };
     let app = |name: &str, tint: Option<[u8; 3]>, windows| AppWindows {
         name: name.into(),

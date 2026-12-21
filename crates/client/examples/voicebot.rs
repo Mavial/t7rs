@@ -11,6 +11,9 @@
 //! arrived and how loud they decode, so a real client's capture → encode →
 //! send path can be checked without ears.
 
+#[path = "../src/rgba.rs"]
+#[allow(dead_code, reason = "screen sharing only needs it for app icons on Windows")]
+mod rgba;
 #[path = "../src/screen/mod.rs"]
 #[allow(dead_code, reason = "the bot only shares, so it never decodes")]
 mod screen;

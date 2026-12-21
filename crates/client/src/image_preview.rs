@@ -1,4 +1,4 @@
-//! Constrain image fetch, decoding and resize before pixels reach egui.
+//! Constrain image fetch, decoding and resize before pixels reach the UI.
 
 use std::io::{Cursor, Read};
 use std::net::IpAddr;
@@ -10,6 +10,8 @@ use ureq::config::Config;
 use ureq::http::Uri;
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
+
+use crate::rgba::Image;
 
 pub const MAX_ENCODED: u64 = 8 * 1024 * 1024;
 pub const MAX_DIMENSION: u32 = 4096;
@@ -27,7 +29,7 @@ pub fn is_image_name(name: &str) -> bool {
 }
 
 #[cfg(windows)]
-pub fn video_poster(path: &std::path::Path) -> Result<egui::ColorImage, String> {
+pub fn video_poster(path: &std::path::Path) -> Result<Image, String> {
     use windows::Storage::FileProperties::{ThumbnailMode, ThumbnailType};
     use windows::Storage::{StorageFile, Streams::DataReader};
     let path = windows::core::HSTRING::from(path.as_os_str());
@@ -66,7 +68,7 @@ pub fn web_url(text: &str) -> Option<Uri> {
     Some(url)
 }
 
-pub fn fetch(url: &Uri) -> Result<Option<egui::ColorImage>, String> {
+pub fn fetch(url: &Uri) -> Result<Option<Image>, String> {
     let config = Config::builder()
         .proxy(None)
         .max_redirects(3)
@@ -132,7 +134,7 @@ fn public_address(ip: IpAddr) -> bool {
     }
 }
 
-pub fn decode(bytes: &[u8], size: ImageSize) -> Result<egui::ColorImage, String> {
+pub fn decode(bytes: &[u8], size: ImageSize) -> Result<Image, String> {
     if bytes.len() as u64 > MAX_ENCODED {
         return Err("Image is too large to preview".into());
     }
@@ -150,10 +152,10 @@ pub fn decode(bytes: &[u8], size: ImageSize) -> Result<egui::ColorImage, String>
     let image = if image.width() > width || image.height() > height { image.thumbnail(width, height) } else { image }
         .into_rgba8();
     let size = [image.width() as usize, image.height() as usize];
-    Ok(egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()))
+    Ok(Image { size, pixels: image.pixels().map(|pixel| pixel.0).collect() })
 }
 
-pub fn clipboard_thumbnail(image: &egui::ColorImage) -> Result<egui::ColorImage, String> {
+pub fn clipboard_thumbnail(image: &Image) -> Result<Image, String> {
     let [width, height] = image.size;
     if width == 0 || height == 0 || width.max(height) > MAX_DIMENSION as usize {
         return Err("Clipboard images can be up to 4096 × 4096 pixels".into());
@@ -161,16 +163,16 @@ pub fn clipboard_thumbnail(image: &egui::ColorImage) -> Result<egui::ColorImage,
     let scale = (144.0 / width as f32).min(80.0 / height as f32).min(1.0);
     let w = ((width as f32 * scale).round() as usize).max(1);
     let h = ((height as f32 * scale).round() as usize).max(1);
-    let pixels = (0..h).flat_map(|y| (0..w).map(move |x| image[(x * width / w, y * height / h)])).collect();
-    Ok(egui::ColorImage::new([w, h], pixels))
+    let pixels =
+        (0..h).flat_map(|y| (0..w).map(move |x| image.pixels[y * height / h * width + x * width / w])).collect();
+    Ok(Image { size: [w, h], pixels })
 }
 
-pub fn clipboard_png(image: &egui::ColorImage) -> Result<Vec<u8>, String> {
+pub fn clipboard_png(image: &Image) -> Result<Vec<u8>, String> {
     let [width, height] = image.size;
-    let rgba: Vec<_> = image.pixels.iter().flat_map(egui::Color32::to_srgba_unmultiplied).collect();
     let mut bytes = Vec::new();
     PngEncoder::new(&mut bytes)
-        .write_image(&rgba, width as u32, height as u32, ExtendedColorType::Rgba8)
+        .write_image(image.pixels.as_flattened(), width as u32, height as u32, ExtendedColorType::Rgba8)
         .map_err(error)?;
     if bytes.len() as u64 > MAX_ENCODED {
         return Err("Clipboard image is too large. Save it to disk and attach it as a file".into());

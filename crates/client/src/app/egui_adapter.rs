@@ -1,6 +1,7 @@
-//! Where egui's input meets T7's own types.
+//! Where egui's input and pictures meet T7's own types.
 
 use crate::keys::{Input, Key, Mods, MouseButton};
+use crate::rgba::Image;
 
 /// The event as T7 sees it, if it is one T7 acts on.
 pub(crate) fn input(event: &egui::Event) -> Option<Input> {
@@ -36,11 +37,38 @@ pub(crate) fn mods(m: egui::Modifiers) -> Mods {
     Mods { command: m.command || m.mac_cmd, control: cfg!(target_os = "macos") && m.ctrl, alt: m.alt, shift: m.shift }
 }
 
+/// The picture as egui takes it for a texture.
+pub(crate) fn color_image(image: &Image) -> egui::ColorImage {
+    egui::ColorImage::from_rgba_unmultiplied(image.size, image.pixels.as_flattened())
+}
+
+/// A picture egui read from the clipboard.
+pub(crate) fn image(color: &egui::ColorImage) -> Image {
+    Image { size: color.size, pixels: color.pixels.iter().map(egui::Color32::to_srgba_unmultiplied).collect() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::bindings::Chord;
     use crate::keys::shortcut_label;
+    use crate::rgba::unmultiply;
+
+    #[test]
+    fn premultiplied_pixels_come_back_from_t7_images_unchanged() {
+        let premultiplied: Vec<egui::Color32> = (0..=255u8)
+            .flat_map(|a| (0..=a).map(move |c| egui::Color32::from_rgba_premultiplied(c, a - c, c / 2, a)))
+            .collect();
+        let size = [premultiplied.len(), 1];
+        let pasted = image(&egui::ColorImage::new(size, premultiplied.clone()));
+        assert!(color_image(&pasted).pixels == premultiplied, "a pasted picture");
+        let icon = Image { size, pixels: premultiplied.iter().map(|c| unmultiply(c.to_array())).collect() };
+        assert!(color_image(&icon).pixels == premultiplied, "a Windows icon");
+        for (c, a) in (0..=255).flat_map(|c| (0..=255).map(move |a| (c, a))) {
+            let color = egui::Color32::from_rgba_premultiplied(c, c, c, a);
+            assert_eq!(unmultiply(color.to_array()), color.to_srgba_unmultiplied());
+        }
+    }
 
     #[test]
     fn keys_have_egui_names() {
