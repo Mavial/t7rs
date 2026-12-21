@@ -165,6 +165,39 @@ pub(super) fn submit(kind: DialogKind, label: &str, ready: bool) -> El {
         .key(format!("{}-submit", kind.key()))
 }
 
+/// Element keys that more than one surface (and the scene harness) names.
+/// Every person, channel, message and file row is keyed this way wherever
+/// it shows, so tests and pointed scenes find it.
+pub(super) mod key {
+    use t7_proto::files::ChannelFile;
+    use t7_proto::{ChannelId, ClientId, MessageId};
+
+    /// A person's row in the channel tree.
+    pub(in crate::app) fn user(id: ClientId) -> String {
+        format!("user-{id}")
+    }
+
+    /// A channel's row in the channel tree.
+    pub(in crate::app) fn channel(id: ChannelId) -> String {
+        format!("channel-{id}")
+    }
+
+    /// A message in the chat; its toolbar buttons are `message-{id}-edit` and `message-{id}-delete`.
+    pub(in crate::app) fn message(id: MessageId) -> String {
+        format!("message-{id}")
+    }
+
+    /// A file, in the chat, the drawer or the library.
+    pub(in crate::app) fn file(file: &ChannelFile) -> String {
+        use std::fmt::Write;
+        let mut key = format!("file-{}-", file.channel);
+        for byte in file.attachment.key.id {
+            let _ = write!(key, "{byte:02x}");
+        }
+        key
+    }
+}
+
 /// Where a surface goes until its port lands: its name on a quiet panel, so
 /// the window composes and every scene shows which surface is missing.
 pub(super) fn stub(name: &str) -> El {
