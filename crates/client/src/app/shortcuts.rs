@@ -15,8 +15,10 @@
 use rune::Tx;
 
 use super::App;
+use super::chat::TabKind;
 use super::key_bindings::key_identity;
 use super::markdown;
+use super::posts::Outcome;
 use crate::bindings::{Action, Chord, Scope};
 use crate::keys::{Input, Key, Mods};
 use crate::ptt;
@@ -86,7 +88,7 @@ impl App {
             return true;
         }
         let Some((chord, repeat)) = Chord::from_press(input) else { return false };
-        let focused = tx.focused().map(str::to_owned);
+        let focused = focused_part(tx);
         let context = self.key_context(focused.as_deref());
         let text_focused = tx.text_focused();
         let bound = |action: Action| self.settings.bindings.chord(action) == Some(chord);
@@ -153,24 +155,50 @@ impl App {
         match action {
             Action::ChatNewline | Action::CodeNewline => self.draft_mut(focused).insert("\n"),
             Action::ChatIndent | Action::CodeIndent => self.draft_mut(focused).insert("\t"),
+            Action::CodeOutdent => outdent(self.draft_mut(focused)),
             _ if repeat => {}
             Action::ChatPaste => {
                 let editor = focused == Some(EDITOR);
                 tx.read_clipboard(move |app: &mut App, content: &rune::ClipboardContent, _tx: &mut Tx| {
-                    app.paste_into_draft(content, editor);
+                    if editor || !app.paste_picture(content) {
+                        app.paste_into_draft(content, editor);
+                    }
                 });
             }
-            Action::SendChat | Action::SendCode if context.editing => self.save_edit(),
-            Action::SendChat | Action::SendCode => self.send_chat(),
+            Action::SendChat | Action::SendCode if context.editing => self.end_edit(Outcome::Save),
+            Action::SendChat | Action::SendCode => {
+                self.send_chat();
+                self.input.focused = true;
+            }
             Action::DismissDialog => match self.top_dialog() {
                 Some(top) => self.dismiss(top),
-                None => self.editing = None,
+                None => self.end_edit(Outcome::Cancel),
             },
             _ if context.form == Some(action) => self.run_form(action),
             _ => {
                 self.pressed.insert(action);
             }
         }
+    }
+
+    /// Stages a pasted picture to go with the next message in your
+    /// channel, where files can be posted. True when the clipboard held one.
+    pub(super) fn paste_picture(&mut self, content: &rune::ClipboardContent) -> bool {
+        let Some(picture) = content.image() else { return false };
+        let channel = self.tabs[self.active_tab].kind == TabKind::Channel;
+        if !(channel && self.files.limit.is_some() && self.files.can_post()) {
+            return false;
+        }
+        match image::load_from_memory_with_format(picture.png(), image::ImageFormat::Png) {
+            Ok(decoded) => {
+                let decoded = decoded.into_rgba8();
+                let size = [decoded.width() as usize, decoded.height() as usize];
+                let pixels = decoded.pixels().map(|pixel| pixel.0).collect();
+                self.files.paste(&self.wake, crate::rgba::Image { size, pixels });
+            }
+            Err(error) => tracing::warn!("pasted picture: {error}"),
+        }
+        true
     }
 
     /// Pastes the clipboard into the composer, or the edited post: rich text
@@ -188,4 +216,33 @@ impl App {
         self.draft_mut(focused).insert(&text);
         true
     }
+}
+
+/// The part of the chat that has the keys: the composer, its send button,
+/// an edited post or its name, or else the focused element's own key. A
+/// text field's editor sits inside the element keyed for it.
+fn focused_part(tx: &Tx) -> Option<String> {
+    let own = tx.focused();
+    if own == Some(SEND_BUTTON) {
+        return own.map(str::to_owned);
+    }
+    [EDITOR_NAME, EDITOR, COMPOSER].into_iter().find(|key| tx.focus_within(key)).or(own).map(str::to_owned)
+}
+
+/// Takes one level of indent off the caret's line, after removing any
+/// selection: a tab, or up to four spaces.
+fn outdent(edit: &mut rune::TextEdit) {
+    if edit.range().0 != edit.range().1 {
+        edit.insert("");
+    }
+    let caret = edit.focus;
+    let line = edit.line_range(edit.line_of_byte(caret));
+    let rest = &edit.text[line.start..line.end];
+    let indent = if rest.starts_with('\t') { 1 } else { rest.bytes().take(4).take_while(|&b| b == b' ').count() };
+    if indent == 0 {
+        return;
+    }
+    edit.set_selection(line.start, line.start + indent);
+    edit.insert("");
+    edit.set_caret(caret.saturating_sub(indent).max(line.start));
 }
