@@ -3,7 +3,7 @@
 //! `app::view` builds the window from it, and every key passes through
 //! T7's own bindings first.
 
-mod input;
+pub(crate) mod input;
 
 use std::cell::RefCell;
 

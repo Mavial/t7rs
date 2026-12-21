@@ -110,7 +110,7 @@ impl App {
     fn record_binding(&mut self, action: Action, held: rune::Mods) {
         let Some(dialog) = &mut self.settings_dialog else { return };
         dialog.binding_error = None;
-        dialog.capture = Some(Capture::new(action, mods(held)));
+        dialog.capture = Some(Capture::new(action, crate::shell::input::mods(held)));
         self.close_menu();
         // The audio thread stops treating the hold-to-talk key as held while it is recorded.
         self.voice.shared.start_binding_capture();
@@ -165,11 +165,6 @@ impl App {
         dialog.binding_error = result.err().map(|error| (action, error));
         self.voice.shared.set_settings(&self.settings.audio);
     }
-}
-
-/// Rune's `cmd` is Cmd on macOS and Ctrl elsewhere, as T7's `command` is.
-fn mods(m: rune::Mods) -> Mods {
-    Mods { command: m.cmd, control: cfg!(target_os = "macos") && m.ctrl, alt: m.alt, shift: m.shift }
 }
 
 /// The voice shortcuts lead the page; the rest follow in their groups.

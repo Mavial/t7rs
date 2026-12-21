@@ -7,7 +7,7 @@ use rune::{Key as RuneKey, KeyEvent, MediaKey, Modifier, Tx};
 use crate::keys::{Input, Key, Mods};
 
 /// The key event as T7 sees it, if it names a key T7 knows.
-pub(super) fn key(event: &KeyEvent, pressed: bool, tx: &Tx) -> Option<Input> {
+pub(crate) fn key(event: &KeyEvent, pressed: bool, tx: &Tx) -> Option<Input> {
     let physical = tx.physical_key().and_then(|code| Key::from_name(&format!("{code:?}")));
     let logical = logical(&event.key, tx.key_base());
     let key = logical.or(physical)?;
@@ -21,7 +21,7 @@ pub(super) fn key(event: &KeyEvent, pressed: bool, tx: &Tx) -> Option<Input> {
 }
 
 /// Rune's `cmd` is Cmd on macOS and Ctrl elsewhere, as T7's `command` is.
-pub(super) fn mods(m: rune::Mods) -> Mods {
+pub(crate) fn mods(m: rune::Mods) -> Mods {
     Mods { command: m.cmd, control: cfg!(target_os = "macos") && m.ctrl, alt: m.alt, shift: m.shift }
 }
 

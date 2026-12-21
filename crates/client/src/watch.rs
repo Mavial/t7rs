@@ -16,7 +16,7 @@ use t7_proto::ClientId;
 use crate::app::App;
 use crate::bindings::{Action as KeyAction, Bindings, Chord};
 use crate::icons::{self, Icon};
-use crate::keys::{Input, Key, Mods};
+use crate::keys::Input;
 use crate::net::ScreenSink;
 use crate::screen::{AccessUnit, Decoder, Picture};
 use crate::theme::{self, kit};
@@ -218,7 +218,8 @@ fn poll(app: &mut App, _now: f64, tx: &mut Tx) -> bool {
 }
 
 fn key_down(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
-    let Some(action) = input(event, tx).and_then(|input| fullscreen_action(&app.settings().bindings, input)) else {
+    let input = crate::shell::input::key(event, true, tx);
+    let Some(action) = input.and_then(|input| fullscreen_action(&app.settings().bindings, input)) else {
         return false;
     };
     if action == KeyAction::ToggleFullscreen {
@@ -228,20 +229,6 @@ fn key_down(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
     tx.live_only();
     true
-}
-
-/// The key as T7 names it: the function key or Escape it names, else where
-/// it sits on the keyboard.
-fn input(event: &KeyEvent, tx: &Tx) -> Option<Input> {
-    let named = match &event.key {
-        rune::Key::Function(n) => Key::from_name(&format!("F{n}")),
-        rune::Key::Escape => Some(Key::Escape),
-        _ => None,
-    };
-    let key = named.or_else(|| tx.physical_key().and_then(|code| Key::from_name(&format!("{code:?}"))))?;
-    let m = event.mods;
-    let mods = Mods { command: m.cmd, control: cfg!(target_os = "macos") && m.ctrl, alt: m.alt, shift: m.shift };
-    Some(Input::Key { key, physical: key, pressed: true, repeat: tx.key_repeat(), mods })
 }
 
 fn fullscreen_action(bindings: &Bindings, event: Input) -> Option<KeyAction> {
@@ -516,6 +503,7 @@ pub(crate) fn alone(app: App) -> rune::App<App> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys::{Key, Mods};
 
     #[test]
     fn fullscreen_actions_follow_the_live_profile_bindings() {
