@@ -344,7 +344,7 @@ fn process_cpu() -> Duration {
         fn GetCurrentProcess() -> isize;
         fn QueryProcessCycleTime(process: isize, cycles: *mut u64) -> i32;
     }
-    static HZ: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    static HZ: OnceLock<f64> = OnceLock::new();
     let hz = *HZ.get_or_init(|| {
         let (start, cycles) = (Instant::now(), unsafe { std::arch::x86_64::_rdtsc() });
         std::thread::sleep(Duration::from_millis(200));
