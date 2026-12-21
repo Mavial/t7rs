@@ -352,3 +352,73 @@ fn background_toggle(app: &App, action: Action, idle: bool) -> El {
     }
     toggle
 }
+
+#[cfg(test)]
+mod tests {
+    use rune::{Key as K, Mods as M, PhysicalInput, PointerButton};
+
+    use super::super::harness::{DT, Rt, center, click, open, press, visible_strings};
+    use crate::audio::PttKey;
+    use crate::bindings::Action;
+
+    fn away_label(rt: &Rt) -> String {
+        rt.state.settings.bindings.get(Action::ToggleAway, None).expect("Toggle away is bound").label()
+    }
+
+    #[test]
+    fn capture_consumes_shortcuts_and_saves_the_new_key() {
+        let mut rt = open("47-key-bindings-small");
+        let label = away_label(&rt);
+        click(&mut rt, "binding-toggle-away");
+        assert!(rt.state.capturing_binding());
+
+        let command_shift = M { cmd: true, shift: true, ..M::NONE };
+        press(&mut rt, K::Text("m".into()), command_shift);
+        assert!(!rt.state.settings.status.muted);
+        assert!(rt.state.capturing_binding(), "an overlapping binding is rejected");
+        press(&mut rt, K::Text("c".into()), M { cmd: true, ..M::NONE });
+        assert!(rt.state.capturing_binding(), "the platform copy chord cannot be assigned here");
+        press(&mut rt, K::Escape, M::NONE);
+        assert!(!rt.state.capturing_binding());
+        assert!(rt.state.settings_dialog.is_some(), "cancelling recording also closed Settings");
+        assert_eq!(away_label(&rt), label);
+
+        click(&mut rt, "binding-toggle-away");
+        assert!(rt.state.capturing_binding());
+        // Ctrl alone is held first; it is a modifier, not the shortcut.
+        let ctrl = M { ctrl: true, cmd: true, ..M::NONE };
+        rt.physical_input(PhysicalInput::Modifiers(ctrl));
+        rt.frame(DT);
+        press(&mut rt, K::Function(6), ctrl);
+        rt.physical_input(PhysicalInput::Modifiers(M::NONE));
+        rt.frame(DT);
+        assert!(!rt.state.capturing_binding());
+        assert!(!rt.state.settings.status.away);
+        assert_ne!(away_label(&rt), label);
+
+        press(&mut rt, K::Text("a".into()), command_shift);
+        assert!(!rt.state.settings.status.away, "the old shortcut no longer works");
+        press(&mut rt, K::Function(6), M::NONE);
+        assert!(!rt.state.settings.status.away);
+        press(&mut rt, K::Function(6), ctrl);
+        assert!(rt.state.settings.status.away, "the new shortcut works");
+    }
+
+    #[test]
+    fn hold_to_talk_records_a_side_mouse_button() {
+        let mut rt = open("47-key-bindings-small");
+        assert_eq!(rt.state.settings.audio.ptt_key, None);
+        click(&mut rt, "binding-hold-to-talk");
+        assert!(rt.state.capturing_binding());
+        let (x, y) = center(&rt, "settings-content");
+        rt.button_down(x, y, PointerButton::Back);
+        rt.frame(DT);
+        rt.button_up(x, y, PointerButton::Back);
+        rt.frame(DT);
+        assert!(!rt.state.capturing_binding());
+        assert_eq!(rt.state.settings.audio.ptt_key, Some(PttKey { vk: 0x05 }));
+        rt.settle_all();
+        rt.frame(DT);
+        assert!(visible_strings(&rt).contains("Mouse 4"), "the row shows the button it recorded");
+    }
+}
