@@ -1,0 +1,17 @@
+scene	string	reason
+04-connect-dialog	Only if the server has one	the password hint is drawn in the empty field, but Rune names the field by its label (Password), not by its hint
+39-first-run	Only if the server has one	the password hint is drawn in the empty field, but Rune names the field by its label (Password), not by its hint
+70-settings-set-aside	Only if the server has one	the password hint is drawn in the empty field, but Rune names the field by its label (Password), not by its hint
+70-settings-set-aside-small	Only if the server has one	the password hint is drawn in the empty field, but Rune names the field by its label (Password), not by its hint
+39-first-run	example.com or 1.2.3.4:9988	the address hint is drawn in the empty field, but Rune names the field by its label (Address), not by its hint
+70-settings-set-aside	example.com or 1.2.3.4:9988	the address hint is drawn in the empty field, but Rune names the field by its label (Address), not by its hint
+70-settings-set-aside-small	example.com or 1.2.3.4:9988	the address hint is drawn in the empty field, but Rune names the field by its label (Address), not by its hint
+76-whats-new	settings.toml	code chips are spans inside the note line now, so the name shows as part of that line, not on its own
+77-whats-new-small	settings.toml	code chips are spans inside the note line now, so the name shows as part of that line, not on its own
+78-whats-new-two-versions	settings.toml	code chips are spans inside the note line now, so the name shows as part of that line, not on its own
+79-whats-new-two-versions-small	settings.toml	code chips are spans inside the note line now, so the name shows as part of that line, not on its own
+76-whats-new	settings.toml.broken	code chips are spans inside the note line now, so the name shows as part of that line, not on its own
+77-whats-new-small	settings.toml.broken	code chips are spans inside the note line now, so the name shows as part of that line, not on its own
+78-whats-new-two-versions	sounds	code chips are spans inside the note line now, so the name shows as part of that line, not on its own
+79-whats-new-two-versions-small	sounds	code chips are spans inside the note line now, so the name shows as part of that line, not on its own
+77-whats-new-small	Only you can read  settings.toml . If T7 can't read it, T7 sets it aside as  settings.toml.broken  instead of overwriting it, and keeps your identity when it can.	this note sits below the bottom of the small window; the notes scroll, and it shows once scrolled to
