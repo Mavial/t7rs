@@ -1375,7 +1375,7 @@ fn press_key(canvas: &mut Canvas, frame: &mut usize, key: egui::Key, modifiers: 
 
 fn bind(canvas: &mut Canvas, action: Action, key: egui::Key, modifiers: egui::Modifiers) {
     use crate::bindings::{Binding, Chord};
-    let chord = Chord::from_press(&key_event(key, modifiers, true)).unwrap().0;
+    let chord = Chord::from_press(egui_adapter::input(&key_event(key, modifiers, true)).unwrap()).unwrap().0;
     let settings = &mut canvas.app.settings;
     settings.bindings.set(action, &mut settings.audio.ptt_key, Some(Binding::Chord(chord))).unwrap();
 }
@@ -1387,7 +1387,7 @@ fn capture_consumes_shortcuts_and_saves_the_new_key() {
     for frame in 0..3 {
         canvas.draw(canvas.input(frame));
     }
-    let label = canvas.app.settings.bindings.get(Action::ToggleAway, None).unwrap().label(&canvas.ctx);
+    let label = canvas.app.settings.bindings.get(Action::ToggleAway, None).unwrap().label();
     let mut pos = None;
     canvas.draw_observing(canvas.input(3), |shapes| {
         pos = shapes.iter().find_map(|shape| match &shape.shape {
@@ -1420,7 +1420,7 @@ fn capture_consumes_shortcuts_and_saves_the_new_key() {
     press_key(&mut canvas, &mut frame, Key::Escape, Modifiers::NONE);
     assert!(!canvas.app.capturing_binding());
     assert!(canvas.app.settings_dialog.is_some(), "cancelling recording also closed Settings");
-    assert_eq!(canvas.app.settings.bindings.get(Action::ToggleAway, None).unwrap().label(&canvas.ctx), label);
+    assert_eq!(canvas.app.settings.bindings.get(Action::ToggleAway, None).unwrap().label(), label);
     for pressed in [true, false] {
         let mut raw = canvas.input(frame);
         frame += 1;

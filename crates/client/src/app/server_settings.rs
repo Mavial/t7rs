@@ -180,7 +180,7 @@ fn role_list(
                     field.request_focus();
                 }
                 let name = name.trim();
-                let tip = bindings.hint(ui.ctx(), Action::CreateRole, "Create role");
+                let tip = bindings.hint(Action::CreateRole, "Create role");
                 let (create, cancel) = ui
                     .horizontal(|ui| {
                         let create = ui.add_enabled(!name.is_empty(), Btn::primary("Add").small()).on_hover_text(tip);

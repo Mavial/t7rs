@@ -209,7 +209,7 @@ impl App {
                 ui.label(RichText::new(err).color(theme::RED));
             }
             ui.add_space(16.0);
-            let tip = self.settings.bindings.hint(ui.ctx(), Action::OpenConnect, "Connect to a server");
+            let tip = self.settings.bindings.hint(Action::OpenConnect, "Connect to a server");
             open_form = ui.add(Btn::primary("Connect to a server").min_width(FORM_W)).on_hover_text(tip).clicked();
             ui.add_space(4.0);
             for r in &self.settings.recent {
@@ -230,7 +230,7 @@ impl App {
     fn first_run_form(&mut self, ui: &mut egui::Ui) {
         self.open_connect_form();
         let enter = self.pressed.remove(&Action::FirstConnect);
-        let tip = self.settings.bindings.hint(ui.ctx(), Action::FirstConnect, "Connect");
+        let tip = self.settings.bindings.hint(Action::FirstConnect, "Connect");
         let (error, told) = (self.last_error.as_deref(), self.notice.as_ref());
         let form = self.form.as_mut().expect("form open");
         let mut submit = false;
@@ -285,7 +285,7 @@ impl App {
                 }
                 if let Some(binding) = binding {
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.label(RichText::new(binding.label(ctx)).size(11.5).color(theme::TEXT_FAINT));
+                        ui.label(RichText::new(binding.label()).size(11.5).color(theme::TEXT_FAINT));
                     });
                 }
             });

@@ -4,6 +4,7 @@
 mod channel_dialog;
 mod chat;
 mod connect;
+pub(crate) mod egui_adapter;
 mod events;
 mod files;
 mod history;
@@ -123,7 +124,7 @@ pub struct App {
     share_sources: fn() -> crate::screen::PickerSources,
     shelf: shelf::Shelf,
     pressed: BTreeSet<Action>,
-    captured_keys: BTreeSet<egui::Key>,
+    captured_keys: BTreeSet<crate::keys::Key>,
     local_ptt: crate::ptt::Held,
     hotkeys: crate::hotkey::Hotkeys,
 }

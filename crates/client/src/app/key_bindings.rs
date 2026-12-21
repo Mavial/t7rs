@@ -1,11 +1,13 @@
-use egui::{Align, Event, Key, Layout, Modifiers, RawInput};
+use egui::{Align, Event, Layout, RawInput};
 
+use super::egui_adapter;
 use super::widgets::{Item, hint, menu_button, menu_style, section};
 use super::{App, Conn};
 use crate::audio::PttKey;
 use crate::bindings::{Action, BackgroundShortcuts, Binding, Bindings, Chord, Scope};
 use crate::hotkey::{Hotkeys, State};
 use crate::icons::Icon;
+use crate::keys::{Input, Key, Mods};
 use crate::theme::Btn;
 use crate::{icons, ptt, theme};
 
@@ -13,23 +15,23 @@ pub(super) struct Capture {
     action: Action,
     pending: Option<(Binding, Option<Key>)>,
     error: Option<String>,
-    modifiers: Modifiers,
+    modifiers: Mods,
 }
 
-fn key_identity(event: &Event) -> Option<(Key, bool)> {
-    let Event::Key { key, physical_key, pressed, .. } = *event else { return None };
-    Some((physical_key.unwrap_or(key), pressed))
+fn key_identity(input: Input) -> Option<(Key, bool)> {
+    let Input::Key { physical, pressed, .. } = input else { return None };
+    Some((physical, pressed))
 }
 
 impl Capture {
-    fn event(&mut self, event: &Event) -> Option<Binding> {
-        if matches!(event, Event::WindowFocused(false)) {
+    fn event(&mut self, event: Input) -> Option<Binding> {
+        if event == Input::Unfocused {
             self.pending = None;
-            self.modifiers = Modifiers::NONE;
+            self.modifiers = Mods::NONE;
             return None;
         }
         let previous_modifiers = self.modifiers;
-        if let Event::ModifiersChanged(modifiers) = *event {
+        if let Input::ModifiersChanged(modifiers) = event {
             self.modifiers = modifiers;
         }
         let identity = key_identity(event);
@@ -166,7 +168,7 @@ impl App {
             self.captured_keys.clear();
         }
         if let Some(hold) = hold {
-            for event in &input.events {
+            for event in input.events.iter().filter_map(egui_adapter::input) {
                 self.local_ptt.update(hold.vk, event);
             }
         }
@@ -191,7 +193,8 @@ impl App {
                 if std::mem::take(&mut suppress_text) && matches!(event, Event::Text(_)) {
                     return None;
                 }
-                if let Some((key, down)) = key_identity(&event)
+                let key_input = egui_adapter::input(&event);
+                if let Some((key, down)) = key_input.and_then(key_identity)
                     && self.captured_keys.contains(&key)
                 {
                     if !down {
@@ -200,7 +203,7 @@ impl App {
                     suppress_text = down;
                     return None;
                 }
-                if let Some((chord, repeat)) = Chord::from_press(&event) {
+                if let Some((chord, repeat)) = key_input.and_then(Chord::from_press) {
                     let action = Action::ALL.iter().copied().find(|&a| {
                         context.accepts(a)
                             && self.settings.bindings.chord(a) == Some(chord)
@@ -259,27 +262,7 @@ impl App {
         let dialog = self.settings_dialog.as_mut().expect("capturing in settings");
         let cancel = self.settings.bindings.chord(Action::CancelCapture);
         events.retain(|event| {
-            if matches!(event, Event::WindowFocused(false)) {
-                self.captured_keys.clear();
-            }
-            if let Some((key, down)) = key_identity(event) {
-                if down {
-                    self.captured_keys.insert(key);
-                } else {
-                    self.captured_keys.remove(&key);
-                }
-            }
-            if Chord::from_press(event).is_some_and(|(chord, repeat)| !repeat && Some(chord) == cancel) {
-                dialog.capture = None;
-            } else if let Some(capture) = &mut dialog.capture
-                && let Some(binding) = capture.event(event)
-            {
-                match self.settings.bindings.set(capture.action, &mut self.settings.audio.ptt_key, Some(binding)) {
-                    Ok(()) => dialog.capture = None,
-                    Err(error) => capture.error = Some(error),
-                }
-            }
-            !matches!(
+            let keep = !matches!(
                 event,
                 Event::Key { .. }
                     | Event::Text(_)
@@ -288,7 +271,29 @@ impl App {
                     | Event::Copy
                     | Event::Cut
                     | Event::Ime(_)
-            )
+            );
+            let Some(input) = egui_adapter::input(event) else { return keep };
+            if input == Input::Unfocused {
+                self.captured_keys.clear();
+            }
+            if let Some((key, down)) = key_identity(input) {
+                if down {
+                    self.captured_keys.insert(key);
+                } else {
+                    self.captured_keys.remove(&key);
+                }
+            }
+            if Chord::from_press(input).is_some_and(|(chord, repeat)| !repeat && Some(chord) == cancel) {
+                dialog.capture = None;
+            } else if let Some(capture) = &mut dialog.capture
+                && let Some(binding) = capture.event(input)
+            {
+                match self.settings.bindings.set(capture.action, &mut self.settings.audio.ptt_key, Some(binding)) {
+                    Ok(()) => dialog.capture = None,
+                    Err(error) => capture.error = Some(error),
+                }
+            }
+            keep
         });
         if !self.capturing_binding() {
             self.local_ptt = ptt::Held::Up;
@@ -327,7 +332,7 @@ pub(super) fn bindings_page(
         }
         ui.push_id(action, |ui| {
             let binding = bindings.get(action, *hold);
-            let label = binding.map_or_else(|| "Unbound".into(), |key| key.label(ui.ctx()));
+            let label = binding.map_or_else(|| "Unbound".into(), Binding::label);
             let mutating = capture.as_ref().is_some_and(|c| c.action == action);
             let idle = capture.is_none();
             ui.horizontal(|ui| {
@@ -355,14 +360,18 @@ pub(super) fn bindings_page(
                     }
                     const KEY_WIDTH: f32 = 122.0;
                     if mutating {
-                        let tip = bindings.hint(ui.ctx(), Action::CancelCapture, "Cancel recording");
+                        let tip = bindings.hint(Action::CancelCapture, "Cancel recording");
                         if ui.add(Btn::secondary("Cancel").small().min_width(KEY_WIDTH)).on_hover_text(tip).clicked() {
                             *capture = None;
                         }
                     } else if ui.add_enabled(idle, Btn::secondary(&label).small().min_width(KEY_WIDTH)).clicked() {
                         *error = None;
-                        *capture =
-                            Some(Capture { action, pending: None, error: None, modifiers: ui.input(|i| i.modifiers) });
+                        *capture = Some(Capture {
+                            action,
+                            pending: None,
+                            error: None,
+                            modifiers: egui_adapter::mods(ui.input(|i| i.modifiers)),
+                        });
                     }
                     if cfg!(windows) && BackgroundShortcuts::ACTIONS.contains(&action) {
                         ui.add_enabled_ui(idle, |ui| background_toggle(ui, action, background, hotkeys.state(action)));
@@ -373,7 +382,7 @@ pub(super) fn bindings_page(
                 if let Some(error) = &capture.error {
                     ui.colored_label(theme::RED, error);
                 } else if let Some((binding, _)) = capture.pending {
-                    hint(ui, &format!("Release {} to assign it.", binding.label(ui.ctx())));
+                    hint(ui, &format!("Release {} to assign it.", binding.label()));
                 } else if action == Action::HoldToTalk {
                     hint(ui, "Press a key or a middle or side mouse button.");
                 } else {

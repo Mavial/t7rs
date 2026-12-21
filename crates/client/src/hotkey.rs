@@ -252,9 +252,8 @@ mod tests {
     use std::collections::BTreeSet;
     use std::rc::Rc;
 
-    use egui::Key;
-
     use super::*;
+    use crate::keys::{Key, Mods};
 
     #[derive(Clone, Default)]
     struct Fake {
@@ -277,14 +276,7 @@ mod tests {
     }
 
     fn target(key: Key) -> Target {
-        let event = egui::Event::Key {
-            key,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
-        };
-        let chord = Chord::from_press(&event).unwrap().0;
+        let chord = Chord { mods: Mods::COMMAND_SHIFT, key };
         Target { chord, hotkey: chord.hotkey().unwrap() }
     }
 

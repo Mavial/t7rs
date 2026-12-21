@@ -420,15 +420,9 @@ toggle_sound = false
     #[test]
     fn key_binding_overrides_preserve_legacy_push_to_talk() {
         use crate::bindings::{Action, Binding, Chord};
+        use crate::keys::{Key, Mods};
         let mut s: Settings = toml::from_str("nickname = 'Mira'\n[audio.ptt_key]\nvk = 86\n").unwrap();
-        let key = egui::Event::Key {
-            key: egui::Key::F6,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        };
-        let remapped = Chord::from_press(&key).unwrap().0;
+        let remapped = Chord { mods: Mods::NONE, key: Key::F6 };
         s.bindings.set(Action::ToggleMic, &mut s.audio.ptt_key, Some(Binding::Chord(remapped))).unwrap();
         s.bindings.set(Action::SendChat, &mut s.audio.ptt_key, None).unwrap();
 
@@ -437,7 +431,7 @@ toggle_sound = false
         assert_eq!(loaded.audio.ptt_key.unwrap().vk, 86);
         assert_eq!(loaded.bindings.chord(Action::ToggleMic), Some(remapped));
         assert_eq!(loaded.bindings.chord(Action::SendChat), None);
-        assert_eq!(loaded.bindings.chord(Action::CodeNewline).unwrap().key, egui::Key::Enter);
+        assert_eq!(loaded.bindings.chord(Action::CodeNewline).unwrap().key, Key::Enter);
         assert_eq!(loaded.nickname, "Mira");
         assert!(loaded.background.is_default());
         assert!(!saved.contains("background"), "an untouched profile keeps its file as it was");

@@ -16,7 +16,7 @@ use super::posts::{Band, EditKeys, Editing, Outcome, Picked, Post, PostAction, R
 use super::sidebar::HEADER_H;
 use super::widgets::{paint_avatar, truncated};
 use super::{App, Conn};
-use crate::bindings::Action;
+use crate::bindings::{Action, Binding};
 use crate::icons::{self, Icon};
 use crate::theme::{self, Btn};
 
@@ -503,10 +503,10 @@ impl App {
         let send = self.pressed.remove(&Action::SendChat) | self.pressed.remove(&Action::SendCode);
         let outdent = self.pressed.remove(&Action::CodeOutdent);
         let send_action = if writing_code { Action::SendCode } else { Action::SendChat };
-        let send_tip = self.settings.bindings.hint(ui.ctx(), send_action, "Send");
+        let send_tip = self.settings.bindings.hint(send_action, "Send");
         let attach_tip = self.settings.bindings.get(Action::ChatPaste, None).map_or_else(
             || "Attach files".to_owned(),
-            |binding| format!("Attach files · Paste an image ({})", binding.label(ui.ctx())),
+            |binding| format!("Attach files · Paste an image ({})", binding.label()),
         );
         let send_becomes_newline =
             self.settings.bindings.chord(Action::SendChat) == self.settings.bindings.chord(Action::CodeNewline);
@@ -666,7 +666,7 @@ impl App {
         let mut load_earlier = false;
         let mut outcome = None;
         let bindings = &self.settings.bindings;
-        let key = |action| bindings.get(action, None).map(|binding| binding.label(ui.ctx()));
+        let key = |action| bindings.get(action, None).map(Binding::label);
         let keys = EditKeys { save: key(Action::SendChat), cancel: key(Action::DismissDialog) };
         // A file's details edit it there instead.
         let detail = self.files.detail_id();

@@ -14,8 +14,10 @@ use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{CursorIcon, Fullscreen, Theme, WindowId};
 
+use crate::app::egui_adapter;
 use crate::bindings::{Action as KeyAction, Bindings, Chord};
 use crate::icons::{self, Icon};
+use crate::keys::Input;
 use crate::net::ScreenSink;
 use crate::screen::scale::{Area, Scaler};
 use crate::screen::{AccessUnit, Decoder, Picture};
@@ -268,7 +270,10 @@ impl Window {
                 let events = std::mem::take(&mut self.input.egui_input_mut().events);
                 if !capturing
                     && matches!(event, WindowEvent::KeyboardInput { event, .. } if !event.repeat)
-                    && let Some(action) = events.iter().find_map(|event| fullscreen_action(bindings, event))
+                    && let Some(action) = events
+                        .iter()
+                        .filter_map(egui_adapter::input)
+                        .find_map(|input| fullscreen_action(bindings, input))
                 {
                     self.set_fullscreen(action == KeyAction::ToggleFullscreen && !self.fullscreen());
                 }
@@ -462,7 +467,7 @@ impl Window {
     }
 }
 
-fn fullscreen_action(bindings: &Bindings, event: &egui::Event) -> Option<KeyAction> {
+fn fullscreen_action(bindings: &Bindings, event: Input) -> Option<KeyAction> {
     let (chord, false) = Chord::from_press(event)? else { return None };
     [KeyAction::ToggleFullscreen, KeyAction::ExitFullscreen]
         .into_iter()
@@ -693,25 +698,20 @@ impl Overlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys::{Key, Mods};
 
     #[test]
     fn fullscreen_actions_follow_the_live_profile_bindings() {
         let mut bindings = Bindings::default();
         let mut hold = None;
-        let down = |key| egui::Event::Key {
-            key,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        };
-        assert_eq!(fullscreen_action(&bindings, &down(egui::Key::F11)), Some(KeyAction::ToggleFullscreen));
-        assert_eq!(fullscreen_action(&bindings, &down(egui::Key::Escape)), Some(KeyAction::ExitFullscreen));
-        let f6 = down(egui::Key::F6);
-        let binding = crate::bindings::Binding::Chord(Chord::from_press(&f6).unwrap().0);
+        let down = |key| Input::Key { key, physical: key, pressed: true, repeat: false, mods: Mods::NONE };
+        assert_eq!(fullscreen_action(&bindings, down(Key::F11)), Some(KeyAction::ToggleFullscreen));
+        assert_eq!(fullscreen_action(&bindings, down(Key::Escape)), Some(KeyAction::ExitFullscreen));
+        let f6 = down(Key::F6);
+        let binding = crate::bindings::Binding::Chord(Chord::from_press(f6).unwrap().0);
         bindings.set(KeyAction::ExitFullscreen, &mut hold, Some(binding)).unwrap();
-        assert_eq!(fullscreen_action(&bindings, &down(egui::Key::Escape)), None);
-        assert_eq!(fullscreen_action(&bindings, &f6), Some(KeyAction::ExitFullscreen));
+        assert_eq!(fullscreen_action(&bindings, down(Key::Escape)), None);
+        assert_eq!(fullscreen_action(&bindings, f6), Some(KeyAction::ExitFullscreen));
     }
 
     fn area(x: usize, y: usize, width: usize, height: usize) -> Area {

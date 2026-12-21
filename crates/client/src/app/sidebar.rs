@@ -15,7 +15,7 @@ use super::widgets::{
     truncated,
 };
 use super::{App, Conn, Lost, manages};
-use crate::bindings::Action;
+use crate::bindings::{Action, Binding};
 use crate::icons::{self, Icon};
 use crate::theme::{self, Btn};
 
@@ -229,7 +229,7 @@ impl App {
 
     fn server_button(&self, ui: &mut egui::Ui) -> Option<ServerAction> {
         let Some(address) = self.address() else {
-            let tip = self.settings.bindings.hint(ui.ctx(), Action::OpenConnect, "Connect to a server");
+            let tip = self.settings.bindings.hint(Action::OpenConnect, "Connect to a server");
             let resp = menu_button(ui, Icon::Plus).on_hover_text(tip);
             return resp.clicked().then_some(ServerAction::Connect);
         };
@@ -389,13 +389,13 @@ impl App {
             menu_separator(ui);
             let moon = if away { theme::AMBER } else { theme::TEXT_FAINT };
             let away_key =
-                self.settings.bindings.get(Action::ToggleAway, None).map_or_else(String::new, |b| b.label(ui.ctx()));
+                self.settings.bindings.get(Action::ToggleAway, None).map_or_else(String::new, Binding::label);
             if ui.add(Item::new(Icon::Moon, "Away").right(&away_key).icon_color(moon)).clicked() {
                 picked = Some(YouAction::Away);
                 ui.close();
             }
             let settings_key =
-                self.settings.bindings.get(Action::OpenSettings, None).map_or_else(String::new, |b| b.label(ui.ctx()));
+                self.settings.bindings.get(Action::OpenSettings, None).map_or_else(String::new, Binding::label);
             if ui.add(Item::new(Icon::Sliders, "Settings…").right(&settings_key)).clicked() {
                 picked = Some(YouAction::Settings);
                 ui.close();
@@ -413,11 +413,10 @@ impl App {
 
     fn voice_buttons(&mut self, ui: &mut egui::Ui) {
         let mut s = self.settings.status;
-        let mic_tip = self.settings.bindings.hint(
-            ui.ctx(),
-            Action::ToggleMic,
-            if s.muted { "Unmute microphone" } else { "Mute microphone" },
-        );
+        let mic_tip = self
+            .settings
+            .bindings
+            .hint(Action::ToggleMic, if s.muted { "Unmute microphone" } else { "Mute microphone" });
         let mic = match self.my_speech() {
             Speech::Allowed => toggle(ui, &mut s.muted, Icon::Mic, Icon::MicOff, theme::RED, &mic_tip),
             Speech::NotHere => {
@@ -430,11 +429,10 @@ impl App {
                 false
             }
         };
-        let sound_tip = self.settings.bindings.hint(
-            ui.ctx(),
-            Action::ToggleSound,
-            if s.deafened { "Turn sound on" } else { "Turn sound off" },
-        );
+        let sound_tip = self
+            .settings
+            .bindings
+            .hint(Action::ToggleSound, if s.deafened { "Turn sound on" } else { "Turn sound off" });
         let sound = toggle(ui, &mut s.deafened, Icon::Headphones, Icon::HeadphonesOff, theme::RED, &sound_tip);
         if mic || sound {
             self.set_status(s);

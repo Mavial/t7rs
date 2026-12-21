@@ -11,6 +11,7 @@ mod file_transfer;
 mod hotkey;
 mod icons;
 mod image_preview;
+mod keys;
 mod net;
 mod preview;
 mod ptt;

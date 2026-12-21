@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
-use egui::{Event, Key, KeyboardShortcut, Modifiers};
 use serde::{Deserialize, Serialize};
 
+use crate::keys::{Input, Key, Mods, shortcut_label};
 use crate::{audio::PttKey, ptt};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,52 +119,16 @@ const fn new_chord(mods: Mods, key: Key) -> Chord {
     Chord { mods, key }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-struct Mods {
-    command: bool,
-    control: bool,
-    alt: bool,
-    shift: bool,
-}
-
-impl Mods {
-    const NONE: Self = Self { command: false, control: false, alt: false, shift: false };
-    const COMMAND: Self = Self { command: true, ..Self::NONE };
-    const SHIFT: Self = Self { shift: true, ..Self::NONE };
-    const COMMAND_SHIFT: Self = Self { command: true, ..Self::SHIFT };
-
-    fn from_egui(m: Modifiers) -> Self {
-        Self {
-            command: m.command || m.mac_cmd,
-            control: cfg!(target_os = "macos") && m.ctrl,
-            alt: m.alt,
-            shift: m.shift,
-        }
-    }
-
-    fn egui(self) -> Modifiers {
-        let mac = cfg!(target_os = "macos");
-        Modifiers {
-            command: self.command,
-            ctrl: if mac { self.control } else { self.command },
-            mac_cmd: mac && self.command,
-            alt: self.alt,
-            shift: self.shift,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Chord {
     #[serde(flatten)]
-    mods: Mods,
+    pub mods: Mods,
     #[serde(with = "key_name")]
     pub key: Key,
 }
 
 mod key_name {
-    use egui::Key;
+    use crate::keys::Key;
     use serde::{Deserialize, Deserializer, Serializer, de::Error};
 
     #[allow(clippy::trivially_copy_pass_by_ref)] // serde passes the field by reference.
@@ -179,8 +143,8 @@ mod key_name {
 }
 
 impl Chord {
-    pub fn from_press(event: &Event) -> Option<(Self, bool)> {
-        let Event::Key { key, pressed: true, repeat, modifiers, .. } = *event else { return None };
+    pub fn from_press(event: Input) -> Option<(Self, bool)> {
+        let Input::Key { key, pressed: true, repeat, mods, .. } = event else { return None };
         use Key::{AltLeft, AltRight, ControlLeft, ControlRight, ShiftLeft, ShiftRight, SuperLeft, SuperRight};
         if matches!(
             key,
@@ -188,11 +152,11 @@ impl Chord {
         ) {
             return None;
         }
-        Some((Self { mods: Mods::from_egui(modifiers), key }, repeat))
+        Some((Self { mods, key }, repeat))
     }
 
-    fn label(self, ctx: &egui::Context) -> String {
-        ctx.format_shortcut(&KeyboardShortcut::new(self.mods.egui(), self.key))
+    pub fn label(self) -> String {
+        shortcut_label(self.mods, self.key, cfg!(target_os = "macos"))
     }
 
     fn clipboard(self) -> bool {
@@ -294,9 +258,9 @@ pub enum Binding {
 }
 
 impl Binding {
-    pub fn label(self, ctx: &egui::Context) -> String {
+    pub fn label(self) -> String {
         match self {
-            Self::Chord(chord) => chord.label(ctx),
+            Self::Chord(chord) => chord.label(),
             Self::Hold(key) => ptt::label(key.vk),
         }
     }
@@ -304,9 +268,7 @@ impl Binding {
     fn overlaps(self, other: Self) -> bool {
         match (self, other) {
             (Self::Chord(a), Self::Chord(b)) => a == b,
-            (Self::Hold(a), Self::Chord(b)) | (Self::Chord(b), Self::Hold(a)) => {
-                ptt::overlaps(a.vk, b.key, b.mods.egui())
-            }
+            (Self::Hold(a), Self::Chord(b)) | (Self::Chord(b), Self::Hold(a)) => ptt::overlaps(a.vk, b.key, b.mods),
             (Self::Hold(a), Self::Hold(b)) => a == b,
         }
     }
@@ -352,8 +314,8 @@ impl Bindings {
         if action == Action::HoldToTalk { hold.is_none() } else { !self.0.contains_key(&action) }
     }
 
-    pub fn hint(&self, ctx: &egui::Context, action: Action, label: &str) -> String {
-        self.chord(action).map_or_else(|| label.to_owned(), |key| format!("{label} ({})", key.label(ctx)))
+    pub fn hint(&self, action: Action, label: &str) -> String {
+        self.chord(action).map_or_else(|| label.to_owned(), |key| format!("{label} ({})", key.label()))
     }
 
     pub fn set(&mut self, action: Action, hold: &mut Option<PttKey>, binding: Option<Binding>) -> Result<(), String> {
