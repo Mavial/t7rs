@@ -1,15 +1,18 @@
 use std::sync::Arc;
 
-use rune::{El, Tx};
+use rune::{El, Tx, col, text};
+use rune_kit::{IconButton, IconButtonVariant, Placement, Popover, SegmentedControl};
 use t7_proto::model::ServerView;
 use t7_proto::{C2S, ClientId, MAX_WATCHED, Speech};
 
 use super::chat::LineKind;
 use super::root::Ui;
-use super::share_picker::Picker;
+use super::share_picker::{self, Picker};
 use super::widgets;
 use super::{App, Conn};
+use crate::icons::{self, Icon};
 use crate::screen::{Quality, Share, Source};
+use crate::theme::{self, kit, space};
 use crate::watch::{self, Frames, Stream};
 
 pub(super) const QUALITIES: [(Quality, &str); 3] =
@@ -39,7 +42,8 @@ pub(super) struct Watching {
 
 /// Why you can't share your screen right now, if you can't.
 pub(super) fn cannot_share(app: &App) -> Option<&'static str> {
-    if !cfg!(windows) {
+    // Tests draw the picker on every system; capture itself still fails off Windows.
+    if !cfg!(any(windows, test)) {
         Some("Screen sharing is Windows-only for now")
     } else if !matches!(app.conn, Conn::Connected { .. }) {
         Some("Connect to a server to share your screen")
@@ -95,28 +99,32 @@ impl App {
         }
     }
 
-    /// Opens the list of what to share, gathering it if it isn't open yet.
+    /// Opens the list of what to share, gathering it afresh.
     pub(super) fn open_share_picker(&mut self) {
-        if self.share_picker.is_none() {
-            self.share_picker = Some(Picker::open(self.wake.clone(), self.share_sources));
-        }
+        self.open_menu(PICKER, None);
+        self.share_picker = Some(Picker::open(self.wake.clone(), self.share_sources));
     }
 
     pub(super) fn close_share_picker(&mut self) {
+        if self.menu(PICKER).is_some() {
+            self.close_menu();
+        }
         self.share_picker = None;
     }
 
     /// True when the open picker's sources arrived.
     pub(super) fn poll_share_picker(&mut self) -> bool {
-        if cannot_share(self).is_some() {
-            return self.share_picker.take().is_some();
+        if cannot_share(self).is_some() || self.menu(PICKER).is_none() {
+            let open = self.share_picker.is_some();
+            self.close_share_picker();
+            return open;
         }
         self.share_picker.as_mut().is_some_and(Picker::poll_arrived)
     }
 
     /// Shares `source`, closing the picker.
     pub(super) fn share(&mut self, source: Source) {
-        self.share_picker = None;
+        self.close_share_picker();
         self.start_sharing(source);
     }
 
@@ -196,9 +204,62 @@ impl App {
     }
 }
 
-/// The sidebar's share button and its picker. U2 stub; S7 draws them and S1 places them.
-pub(super) fn share_button(_app: &App, _ui: &mut Ui) -> El {
-    widgets::stub("Share button (S7)")
+/// The menu key of the share picker.
+const PICKER: &str = "share-picker";
+
+/// The sidebar's share button, keyed `share-button` whatever it shows: why
+/// you can't share, the way to stop, or the picker of what to share.
+pub(super) fn share_button(app: &App, ui: &mut Ui) -> El {
+    if let Some(tip) = cannot_share(app) {
+        return IconButton::from_el_with(|_| icons::icon(Icon::Screen, 16.0, kit().c.text_faint))
+            .variant(IconButtonVariant::Ghost)
+            .label("Share your screen")
+            .help(tip)
+            .aria_disabled(true)
+            .build(kit())
+            .key("share-button");
+    }
+    if app.sharing.is_some() {
+        let tip = "Stop sharing your screen";
+        return IconButton::from_el_with(|_| icons::icon(Icon::ScreenStop, 16.0, theme::red()))
+            .variant(IconButtonVariant::Ghost)
+            .label(tip)
+            .help(tip)
+            .pressed(true)
+            .on_press(|app: &mut App| app.stop_sharing())
+            .build(kit())
+            .key("share-button");
+    }
+    let open = app.menu(PICKER).is_some();
+    let button = widgets::icon_button(Icon::Screen, "Share your screen")
+        .expanded(open)
+        .on_press(move |app: &mut App| if open { app.close_share_picker() } else { app.open_share_picker() })
+        .build(kit())
+        .key("share-button");
+    let quality = QUALITIES.iter().position(|&(q, _)| q == app.settings.screen_quality);
+    let labels = QUALITIES.map(|(_, label)| label);
+    Popover::new(PICKER)
+        .trigger(button)
+        .open(open)
+        .placement(Placement::TopEnd)
+        .width(320.0)
+        .title("Share your screen")
+        .child(
+            col()
+                .w_full()
+                .gap(space::SM)
+                .child(text("Quality").font(theme::text().small).color(kit().c.text_faint))
+                .child(
+                    SegmentedControl::new(&labels, quality)
+                        .key("share-quality")
+                        .width(None)
+                        .on_pick(|app: &mut App, i, _: &mut Tx| app.settings.screen_quality = QUALITIES[i].0)
+                        .build(kit()),
+                )
+                .child(share_picker::list(app.share_picker.as_ref())),
+        )
+        .on_close(|app: &mut App| app.close_share_picker())
+        .build(kit(), ui.layer)
 }
 
 impl App {
@@ -369,5 +430,23 @@ mod tests {
         }
         harness::settle(&mut rt);
         assert!(rt.find("screen-2-stop").is_none(), "gone after the pointer rests");
+    }
+
+    #[test]
+    fn the_share_button_lists_what_to_share_and_an_app_opens_to_its_windows() {
+        // The scene clicks the share button with fake screens and apps to share.
+        let mut rt = harness::open("59-share-picker");
+        assert!(harness::shows(&rt, "Share your screen") && harness::shows(&rt, "1080p 60"));
+        assert!(harness::shows(&rt, "Screen 1 (2560 × 1440)") && harness::shows(&rt, "2 windows"));
+        assert!(!harness::shows(&rt, "Tournament bracket - Google Chrome"), "Chrome's windows wait in it");
+
+        harness::click(&mut rt, "share-app-1");
+        harness::settle(&mut rt);
+        assert!(harness::shows(&rt, "Tournament bracket - Google Chrome"), "Chrome opens to its windows");
+
+        harness::click(&mut rt, "share-app-1-window-1");
+        harness::settle(&mut rt);
+        assert!(rt.find("share-app-1").is_none(), "picking a window closes the picker");
+        assert!(rt.state.share_picker.is_none());
     }
 }
