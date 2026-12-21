@@ -233,12 +233,14 @@ pub(super) fn server_settings_dialog(app: &App, ui: &mut Ui) {
     };
     // Switching tabs cross-fades the body, so the change reads as one place.
     let tab_key = shown.map_or(0, |tab| tab as u8);
-    let body = el()
-        .w_full()
-        .h(if tabs.len() > 1 { body_h } else { 0.0 })
-        .min_h(if tabs.len() > 1 { body_h } else { 0.0 })
-        .child(body.key(format!("server-settings-tab-{tab_key}")).transition(Transition::opacity()));
-    let body = if tabs.len() > 1 { body } else { el().w_full().child(body) };
+    let body = body.key(format!("server-settings-tab-{tab_key}")).transition(Transition::opacity());
+    // Tabs share one height, so the dialog holds still between them. A tab on
+    // its own is as tall as what it shows, up to that height.
+    let body = if tabs.len() > 1 {
+        el().w_full().h(body_h).child(body)
+    } else {
+        col().w_full().max_h(body_h).child(body.min_h(0.0))
+    };
     let done = widgets::primary("Done")
         .on_press(move |app: &mut App| app.dismiss(kind))
         .build(kit())
@@ -543,7 +545,7 @@ fn bans_tab(bans: Option<&[BanInfo]>) -> El {
         Some(list) => {
             let rows = list.iter().enumerate().map(|(i, ban)| ban_row(ban, i > 0));
             let list = col().w_full().radius(8.0).border(1.0, c.border_base).children(rows);
-            col().w_full().h_full().child(list).scroll(ScrollSpec { stick_bottom: false }).key("ban-list")
+            col().w_full().h_full().child(list).scroll(ScrollSpec { stick_bottom: false })
         }
     }
 }
@@ -673,7 +675,79 @@ fn file_settings(app: &App, s: &ServerSettings, limit: u64) -> El {
 
 #[cfg(test)]
 mod tests {
+    use rune::Runtime;
+    use t7_proto::perms::Permissions;
+    use t7_proto::{Identity, S2C};
+
+    use super::super::harness::{self, LARGE};
     use super::*;
+    use crate::shell::MIN_SIZE;
+
+    /// Server settings open for someone with only `perms` on the server, on a
+    /// server with `bans` bans and no file limit, so the dialog has one tab.
+    fn with_one_tab(perms: &[Perm], bans: u32, size: (f32, f32)) -> Runtime<App> {
+        let mut app = harness::connected();
+        let permissions = Permissions { server: Perms::of(perms), ..Permissions::default() };
+        app.view.as_mut().expect("connected").apply(&S2C::Permissions(permissions));
+        app.open_server_settings();
+        let ban = |id| BanInfo {
+            id,
+            nickname: format!("Troll {id}"),
+            identity: Identity([9; 32]),
+            ip: None,
+            reason: "Spam".into(),
+            banned_by: "Marta".into(),
+            created_unix: 1_763_000_000,
+            expires_unix: None,
+        };
+        app.server_settings.as_mut().expect("open").bans = Some((1..=bans).map(ban).collect());
+        let mut rt = harness::runtime(app, size);
+        harness::settle(&mut rt);
+        rt
+    }
+
+    /// The Bans tab.
+    const BANS: &str = "server-settings-tab-1";
+
+    fn rect(rt: &Runtime<App>, key: &str) -> [f32; 4] {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("no {key}")).rect
+    }
+
+    #[test]
+    fn someone_who_may_only_ban_can_lift_a_ban() {
+        let mut rt = with_one_tab(&[Perm::View, Perm::Ban], 2, LARGE);
+        assert!(rt.find("server-settings-tabs").is_none(), "Bans is the only tab");
+        let [_, top, _, height] = rect(&rt, BANS);
+        let [_, last, _, row] = rect(&rt, "ban-2");
+        assert!(last + row <= top + height + 0.5, "both bans fit the list: {height} points for two of {row}");
+        assert!(height < TAB_BODY_H / 2.0, "and it is no taller than they need: {height}");
+        harness::click(&mut rt, "ban-2-unban");
+        assert!(rt.state.net.said.lock().unwrap().contains(&C2S::Unban { id: 2 }));
+    }
+
+    #[test]
+    fn a_long_ban_list_on_its_own_scrolls_within_the_window() {
+        for (size, tallest) in [(LARGE, TAB_BODY_H), (MIN_SIZE, MIN_SIZE.1 - AROUND_TAB_BODY_H)] {
+            let rt = with_one_tab(&[Perm::View, Perm::Ban], 40, size);
+            let [_, top, _, height] = rect(&rt, BANS);
+            assert!((height - tallest).abs() <= 0.5, "{size:?}: the list is {height} tall, not {tallest}");
+            let [_, done, _, done_h] = rect(&rt, &format!("{}-done", DialogKind::ServerSettings.key()));
+            assert!(top + height <= done && done + done_h <= size.1, "{size:?}: Done stays below it, in the window");
+        }
+    }
+
+    #[test]
+    fn roles_on_their_own_show_the_list_and_the_picked_role() {
+        for size in [LARGE, MIN_SIZE] {
+            let rt = with_one_tab(&[Perm::View, Perm::ManageRoles], 0, size);
+            assert!(rt.find("server-settings-tabs").is_none(), "Roles is the only tab");
+            let [_, top, _, height] = rect(&rt, "role-details");
+            let [_, first, _, row] = rect(&rt, "role-1");
+            assert!(top <= first && first + row <= top + height, "{size:?}: the roles sit beside the details");
+            let [_, done, _, done_h] = rect(&rt, &format!("{}-done", DialogKind::ServerSettings.key()));
+            assert!(top + height <= done && done + done_h <= size.1, "{size:?}: Done stays below them, in the window");
+        }
+    }
 
     #[test]
     fn dragging_a_role_above_another_moves_it_there() {
