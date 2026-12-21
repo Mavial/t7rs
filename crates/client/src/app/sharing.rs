@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use rune::{Color, El, TextStyle, Tx, col, el, text};
+use rune::{El, Tx, col, el, text};
 use rune_kit::{IconButton, IconButtonVariant, Placement, Popover, SegmentedControl};
 use t7_proto::model::ServerView;
 use t7_proto::{C2S, ClientId, MAX_WATCHED, Speech};
@@ -274,20 +274,6 @@ pub(super) fn share_button(app: &App, ui: &mut Ui) -> El {
         .on_close(|app: &mut App| app.close_share_picker())
         .build(kit(), ui.layer);
     wash(false, picker)
-}
-
-/// LIVE in white on red, or WATCHING in a red outline once you watch it. The
-/// one badge changes colour, so starting to watch reads as a change of state.
-pub(super) fn live_badge(watching: bool) -> El {
-    let red = theme::red();
-    let (label, fill, ink) = if watching { ("WATCHING", red.alpha(0.0), red) } else { ("LIVE", red, Color::WHITE) };
-    el().h(14.0)
-        .px(4.0)
-        .radius(3.0)
-        .fill(fill)
-        .border(1.0, red)
-        .center()
-        .child(text(label).font(TextStyle::new(9.5, 600.0)).color(ink))
 }
 
 impl App {

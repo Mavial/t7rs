@@ -108,6 +108,21 @@ pub(super) fn talking_avatar(name: &str, size: f32, talking: bool) -> El {
     el().size(outer, outer).radius(outer / 2.0).border(RING, ring).center().child(avatar(name, size))
 }
 
+/// LIVE in white on red by someone sharing their screen, or WATCHING in a
+/// red outline once you watch it. The one badge changes colour, so starting
+/// to watch reads as a change of state.
+pub(super) fn live_badge(watching: bool) -> El {
+    let red = theme::red();
+    let (label, fill, ink) = if watching { ("WATCHING", red.alpha(0.0), red) } else { ("LIVE", red, Color::WHITE) };
+    el().h(14.0)
+        .px(space::XS)
+        .radius(3.0)
+        .fill(fill)
+        .border(1.0, red)
+        .center()
+        .child(text(label).font(rune::TextStyle::new(9.5, 600.0)).color(ink))
+}
+
 /// A small round status light.
 pub(super) fn dot(color: Color, size: f32) -> El {
     el().size(size, size).radius(size / 2.0).fill(color)

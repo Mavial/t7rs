@@ -8,9 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rune::{
-    ActiveAppDragInfo, Align, Color, El, PointerPress, ScrollSpec, Side, TextStyle, Transition, col, el, row, text,
-};
+use rune::{ActiveAppDragInfo, Align, El, PointerPress, ScrollSpec, Side, TextStyle, Transition, col, el, row, text};
 use rune_kit::{IconButton, IconButtonVariant, Menu, MenuEntry, MenuItem, Placement, Slider};
 use t7_proto::model::ServerView;
 use t7_proto::perms::{Perm, Rank, RoleChange, RoleId, Roles, Scope};
@@ -878,17 +876,7 @@ impl MemberRow<'_> {
     /// LIVE while they share their screen, WATCHING while you watch it.
     /// Pressing it watches when you can.
     fn live_badge(&self) -> El {
-        let red = theme::red();
-        let (label, ink) = if self.watched { ("WATCHING", red) } else { ("LIVE", Color::WHITE) };
-        let badge = el()
-            .h(14.0)
-            .px(space::XS)
-            .radius(3.0)
-            .center()
-            .child(text(label).font(TextStyle::new(9.5, 700.0)).color(ink))
-            .help(self.live_tip())
-            .ml(space::XXS);
-        let badge = if self.watched { badge.border(1.0, red) } else { badge.fill(red) };
+        let badge = widgets::live_badge(self.watched).help(self.live_tip()).ml(space::XXS);
         if self.watchable && !self.watched {
             let id = self.c.id;
             badge
