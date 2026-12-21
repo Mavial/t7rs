@@ -12,10 +12,10 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use rune::{
-    Color, El, FileDialogFilesResult, FileDialogOptions, FileDialogResult, Pixels, ScrollSpec, SurfaceFit, Transition,
-    Tx, col, el, row, text,
+    Color, El, FileDialogFilesResult, FileDialogOptions, FileDialogResult, Pixels, ScrollSpec, Shape, SurfaceFit,
+    Transition, Tx, canvas, col, el, row, text,
 };
-use rune_kit::{Progress, Select, SelectOption, Spinner, TextInput};
+use rune_kit::{IconButtonVariant, Link, Progress, Select, SelectOption, Spinner, TextArea, TextInput};
 use t7_proto::files::{self, ChannelFile, Command, Cursor, Event, FileId, GB, MAX_LIMIT, valid_name};
 use t7_proto::model::ServerView;
 use t7_proto::{C2S, ChannelId};
@@ -23,8 +23,9 @@ use ureq::http::Uri;
 
 use super::App;
 use super::chat::{Line, LineKind, TabKind};
-use super::posts::Editing;
+use super::posts::{Editing, Owned, PostAction, Rights};
 use super::root::{DialogKind, Ui};
+use super::shortcuts::{EDITOR, EDITOR_NAME};
 use super::widgets::{self, key};
 use crate::bindings::Action;
 use crate::file_transfer::{self, Cancel, Download, Operation, Outcome, Source, Task, Update};
@@ -1411,11 +1412,372 @@ pub(super) fn drawer(app: &App, _ui: &mut Ui) -> Option<El> {
     Some(tray("files-drawer").child(header).child(body))
 }
 
-/// One file, large, with what can be done to it. U2 stub; S3 draws it.
+/// A file post's attachment in the chat: its picture, a video's player
+/// tile, or a document's tile. The chat log places it under the post.
+pub(super) fn attachment(app: &App, _ui: &mut Ui, file: &ChannelFile) -> El {
+    let files = &app.files;
+    let a = &file.attachment;
+    let preview = files.file_preview(file, ImageSize::Thumbnail);
+    let body = if video_suffix(&a.name).is_some() {
+        let poster = match preview {
+            Some(Preview::Ready(pixels)) => Some(pixels),
+            _ => None,
+        };
+        video_tile(files, file, poster)
+    } else if let Some(Preview::Ready(pixels)) = preview {
+        chat_picture(files, file, pixels)
+    } else {
+        let detail = match preview {
+            Some(Preview::Loading) => "Loading image…".to_owned(),
+            Some(Preview::Failed) => format!("Preview unavailable · {}", size_label(a.size)),
+            _ => size_label(a.size),
+        };
+        document_tile(file, detail)
+    };
+    let id = a.key.id;
+    let shown = key::file(file);
+    let body = body.key(shown.clone()).transition(arrive()).on_mount(move |app: &mut App, tx: &mut Tx| {
+        if app.files.scroll_to == Some(id) {
+            app.files.scroll_to = None;
+            tx.scroll_into_view(shown.clone());
+        }
+    });
+    wants_picture(body, file, ImageSize::Thumbnail)
+}
+
+/// A picture in the chat. While its details are open it stands aside as an
+/// empty frame, so the picture itself can grow into the dialog and back.
+fn chat_picture(files: &Files, file: &ChannelFile, pixels: &Pixels) -> El {
+    let frame = picture(pixels, CHAT_IMAGE);
+    if files.detail_id() == Some(file.attachment.key.id) {
+        return frame.pixels_fit(pixels, SurfaceFit::Fill).opacity(0.0).fill(kit().c.layer_01);
+    }
+    let name = &file.attachment.name;
+    opens(frame.matched(flight(file)).cursor(rune::Cursor::ZoomIn).help(name.clone()), file)
+        .cursor(rune::Cursor::ZoomIn)
+        .hover_scale(1.01)
+}
+
+/// A document in the chat: its kind, name and size.
+fn document_tile(file: &ChannelFile, detail: String) -> El {
+    let a = &file.attachment;
+    let tile = row()
+        .w(TILE_W)
+        .h(46.0)
+        .px(space::MD)
+        .gap(space::MD)
+        .items_center()
+        .radius(RADIUS)
+        .fill(kit().c.layer_01)
+        .hover_fill(kit().c.layer_02)
+        .help(a.name.clone())
+        .child(widgets::icon(Icon::File, 20.0, kit().c.text_accent))
+        .child(name_over(&a.name, detail));
+    opens(tile, file)
+}
+
+/// A video in the chat: its poster where there is one, a play button that
+/// opens it in the system's player, and a footer that opens its details.
+fn video_tile(files: &Files, file: &ChannelFile, poster: Option<&Pixels>) -> El {
+    let a = &file.attachment;
+    let available = files.downloading.is_none() && !files.dialog;
+    let ink = if available { kit().c.text_base } else { kit().c.text_faint };
+    let mut play = el()
+        .key("play")
+        .size(42.0, 42.0)
+        .radius(21.0)
+        .fill(kit().c.page)
+        .center()
+        .role("button")
+        .label(format!("Play {}", a.name))
+        .child(canvas(play_triangle(ink)).size(14.0, 14.0));
+    if available {
+        let video = file.clone();
+        play = play
+            .hover_fill(kit().c.bg_accent)
+            .press_scale(0.94)
+            .cursor(rune::Cursor::Pointer)
+            .help("Play in your video player")
+            .on_press(move |app: &mut App| app.files.play(&video, &app.net));
+    }
+    let mut screen = el().key("screen").w_full().h(TILE_W * 9.0 / 16.0 - 32.0).fill(kit().c.layer_02).center();
+    if let Some(pixels) = poster {
+        screen = screen.pixels_fit(pixels, SurfaceFit::Fit);
+    }
+    let footer = row()
+        .key("details")
+        .w_full()
+        .h(32.0)
+        .px(space::MD)
+        .gap(space::MD)
+        .items_center()
+        .hover_fill(kit().c.layer_02)
+        .help("File details")
+        .child(
+            text(a.name.clone())
+                .font(theme::text().strong)
+                .color(kit().c.text_base)
+                .truncate()
+                .help_when_truncated(a.name.clone())
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(el().grow(1.0))
+        .child(small(size_label(a.size), kit().c.text_muted));
+    let footer = opens(footer, file).label(format!("File details for {}", a.name));
+    col()
+        .w(TILE_W)
+        .radius(DIALOG_RADIUS - 4.0)
+        .clip_rounded(DIALOG_RADIUS - 4.0)
+        .fill(kit().c.layer_01)
+        .child(screen.child(play))
+        .child(footer)
+}
+
+/// The play button's triangle, pointing right, on a 24 grid.
+fn play_triangle(color: Color) -> Shape {
+    Shape::new().view_box(24.0, 24.0).fill(vec![[7.0, 4.0], [20.0, 12.0], [7.0, 20.0]], color)
+}
+
+/// A picture linked in a message, under it: the link, then the picture
+/// once it loads (two at a time across the app).
+pub(super) fn linked_image(app: &App, _ui: &mut Ui, url: &Uri) -> El {
+    let key = PreviewKey::Link(url.clone());
+    let shown = match app.files.preview(&key) {
+        Some(Preview::Ready(pixels)) => Some(picture(pixels, LINK_IMAGE).transition(Transition::opacity())),
+        Some(Preview::Loading) => Some(small("Loading image…", kit().c.text_muted)),
+        Some(Preview::Failed) => Some(small("Image preview unavailable", kit().c.text_muted)),
+        Some(Preview::NotImage | Preview::Evicted) | None => None,
+    };
+    let want = Want::Link(url.clone());
+    col()
+        .key(format!("linked-{url}"))
+        .gap(space::XS)
+        .items_start()
+        .on_visible(move |app: &mut App, on: bool, _: &mut Tx| app.files.seen(want.clone(), on))
+        .child(Link::new(url.host().unwrap_or("Open original")).href(url.to_string()).build(kit()))
+        .children(shown)
+}
+
+/// The files attached to the message being written, for above the
+/// composer's field: pictures as tiles, other files as rows.
+pub(super) fn staged(app: &App, _ui: &mut Ui) -> Option<El> {
+    let files = &app.files;
+    if files.staged.is_empty() {
+        return None;
+    }
+    let tiles: Vec<El> = files
+        .staged
+        .iter()
+        .enumerate()
+        .filter_map(|(i, file)| file.thumbnail.as_ref().map(|pixels| staged_tile(i, file, pixels)))
+        .collect();
+    let rows = files.staged.iter().enumerate().filter(|(_, file)| file.thumbnail.is_none()).map(|(i, file)| {
+        row()
+            .key(format!("staged-{i}"))
+            .w_full()
+            .gap(space::MD)
+            .items_center()
+            .px(space::SM)
+            .py(space::XS)
+            .radius(RADIUS)
+            .fill(kit().c.layer_01)
+            .child(widgets::icon(Icon::File, 16.0, kit().c.text_accent))
+            .child(name_over(&file.name, size_label(file.size)))
+            .child(
+                ghost("Remove")
+                    .on_press(move |app: &mut App| app.files.unstage(i))
+                    .build(kit())
+                    .key(format!("staged-{i}-remove")),
+            )
+            .transition(arrive())
+    });
+    Some(
+        col()
+            .key("staged-files")
+            .w_full()
+            .gap(space::SM)
+            .children((!tiles.is_empty()).then(|| row().gap(space::SM).children(tiles)))
+            .children(rows),
+    )
+}
+
+fn staged_tile(i: usize, file: &Staged, pixels: &Pixels) -> El {
+    let preparing = matches!(file.source, DraftSource::Preparing(_));
+    let detail = if preparing { "Preparing image…".to_owned() } else { size_label(file.size) };
+    let remove = el()
+        .key(format!("staged-{i}-remove"))
+        .size(20.0, 20.0)
+        .radius(10.0)
+        .fill(Color::BLACK.alpha(0.76))
+        .hover_fill(kit().c.layer_03)
+        .center()
+        .cursor(rune::Cursor::Pointer)
+        .role("button")
+        .label(format!("Remove {}", file.name))
+        .help("Remove image")
+        .on_press(move |app: &mut App| app.files.unstage(i))
+        .child(widgets::icon(Icon::Cross, 11.0, theme::on_accent()));
+    col()
+        .key(format!("staged-{i}"))
+        .size(STAGED_TILE, STAGED_TILE)
+        .radius(RADIUS)
+        .fill(kit().c.layer_03)
+        .pixels_fit(pixels, SurfaceFit::Fill)
+        .items_end()
+        .padding(space::XS)
+        .help(format!("{}\n{detail}", file.name))
+        .opacity(if preparing { 0.6 } else { 1.0 })
+        .child(remove)
+        .transition(Transition::scale(0.92).combined(Transition::opacity()))
+}
+
+/// One file, large, with what can be done to it: save it, show its post,
+/// edit its name and message, delete it.
 pub(super) fn file_detail(app: &App, ui: &mut Ui) {
-    let editing = app.files.editing_detail(app.editing.as_ref());
-    let (title, submit) = if editing { ("Edit file", Some("Save")) } else { ("File", None) };
-    widgets::stub_dialog(DialogKind::FileDetail, title, submit, ui);
+    let (Some(file), Some(view)) = (&app.files.detail, &app.view) else { return };
+    if let Some(editing) = app.editing.as_ref().filter(|_| app.files.editing_detail(app.editing.as_ref())) {
+        return edit_detail(editing, ui);
+    }
+    let files = &app.files;
+    let a = &file.attachment;
+    let kind = DialogKind::FileDetail;
+    let here = view.my_channel() == Some(file.channel);
+    let channel = view.channels.get(&file.channel).map_or("Channel", |ch| ch.name.as_str());
+    let rights = Rights::of_file(view, file);
+    let (window_w, window_h) = ui.cx.window_size();
+    let wide = if image_preview::is_image_name(&a.name) { 960.0 } else { kind.width() };
+    let width = wide.min(window_w - 48.0).max(1.0);
+
+    let edit = rights.edit.then(|| {
+        let target = file.clone();
+        widgets::icon_button(Icon::Pencil, "Edit file")
+            .on_press(move |app: &mut App| app.act_on_post(PostAction::Edit(Owned::File(target.clone()))))
+            .build(kit())
+            .key("file-detail-edit")
+    });
+    let delete = rights.delete.then(|| {
+        let target = file.clone();
+        widgets::icon_button(Icon::Trash, "Delete file")
+            .variant(IconButtonVariant::GhostDanger)
+            .on_press(move |app: &mut App| {
+                app.act_on_post(PostAction::Delete(Owned::File(target.clone())));
+                app.close_file_detail();
+            })
+            .build(kit())
+            .key("file-detail-delete")
+    });
+
+    let caption = (!a.caption.is_empty()).then(|| widgets::label(a.caption.clone()).wrap());
+    let meta = col()
+        .gap(space::XXS)
+        .child(small(format!("{} · {channel}", size_label(a.size)), kit().c.text_muted))
+        .child(small(format!("Uploaded by {} · {}", a.nickname, posted_date(file)), kit().c.text_muted));
+    let body =
+        col().w_full().gap(space::MD).children(detail_picture(files, file, window_h)).children(caption).child(meta);
+
+    let save = {
+        let target = file.clone();
+        widgets::primary("Save file…")
+            .disabled(files.dialog || files.downloading.is_some())
+            .on_press(move |app: &mut App, tx: &mut Tx| {
+                app.files.save(tx, target.clone());
+                app.close_file_detail();
+            })
+            .build(kit())
+            .key("file-detail-save")
+    };
+    let jump = {
+        let target = file.clone();
+        let shown = key::file(file);
+        widgets::secondary(if here { "Show in chat" } else { "Join and show in chat" })
+            .on_press(move |app: &mut App, tx: &mut Tx| {
+                app.show_in_chat(target.clone());
+                tx.scroll_into_view(shown.clone());
+            })
+            .build(kit())
+            .key("file-detail-show")
+    };
+    widgets::dialog(kind, &a.name)
+        .width(width)
+        .header_actions(edit.into_iter().chain(delete))
+        .child(body)
+        .footer(widgets::footer([jump, save]))
+        .build(kit(), ui.layer);
+}
+
+/// The detail's picture: the full one once it loads, the chat's thumbnail
+/// grown to its place until then. `None` for files without a picture.
+fn detail_picture(files: &Files, file: &ChannelFile, window_h: f32) -> Option<El> {
+    let bounds = (f32::INFINITY, (window_h - 240.0).max(120.0));
+    let expanded = files.file_preview(file, ImageSize::Expanded);
+    let shown = match (expanded, files.file_preview(file, ImageSize::Thumbnail)) {
+        (Some(Preview::Ready(pixels)), _) => picture(pixels, bounds).matched(flight(file)),
+        (Some(Preview::Failed), _) => small("Image preview unavailable", kit().c.text_muted),
+        _ if preview_target(file, ImageSize::Expanded).is_none() => return None,
+        (_, Some(Preview::Ready(pixels))) => {
+            let (w, h) = pixels.size();
+            let ratio = w.max(1) as f32 / h.max(1) as f32;
+            el().aspect_fit(ratio)
+                .max_h(bounds.1)
+                .radius(RADIUS)
+                .pixels_fit(pixels, SurfaceFit::Fill)
+                .matched(flight(file))
+        }
+        _ => el().w_full().h(200.0_f32.min(bounds.1)).radius(RADIUS).fill(kit().c.layer_01).center().child(
+            row()
+                .gap(space::SM)
+                .items_center()
+                .child(Spinner::new().build(kit()))
+                .child(small("Loading image…", kit().c.text_muted)),
+        ),
+    };
+    let place = col().key("file-detail-picture").w_full().items_center().child(shown);
+    Some(wants_picture(place, file, ImageSize::Expanded))
+}
+
+/// The detail of a file being edited: its name and its message.
+fn edit_detail(editing: &Editing, ui: &mut Ui) {
+    let kind = DialogKind::FileDetail;
+    let (window_w, _) = ui.cx.window_size();
+    let valid = valid_name(&editing.name.text);
+    let name = TextInput::new(&editing.name)
+        .label("Name")
+        .max_len(files::NAME_BYTES)
+        .width(None)
+        .invalid(!valid)
+        .on_edit_opt(|app: &mut App| app.editing.as_mut().map(|editing| &mut editing.name))
+        .on_submit(|app: &mut App, _: &mut Tx| app.save_edit())
+        .build(kit())
+        .key(EDITOR_NAME)
+        .on_mount(|app: &mut App, tx: &mut Tx| {
+            if app.editing.as_mut().is_some_and(|editing| std::mem::take(&mut editing.focus)) {
+                tx.focus(EDITOR_NAME, false);
+            }
+        });
+    let warning = (!valid).then(|| small("That file name is not supported", theme::red()));
+    let message = TextArea::new(&editing.text)
+        .placeholder("Optional")
+        .label("Message")
+        .max_len(t7_proto::MAX_TEXT_LEN)
+        .width(None)
+        .auto_grow(3, 8)
+        .return_inserts_newline(true)
+        .on_edit_opt(|app: &mut App| app.editing.as_mut().map(|editing| &mut editing.text))
+        .on_submit(|app: &mut App, _: &mut Tx| app.save_edit())
+        .build(kit())
+        .key(EDITOR);
+    let fields = col()
+        .w_full()
+        .gap(space::LG)
+        .child(col().w_full().gap(space::XS).child(widgets::field("Name", name)).children(warning))
+        .child(widgets::field("Message", message));
+    widgets::dialog(kind, "Edit file")
+        .description("Everyone who can see the channel's files sees the change.")
+        .width(kind.width().min(window_w - 48.0).max(1.0))
+        .child(fields)
+        .footer(widgets::footer([widgets::cancel(kind), widgets::submit(kind, "Save", editing.ready())]))
+        .build(kit(), ui.layer);
 }
 
 #[cfg(test)]
