@@ -4,13 +4,17 @@
 use std::sync::LazyLock;
 
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
-use rune::El;
+use rune::{Color, Cursor, El, ScrollSpec, TextStyle, Transition, col, rich, row, rule, text};
+use rune_kit::ControlSize;
 use t7_proto::changelog::{self, Entry};
 use t7_proto::update::parse_version;
 
 use super::App;
 use super::root::{DialogKind, Ui};
+use super::sidebar::Banner;
 use super::widgets;
+use crate::icons::Icon;
+use crate::theme::{self, kit, space};
 
 /// Built into T7, so no server or `latest.json` can change them.
 static CHANGELOG: LazyLock<Vec<Entry<'static>>> = LazyLock::new(|| {
@@ -194,15 +198,210 @@ impl App {
     }
 }
 
-/// The release notes. U2 stub; S4 draws them.
-pub(super) fn whats_new_dialog(_app: &App, ui: &mut Ui) {
-    widgets::stub_dialog(DialogKind::WhatsNew, "What's new", None, ui);
+// ---------------------------------------------------------------------------
+// The notes
+
+/// Every row of an item is this tall, whatever fonts it mixes, so rows are evenly spaced.
+const LINE_H: f32 = 20.0;
+const TEXT_SIZE: f32 = 13.5;
+const CODE_SIZE: f32 = 12.0;
+const BULLET_D: f32 = 4.0;
+/// Kept clear on the right for the scroll bar.
+const BAR_GUTTER: f32 = 10.0;
+const ITEM_GAP: f32 = 8.0;
+/// Above and below the line between two versions.
+const RULE_GAP: f32 = 16.0;
+const PILL_H: f32 = 18.0;
+
+/// The release notes, newest first, the versions not seen yet marked New.
+/// The notes are as tall as they need, up to a viewport that leaves the
+/// window room around the dialog; past that they scroll, their edge fading
+/// where more is hidden. Its size is known from the first frame, so it holds
+/// still while it opens.
+pub(super) fn whats_new_dialog(app: &App, ui: &mut Ui) {
+    let Some(dialog) = &app.whats_new else { return };
+    let kind = DialogKind::WhatsNew;
+    let k = kit();
+    let (_, window_h) = ui.cx.window_size();
+    let viewport = (window_h - 200.0).clamp(140.0, 520.0);
+    let notes = col()
+        .key("whats-new-notes")
+        .w_full()
+        .max_h(viewport)
+        .min_h(0.0)
+        .shrink()
+        .scroll(ScrollSpec::default())
+        .scroll_edge_fade(24.0)
+        .child(col().w_full().pr(BAR_GUTTER).children(dialog.notes.iter().enumerate().map(|(i, n)| note(n, i == 0))));
+    let close = widgets::secondary("Close")
+        .on_press(move |app: &mut App| app.dismiss(kind))
+        .build(k)
+        .key(format!("{}-cancel", kind.key()));
+    widgets::dialog(kind, "What's new").child(notes).footer(widgets::footer([close])).build(k, ui.layer);
 }
 
-/// The sidebar's "what's new" banner, while this version's notes are unseen.
-/// U2 stub; S4 draws it and S1 places it.
-pub(super) fn banner(_app: &App, _ui: &mut Ui) -> Option<El> {
-    None
+/// One version's notes: its number, date and whether it is new, then its
+/// sections.
+fn note(note: &Note, first: bool) -> El {
+    let c = &kit().c;
+    let heading = row()
+        .key(format!("whats-new-{}", note.version))
+        .h(PILL_H.max(20.0))
+        .gap(space::MD)
+        .items_center()
+        .child(text(note.version.clone()).font(TextStyle::new(15.0, 600.0).lh(20.0)).color(c.text_base))
+        .children(note.date.clone().map(|date| text(date).font(TextStyle::new(12.0, 400.0)).color(c.text_faint)))
+        .children(note.new.then(new_pill));
+    col()
+        .w_full()
+        .children((!first).then(|| rule(1.0, c.border_base).w_full().my(RULE_GAP)))
+        .child(heading)
+        .children(note.sections.iter().map(section))
+}
+
+/// Marks the versions T7 updated past since the notes were last seen.
+fn new_pill() -> El {
+    row()
+        .h(PILL_H)
+        .px(7.0)
+        .radius(PILL_H / 2.0)
+        .fill(theme::accent_wash())
+        .items_center()
+        .child(text("New").font(TextStyle::new(11.0, 500.0)).color(kit().c.text_accent))
+}
+
+/// A `### ` heading's items, under the heading in small capitals as the
+/// sidebar's group labels are.
+fn section(section: &Section) -> El {
+    let label = (!section.title.is_empty()).then(|| widgets::section(&section.title).mt(14.0).mb(6.0));
+    col()
+        .w_full()
+        .gap(ITEM_GAP)
+        .pt(if label.is_some() { 0.0 } else { ITEM_GAP })
+        .children(label)
+        .children(section.items.iter().map(|spans| item(spans)))
+}
+
+/// One item: a bullet on its first line, then its text with what was bold
+/// in the main ink and code in a mono chip.
+fn item(spans: &[Span]) -> El {
+    let c = &kit().c;
+    let mut content = String::new();
+    let mut styled = Vec::new();
+    for span in spans {
+        let start = content.len();
+        match span {
+            Span::Strong(t) => {
+                content.push_str(t);
+                styled.push(rune::Span::new(start, content.len()).weight(500.0).color(c.text_base));
+            }
+            Span::Text(t) => content.push_str(t),
+            Span::Code(t) => {
+                // A no-break space on either side keeps the chip clear of its neighbours.
+                content.push('\u{a0}');
+                let start = content.len();
+                content.push_str(t);
+                let chip = rune::Span::new(start, content.len()).mono().size(CODE_SIZE).color(c.text_base);
+                styled.push(chip.bg(c.layer_03, 3.0));
+                content.push('\u{a0}');
+            }
+        }
+    }
+    row()
+        .w_full()
+        .gap(space::MD + space::XS)
+        .items_start()
+        .child(widgets::dot(c.text_faint, BULLET_D).mt((LINE_H - BULLET_D) / 2.0))
+        .child(
+            rich(content, styled)
+                .font(TextStyle::new(TEXT_SIZE, 400.0).lh(LINE_H))
+                .color(c.text_muted)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        )
+}
+
+// ---------------------------------------------------------------------------
+// The banner
+
+/// The banner above your name in the sidebar, when something wants you: the
+/// connection was lost, an update is ready, or this version's notes are
+/// unseen, in that order. S1 places it. It rises into its slot as it
+/// arrives, and its slot closes as it leaves.
+pub(super) fn banner(app: &App, _ui: &mut Ui) -> Option<El> {
+    let k = kit();
+    let shell = |fill: Color| {
+        row()
+            .key("banner")
+            .w_full()
+            .min_h(40.0)
+            .px(10.0)
+            .py(space::MD)
+            .gap(space::MD)
+            .items_center()
+            .radius(8.0)
+            .fill(fill)
+            .transition(Transition::offset(0.0, 8.0).combined(Transition::opacity()).hold_layout())
+    };
+    let small = |button: rune_kit::Button, help: &str| {
+        button.control_size(ControlSize::Small).help(help).build(k).key("banner-action")
+    };
+    Some(match app.banner()? {
+        Banner::UpdateReady(version) => shell(theme::accent_wash())
+            .child(widgets::icon(Icon::Update, 14.0, k.c.text_accent))
+            .child(headline(format!("T7 {version} is ready"), None))
+            .child(small(
+                widgets::primary("Restart").on_press(|app: &mut App| app.restart_to_update(None)),
+                "T7 restarts with the update and reconnects.",
+            )),
+        Banner::Lost(why) => shell(theme::red().alpha(0.12))
+            .child(widgets::icon(Icon::Warning, 14.0, theme::red()))
+            .child(headline(why.headline, Some(why.detail)))
+            .child(small(
+                widgets::secondary("Reconnect").on_press(|app: &mut App| app.reconnect()),
+                "Connect to this server again",
+            )),
+        Banner::WhatsNew => {
+            // All of it opens the notes but its ✕, which ends the offer.
+            let offer = format!("What's new in T7 {}", app.version);
+            let close = widgets::icon_button(Icon::Cross, "Close")
+                .on_press(|app: &mut App| app.saw_notes())
+                .build(k)
+                .key("banner-close")
+                .size(20.0, 20.0);
+            shell(theme::accent_wash())
+                .hover(k.c.bg_accent.alpha(0.26))
+                .cursor(Cursor::Pointer)
+                .role("button")
+                .label(offer.clone())
+                .help("See what changed")
+                .on_press(|app: &mut App| app.open_whats_new())
+                .child(widgets::icon(Icon::Star, 14.0, k.c.text_accent))
+                .child(
+                    text(offer)
+                        .font(TextStyle::new(12.5, 500.0))
+                        .color(k.c.text_base)
+                        .truncate()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(close)
+        }
+    })
+}
+
+/// A banner's text: what happened, and why under it when there is a why.
+fn headline(headline: String, detail: Option<String>) -> El {
+    let c = &kit().c;
+    col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(1.0)
+        .child(text(headline).font(TextStyle::new(12.5, 500.0)).color(c.text_base).wrap())
+        .children(detail.map(|detail| text(detail).font(theme::text().small).color(c.text_muted).wrap()))
 }
 
 #[cfg(test)]
@@ -211,7 +410,10 @@ mod tests {
     use t7_proto::perms::Permissions;
     use t7_proto::{PROTOCOL_VERSION, ServerInfo};
 
+    use rune::{ElementInfo, TouchPhase};
+
     use super::*;
+    use crate::app::harness::{self, DT, LARGE, Rt, SMALL, click, connected, hover, runtime, settle};
     use crate::app::sidebar::Banner;
     use crate::app::{Conn, Login};
     use crate::net::{Ended, ServerKey};
@@ -352,5 +554,160 @@ mod tests {
             assert!(app.whats_new.is_some());
             assert_eq!(app.settings(), &before);
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // In the window
+
+    /// Santi on Friday Night in T7 0.12.0, its notes not seen yet.
+    fn updated(mut app: App) -> App {
+        app.version = "0.12.0";
+        app.settings.notes_seen = None;
+        app
+    }
+
+    /// The same, with Settings open on About.
+    fn about() -> App {
+        updated((harness::named("43-settings-about").make)())
+    }
+
+    /// The window around `app`, its first animations over.
+    fn window(app: App, size: (f32, f32)) -> Rt {
+        let mut rt = runtime(app, size);
+        settle(&mut rt);
+        rt
+    }
+
+    /// Opens the notes from Settings → About: with its What's new button
+    /// once the settings view has one (`settings-whats-new`), till then the
+    /// way that button does.
+    fn open_from_about(rt: &mut Rt, tapped: bool) {
+        match rt.find("settings-whats-new") {
+            Some(_) if tapped => tap(rt, "settings-whats-new"),
+            Some(_) => click(rt, "settings-whats-new"),
+            None => rt.update(|app, _| app.open_whats_new()),
+        }
+        settle(rt);
+    }
+
+    /// A finger's tap on the element keyed `key`.
+    fn tap(rt: &mut Rt, key: &str) {
+        let (x, y) = harness::center(rt, key);
+        rt.touch(1, TouchPhase::Started, x, y, 0.0);
+        rt.frame(DT);
+        rt.touch(1, TouchPhase::Ended, x, y, 0.05);
+        rt.frame(DT);
+    }
+
+    fn element(rt: &Rt, key: &str) -> Option<ElementInfo> {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key))
+    }
+
+    #[test]
+    fn whats_new_opens_from_the_banner_and_from_about() {
+        let mut rt = window(updated(connected()), LARGE);
+        click(&mut rt, "banner");
+        assert!(rt.state.whats_new.is_some(), "the banner opens it");
+        assert_eq!(rt.state.settings().notes_seen.as_deref(), Some("0.12.0"));
+        assert!(rt.state.banner().is_none());
+        settle(&mut rt);
+        assert!(rt.find("banner").is_none(), "and the banner goes");
+        click(&mut rt, "dialog-whats-new-cancel");
+        assert!(rt.state.whats_new.is_none());
+
+        let mut rt = window(about(), LARGE);
+        open_from_about(&mut rt, false);
+        assert!(rt.state.whats_new.is_some(), "Settings → About opens it");
+        assert_eq!(rt.state.settings().notes_seen.as_deref(), Some("0.12.0"));
+        click(&mut rt, "dialog-whats-new-cancel");
+        assert!(rt.state.whats_new.is_none() && rt.state.settings_dialog.is_some(), "back in Settings");
+    }
+
+    #[test]
+    fn whats_new_holds_still_from_the_first_frame_it_shows() {
+        let opened: fn() -> App = || {
+            let mut app = updated(connected());
+            app.open_whats_new();
+            app
+        };
+        let two_versions = harness::named("79-whats-new-two-versions-small").make;
+        for (name, make, size) in
+            [("large", opened, LARGE), ("small", opened, SMALL), ("two versions", two_versions, SMALL)]
+        {
+            // The runtime has drawn its first frame.
+            let mut rt = runtime(make(), size);
+            let first = rt.state.whats_new.as_ref().map(|dialog| dialog.notes[0].version.clone()).expect("open");
+            let keys = ["dialog-whats-new-cancel", "whats-new-notes", &format!("whats-new-{first}")];
+            let mut frames = Vec::new();
+            for _ in 0..8 {
+                let laid_out: Vec<_> = keys.iter().map(|key| element(&rt, key).map(|e| e.target)).collect();
+                frames.push(laid_out);
+                rt.frame(DT);
+            }
+            for (key, at) in keys.iter().zip(&frames[0]) {
+                assert!(at.is_some(), "{name}: {key} shows from the first frame");
+            }
+            // It opens with an animation, but where everything lands is
+            // known from the first frame: nothing moves once it shows.
+            assert!(frames.windows(2).all(|w| w[0] == w[1]), "{name}: the notes moved: {frames:?}");
+        }
+    }
+
+    #[test]
+    fn all_of_the_banner_opens_the_notes() {
+        let [x, y, w, h] = element(&window(updated(connected()), LARGE), "banner").expect("the banner").target;
+        // Its star at the left end, its text, and the space before the ✕.
+        for (what, at) in [("star", x + 18.0), ("text", x + 70.0), ("space", x + w - 44.0)] {
+            let mut rt = window(updated(connected()), LARGE);
+            let y = y + h / 2.0;
+            rt.pointer_move(at, y);
+            rt.frame(DT);
+            rt.pointer_down(at, y);
+            rt.frame(DT);
+            rt.pointer_up(at, y);
+            rt.frame(DT);
+            assert!(rt.state.whats_new.is_some(), "a click on the banner's {what} opens the notes");
+        }
+    }
+
+    #[test]
+    fn whats_new_tapped_open_in_settings_shows_on_top() {
+        let mut rt = window(updated(connected()), LARGE);
+        tap(&mut rt, "banner");
+        settle(&mut rt);
+        tap(&mut rt, "dialog-whats-new-cancel");
+        assert!(rt.state.whats_new.is_none());
+
+        // Opened from the banner first, the notes would sit below a
+        // Settings opened later, unless only one of the two is drawn.
+        rt.update(|app, _| app.settings_dialog = about().settings_dialog);
+        settle(&mut rt);
+        open_from_about(&mut rt, true);
+        tap(&mut rt, "dialog-whats-new-cancel");
+        assert!(rt.state.whats_new.is_none(), "its Close button is on top and takes the tap");
+        assert!(rt.state.settings_dialog.is_some(), "back in Settings");
+    }
+
+    #[test]
+    fn ignoring_the_banner_keeps_the_offer_and_closing_it_ends_it() {
+        let mut rt = window(updated(connected()), LARGE);
+        hover(&mut rt, "banner");
+        settle(&mut rt);
+        let saved = rt.state.settings().clone();
+        assert_eq!(saved.notes_seen, None, "showing the offer records nothing");
+        let mut next_launch = App::new(saved, None);
+        next_launch.version = "0.12.0";
+        assert!(matches!(next_launch.banner(), Some(Banner::WhatsNew)), "so the next launch offers it again");
+
+        let [.., tall] = element(&rt, "banner").expect("the banner").target;
+        click(&mut rt, "banner-close");
+        assert_eq!(rt.state.settings().notes_seen.as_deref(), Some("0.12.0"));
+        assert!(rt.state.banner().is_none() && rt.state.whats_new.is_none(), "the ✕ ends the offer, notes unopened");
+        // It leaves by closing its slot, not as a ghost over what moved up.
+        rt.frame(DT);
+        let leaving = element(&rt, "banner").filter(|e| e.exiting).expect("the banner animates out");
+        assert!(leaving.rect[3] < tall, "its slot closes as it goes: {:?}", leaving.rect);
+        settle(&mut rt);
+        assert!(element(&rt, "banner").is_none());
     }
 }
