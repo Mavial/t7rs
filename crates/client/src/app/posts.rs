@@ -1,7 +1,7 @@
 //! Changing what was posted: editing chat messages and files in place, and
 //! deleting them after a confirmation that shows what goes.
 
-use rune::{El, PointerPress, TextStyle, Transition, Tx, col, el, row, text};
+use rune::{El, PointerPress, Transition, Tx, col, el, row, text};
 use rune_kit::{IconButtonVariant, Menu, TextArea, TextInput, context_menu};
 use t7_proto::files::{ChannelFile, Command, FileId, NAME_BYTES, valid_name};
 use t7_proto::model::ServerView;
@@ -429,7 +429,7 @@ pub(super) fn delete_dialog(app: &App, ui: &mut Ui) {
                 .gap(space::MD)
                 .items_baseline()
                 .child(text(name.to_owned()).font(theme::text().strong).color(theme::avatar_color(name)))
-                .child(text(time.to_owned()).font(TextStyle::new(11.0, 400.0).lh(14.0)).color(c.text_faint));
+                .child(text(time.to_owned()).font(theme::text().tiny).color(c.text_faint));
             let said = col().grow(1.0).min_w(0.0).gap(space::XXS).child(header).child(body);
             ("Delete this message?", row().gap(10.0).items_start().child(widgets::avatar(name, 24.0)).child(said))
         }

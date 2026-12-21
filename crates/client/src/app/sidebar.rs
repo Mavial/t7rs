@@ -28,8 +28,6 @@ const YOU_H: f32 = 56.0;
 const WHO_WITH_AVATAR: f32 = 150.0;
 /// The server's name in the header.
 const SERVER_NAME: TextStyle = TextStyle::new(14.5, 500.0).lh(19.0);
-/// Section labels and faint notes: 11.
-const TINY: TextStyle = TextStyle::new(11.0, 400.0).lh(14.0);
 
 const NO_VOICE: &str = "Voice packets aren't getting through. The server's UDP port (same number as the TCP \
                         port, 9988 by default) is probably blocked by a firewall.";
@@ -456,7 +454,7 @@ fn saved_servers(app: &App, ui: &mut Ui) -> El {
                     .child(
                         text(r.server_name.clone()).font(theme::text().body.lh(17.0)).color(k.c.text_base).truncate(),
                     )
-                    .child(text(r.address.clone()).font(TINY).color(k.c.text_faint).truncate()),
+                    .child(text(r.address.clone()).font(theme::text().tiny).color(k.c.text_faint).truncate()),
             )
             .on_press(move |app: &mut App| {
                 let nickname = app.settings.nickname.clone();
@@ -496,7 +494,13 @@ fn saved_servers(app: &App, ui: &mut Ui) -> El {
         .grow(1.0)
         .min_h(0.0)
         .pt(space::XS)
-        .child(row().h(28.0).pl(space::MD).items_center().child(text("SERVERS").font(TINY).color(k.c.text_faint)))
+        .child(
+            row()
+                .h(28.0)
+                .pl(space::MD)
+                .items_center()
+                .child(text("SERVERS").font(theme::text().tiny).color(k.c.text_faint)),
+        )
         .child(
             col().key("saved-servers").w_full().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec::default()).children(rows),
         )
@@ -620,7 +624,7 @@ fn your_menu(app: &App, menu: Menu) -> Menu {
         .pt(space::SM)
         .pb(space::MD)
         .gap(5.0)
-        .child(text("Nickname").font(TINY).color(k.c.text_faint))
+        .child(text("Nickname").font(theme::text().tiny).color(k.c.text_faint))
         .child(
             TextInput::new(&app.sidebar.nickname)
                 .label("Nickname")
@@ -631,7 +635,9 @@ fn your_menu(app: &App, menu: Menu) -> Menu {
                 .build(k)
                 .key("menu-you-nickname"),
         )
-        .children(connected.then(|| text("Used the next time you connect").font(TINY).color(k.c.text_faint)));
+        .children(
+            connected.then(|| text("Used the next time you connect").font(theme::text().tiny).color(k.c.text_faint)),
+        );
     let shortcut = |action| app.settings.bindings.get(action, None).map_or_else(String::new, Binding::label);
     let moon = if away { theme::amber() } else { k.c.icon_muted };
     menu.custom(nickname)

@@ -35,8 +35,6 @@ const NAME: TextStyle = TextStyle::new(14.0, 500.0).lh(19.0);
 const ASIDE: TextStyle = TextStyle::new(12.5, 400.0).lh(16.0);
 /// Joins, leaves and errors in the chat.
 const NOTE: TextStyle = TextStyle::new(12.5, 400.0).lh(17.0);
-/// Times, days and "edited".
-const STAMP: TextStyle = TextStyle::new(11.0, 400.0).lh(14.0);
 /// A message sealed for someone else.
 const UNREADABLE: TextStyle = TextStyle::new(13.0, 400.0).lh(18.0);
 
@@ -543,7 +541,7 @@ fn day_separator(label: String) -> El {
         .gap(10.0)
         .items_center()
         .child(rule())
-        .child(text(label).font(STAMP).color(c.text_faint))
+        .child(text(label).font(theme::text().tiny).color(c.text_faint))
         .child(rule())
 }
 
@@ -590,7 +588,7 @@ fn said_header(name: &str, time: &str) -> (El, El) {
         .gap(space::MD)
         .items_baseline()
         .child(text(name.to_owned()).font(NAME).color(theme::avatar_color(name)))
-        .child(text(time.to_owned()).font(STAMP).color(kit().c.text_faint));
+        .child(text(time.to_owned()).font(theme::text().tiny).color(kit().c.text_faint));
     (avatar, header)
 }
 
@@ -671,7 +669,7 @@ fn line_content(app: &App, ui: &mut Ui, line: &Line) -> El {
 
 /// "edited", small and faint, after a message.
 pub(super) fn edited_note(edited: &str) -> El {
-    text(edited.to_owned()).font(STAMP).color(kit().c.text_faint)
+    text(edited.to_owned()).font(theme::text().tiny).color(kit().c.text_faint)
 }
 
 /// A message sealed for an identity other than this one.

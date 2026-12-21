@@ -58,6 +58,8 @@ pub mod space {
 /// T7's text styles. The kit's own (`kit().ty`) are sized to match, so kit
 /// components and T7's text agree.
 pub struct Text {
+    /// Times, section labels and the faint notes after a name: 11.
+    pub tiny: TextStyle,
     /// Notes under a field, timestamps, badges: 11.5.
     pub small: TextStyle,
     /// Labels, list rows, chat: 13.5.
@@ -82,6 +84,7 @@ fn theme() -> &'static Theme {
     static THEME: OnceLock<Theme> = OnceLock::new();
     THEME.get_or_init(|| {
         let text = Text {
+            tiny: TextStyle::new(11.0, 400.0).lh(14.0),
             small: TextStyle::new(11.5, 400.0).lh(15.0),
             body: TextStyle::new(13.5, 400.0).lh(19.0),
             strong: TextStyle::new(13.5, 500.0).lh(19.0),
