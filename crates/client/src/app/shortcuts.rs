@@ -201,6 +201,17 @@ impl App {
         true
     }
 
+    /// A paste the platform delivered to the composer or an edited post
+    /// (its menu, or its key when the paste binding is elsewhere): a picture
+    /// is staged and formatted text arrives as Markdown, as through the
+    /// binding. False leaves plain text to the field.
+    pub(super) fn platform_paste(&mut self, content: &rune::ClipboardContent, editor: bool) -> bool {
+        if !editor && self.paste_picture(content) {
+            return true;
+        }
+        markdown::rich_paste(content).is_some() && self.paste_into_draft(content, editor)
+    }
+
     /// Pastes the clipboard into the composer, or the edited post: rich text
     /// as Markdown, unless the caret is in code. True when it pasted.
     pub(super) fn paste_into_draft(&mut self, content: &rune::ClipboardContent, editor: bool) -> bool {

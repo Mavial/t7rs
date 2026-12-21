@@ -360,6 +360,9 @@ pub(super) fn editor(editing: &Editing, keys: &EditKeys) -> El {
         .label(if file { "Message with the file" } else { "Message" })
         .placeholder(if file { "Add a message" } else { "" })
         .on_edit_opt(|app: &mut App| app.editing.as_mut().map(|e| &mut e.text))
+        .on_input_paste(|app: &mut App, content: &rune::ClipboardContent, _tx: &mut Tx| {
+            app.platform_paste(content, true)
+        })
         .build(kit())
         .key(EDITOR);
     let field_box = col()

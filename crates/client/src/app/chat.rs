@@ -746,7 +746,8 @@ pub(super) fn composer(app: &App, ui: &mut Ui) -> El {
         .build(kit())
         .radius(14.0)
         .key(SEND_BUTTON);
-    let cap = ui.cx.layout("main-pane").map_or(240.0, |[_, _, _, h]| (h * 0.38).clamp(68.0, 240.0));
+    // The box, text and its 8-point padding, stops growing at 38% of the pane, 240 at most.
+    let cap = ui.cx.layout("main-pane").map_or(240.0, |[_, _, _, h]| (h * 0.38).clamp(68.0, 240.0)) - 16.0;
     let field = TextArea::new(&app.input)
         .plain()
         .width(None)
@@ -760,7 +761,7 @@ pub(super) fn composer(app: &App, ui: &mut Ui) -> El {
             let up = event.key == Key::Up && event.mods == Mods::default();
             up && app.input.text.is_empty() && app.edit_last_message()
         })
-        .on_input_paste(|app: &mut App, content: &ClipboardContent, _tx: &mut Tx| app.paste_picture(content))
+        .on_input_paste(|app: &mut App, content: &ClipboardContent, _tx: &mut Tx| app.platform_paste(content, false))
         .trailing(send)
         .build(kit())
         // One line sits level with the send button; taller drafts fill the box and the
