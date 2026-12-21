@@ -509,6 +509,25 @@ mod tests {
     }
 
     #[test]
+    fn a_second_poke_stacks_on_the_card_and_reply_opens_a_private_chat() {
+        use super::super::harness::{LARGE, click, connected, runtime, settle, shows};
+        let mut rt = runtime(connected(), LARGE);
+        settle(&mut rt);
+        rt.state.on_poked(4, "come help in Ranked".into());
+        settle(&mut rt);
+        assert!(shows(&rt, "Ola poked you") && shows(&rt, "come help in Ranked"));
+        rt.state.on_poked(2, "we're starting!".into());
+        settle(&mut rt);
+        assert!(shows(&rt, "Marta and Ola poked you"), "the newest poker leads the one card");
+        assert!(shows(&rt, "we're starting!") && shows(&rt, "come help in Ranked"), "both pokes stay on it");
+        click(&mut rt, "poke-reply");
+        settle(&mut rt);
+        assert!(rt.state.pokes.is_empty(), "answering clears the card");
+        let tab = &rt.state.tabs[rt.state.active_tab];
+        assert_eq!(tab.peer, Some(t7_proto::Identity([2; 32])), "Reply talks to the newest poker, Marta");
+    }
+
+    #[test]
     fn the_card_names_the_newest_poker_and_counts_the_rest() {
         let title = |pokes: &[PokeAlert]| {
             let title = card_title(pokes.iter());
