@@ -2951,7 +2951,6 @@ dependencies = [
  "markup5ever_rcdom",
  "nnnoiseless",
  "opus1",
- "png",
  "pulldown-cmark",
  "rcgen",
  "rune",

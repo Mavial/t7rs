@@ -6,6 +6,8 @@ mod chat;
 mod connect;
 mod events;
 mod files;
+#[cfg(test)]
+mod harness;
 mod history;
 mod key_bindings;
 mod markdown;

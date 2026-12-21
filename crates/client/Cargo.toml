@@ -64,7 +64,6 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "640520839402b30ab448e
     "json",
 ] }
 t7-server = { path = "../server" }
-png = "0.18"
 rcgen.workspace = true
 
 [build-dependencies]
