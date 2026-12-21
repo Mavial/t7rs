@@ -6,7 +6,7 @@
 //!   and `<scene>.txt` (its visible strings, sorted) to `target/snapshots`,
 //!   or `$T7_SNAPSHOT_DIR`. `T7_SNAPSHOT_SCALE=2` renders at Retina scale.
 //! - `cargo test -p t7-client rune_parity -- --ignored --nocapture` lists the
-//!   strings the egui build showed that this one doesn't.
+//!   strings the previous UI showed that this one doesn't.
 //! - `cargo test -p t7-client --release frame_time -- --ignored --nocapture`
 //!   times a full redraw.
 //!
@@ -987,7 +987,7 @@ pub(super) fn bind(app: &mut App, action: Action, key: Key, mods: Mods) {
 
 /// Every string the window shows: drawn text, behind a dialog too, and the
 /// names of icon buttons (which show as tooltips). Multi-line text counts
-/// line by line, as the egui baselines do.
+/// line by line, as the previous UI's baselines do.
 pub(super) fn visible_strings(rt: &Rt) -> BTreeSet<String> {
     let (w, h) = rt.viewport();
     let on_screen = |[x, y, rw, rh]: [f32; 4]| rw > 0.0 && rh > 0.0 && x < w && y < h && x + rw > 0.0 && y + rh > 0.0;
@@ -1142,12 +1142,18 @@ fn frame_time() {
 }
 
 // ---------------------------------------------------------------------------
-// Parity with the egui build
+// Parity with the previous UI
 
-/// The egui build's visible strings, one file per scene.
-fn baseline_dir() -> PathBuf {
-    std::env::var_os("T7_PARITY_BASELINE")
-        .map_or_else(|| workspace().join("target/rune-port/baseline-egui"), PathBuf::from)
+/// The previous UI's visible strings, one `<scene>.txt` per scene:
+/// `$T7_PARITY_BASELINE`, or the `baseline-*` folder in `target/rune-port`.
+fn baseline_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("T7_PARITY_BASELINE") {
+        return Some(dir.into());
+    }
+    let port = workspace().join("target/rune-port");
+    std::fs::read_dir(port).ok()?.flatten().map(|entry| entry.path()).find(|path| {
+        path.is_dir() && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("baseline-"))
+    })
 }
 
 /// (scene, string) pairs allowed to go missing, from
@@ -1175,13 +1181,10 @@ fn allowed() -> BTreeSet<(String, String)> {
 }
 
 #[test]
-#[ignore = "compares every scene's text with the egui build"]
+#[ignore = "compares every scene's text with the previous UI's"]
 fn rune_parity() {
-    let baselines = baseline_dir();
-    assert!(
-        baselines.is_dir(),
-        "no egui baselines at {}; set T7_PARITY_BASELINE to the main checkout's target/rune-port/baseline-egui",
-        baselines.display()
+    let baselines = baseline_dir().filter(|dir| dir.is_dir()).expect(
+        "no baselines in target/rune-port; set T7_PARITY_BASELINE to the main checkout's target/rune-port/baseline-* folder",
     );
     let allowed = allowed();
     let filtered = std::env::var("T7_SNAPSHOT").is_ok();
@@ -1226,7 +1229,7 @@ fn rune_parity() {
     println!(
         "rune_parity: {short} of {scenes} scenes miss {missing_total} strings ({allowed_total} allowed by the list)"
     );
-    assert_eq!(missing_total, 0, "strings the egui build showed are missing; list them with T7_SNAPSHOT=<scene>");
+    assert_eq!(missing_total, 0, "strings the previous UI showed are missing; list them with T7_SNAPSHOT=<scene>");
 }
 
 // ---------------------------------------------------------------------------
