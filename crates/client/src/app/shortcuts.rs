@@ -397,8 +397,9 @@ mod tests {
     }
 
     /// Two people on a local server: one writes prose and code, the other
-    /// reads it and copies the code. Pictures and files belong to the
-    /// files pane's own test.
+    /// reads it and copies the code. Then a picture from the clipboard goes
+    /// with a formatted caption, and the other person sees it in the chat,
+    /// opens it full size and finds it among the channel's files.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "drives two clients and a local server through the chat"]
     async fn clipboard_to_chat_and_files() {
@@ -447,7 +448,81 @@ mod tests {
         let copied = viewer.take_copy_request();
         assert_eq!(copied.as_deref(), Some("for i in range(10):\n    print(i)\n"));
 
+        let caption = "**Caption**\n\tsecond line";
+        sender.paste(caption);
+        sender.frame(DT);
+        harness::press(&mut sender, RuneKey::Text("v".into()), RuneMods::CMD);
+        let reads = sender.take_clipboard_read_requests();
+        let [read] = &reads[..] else { panic!("one clipboard read, not {}", reads.len()) };
+        assert!(sender.complete_clipboard_read(read.id, ClipboardContent::new("").with_image(green_png())));
+        until(&mut sender, |app| app.files.has_staged() && !app.files.preparing_image()).await;
+        assert_eq!(sender.state.input.text, caption, "the picture waits beside the caption");
+        sender.click_by_role("button", "Send");
+        sender.frame(DT);
+
+        let posted = |app: &App| {
+            app.tabs[1].lines.iter().find_map(|line| match &line.kind {
+                LineKind::File(file) if file.attachment.caption == caption => Some(file.clone()),
+                _ => None,
+            })
+        };
+        until(&mut viewer, |app| posted(app).is_some()).await;
+        let file = posted(&viewer.state).expect("the picture arrived");
+        assert_eq!(file.attachment.name, "Clipboard image.png");
+        let in_chat = super::super::widgets::key::file(&file);
+        // The picture itself, at its own 8:3, and not a tile with its name.
+        let picture = |rt: &Rt| {
+            let rect = rt.elements().iter().find(|e| e.key.as_deref() == Some(in_chat.as_str()) && !e.exiting)?.rect;
+            Some(rect[2] / rect[3])
+        };
+        drawn(&mut viewer, "the picture in the chat", |rt| {
+            picture(rt).is_some_and(|ratio| (ratio - 8.0 / 3.0).abs() < 0.05)
+        })
+        .await;
+
+        harness::click(&mut viewer, &in_chat);
+        assert_eq!(viewer.state.files.detail_id(), Some(file.attachment.key.id), "a click opens the picture");
+        drawn(&mut viewer, "the full picture", |rt| {
+            rt.find("file-detail-picture").is_some() && !harness::shows(rt, "Loading image…")
+        })
+        .await;
+        harness::press(&mut viewer, RuneKey::Escape, RuneMods::NONE);
+        harness::settle(&mut viewer);
+        assert_eq!(viewer.state.files.detail_id(), None);
+
+        harness::click(&mut viewer, "files-drawer-toggle");
+        harness::settle(&mut viewer);
+        harness::click(&mut viewer, "files-view-all");
+        assert!(viewer.state.files.library_open);
+        drawn(&mut viewer, "the picture among the files", |rt| rt.find(&in_chat).is_some()).await;
+        harness::click(&mut viewer, &in_chat);
+        harness::settle(&mut viewer);
+        harness::click(&mut viewer, "file-detail-show");
+        harness::settle(&mut viewer);
+        assert!(!viewer.state.files.library_open, "Show in chat goes back to the chat");
         server.abort();
+    }
+
+    /// A 640 by 240 green picture, as a screenshot is copied.
+    fn green_png() -> rune::ClipboardImage {
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(640, 240, image::Rgba([21, 215, 93, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        rune::ClipboardImage::from_png(png).expect("a PNG")
+    }
+
+    /// Frames until the window draws `what`.
+    async fn drawn(rt: &mut Rt, what: &str, condition: impl Fn(&Rt) -> bool) {
+        let wait = async {
+            while !condition(rt) {
+                rt.frame(DT);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(15), wait)
+            .await
+            .unwrap_or_else(|_| panic!("the window never drew {what}"));
     }
 
     /// Two people on a local server through the whole of a message's life:
