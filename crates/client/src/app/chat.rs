@@ -10,9 +10,10 @@ use rune_kit::{ControlSize, IconButton, IconButtonVariant, TextArea, context_men
 use t7_proto::files::{ChannelFile, FileId};
 use t7_proto::model::ServerView;
 use t7_proto::{C2S, ChannelKind, ClientId, Edited, Identity, MessageId, TextTarget};
-use ureq::http::Uri;
 
 use super::files::Files;
+// At the files pane's merge: `use super::files;`, and `files_seam` goes.
+use self::files_seam as files;
 use super::markdown::{self, Body};
 use super::posts::{self, EditKeys, Picked, Post, Rights};
 use super::root::Ui;
@@ -614,18 +615,18 @@ fn message_row(app: &App, ui: &mut Ui, line: &Line, header: Option<(El, El)>, ke
     let key = line_key(line);
     let (avatar, header) = header.unzip();
     let lead = row().w(TEXT_X).child(avatar.unwrap_or_else(el));
-    let detail = app.files.detail_id();
-    let editing =
-        app.editing.as_ref().filter(|e| e.target.shown_by(line) && detail.is_none_or(|id| !e.target.is_file(id)));
+    // A file's details dialog edits it there, not in the chat.
+    let in_detail = app.files.editing_detail(app.editing.as_ref());
+    let editing = app.editing.as_ref().filter(|e| !in_detail && e.target.shown_by(line));
     let content = match editing {
         Some(editing) => {
             let attachment = match &line.kind {
-                LineKind::File(file) => Some(attachment(app, file).mt(10.0)),
+                LineKind::File(file) => Some(files::attachment(app, ui, file).mt(10.0)),
                 _ => None,
             };
             col().w_full().child(posts::editor(editing, keys)).children(attachment)
         }
-        None => line_content(app, line),
+        None => line_content(app, ui, line),
     };
     let body = col().grow(1.0).min_w(0.0).gap(space::XXS).children(header).child(content);
     // The band a hovered message lights reaches a little past the text on either side.
@@ -654,7 +655,7 @@ fn message_row(app: &App, ui: &mut Ui, line: &Line, header: Option<(El, El)>, ke
 }
 
 /// What a line says: its text, an unreadable message, or a file.
-fn line_content(app: &App, line: &Line) -> El {
+fn line_content(app: &App, ui: &mut Ui, line: &Line) -> El {
     let edited = line.edited.as_deref();
     match &line.kind {
         LineKind::File(file) => {
@@ -663,11 +664,11 @@ fn line_content(app: &App, line: &Line) -> El {
             }
             let caption = (!line.body.text.is_empty()).then(|| markdown::show(&line.body, edited));
             let note = edited.filter(|_| line.body.text.is_empty()).map(edited_note);
-            col().w_full().gap(space::XS).children(caption).child(attachment(app, file)).children(note)
+            col().w_full().gap(space::XS).children(caption).child(files::attachment(app, ui, file)).children(note)
         }
         LineKind::Msg { post, .. } if post.text.is_none() => unreadable(&line.body.text),
         _ => {
-            let preview = line.body.link.as_ref().map(|url| linked_image(app, url));
+            let preview = line.body.link.as_ref().map(|url| files::linked_image(app, ui, url));
             col().w_full().gap(space::XS).child(markdown::show(&line.body, edited)).children(preview)
         }
     }
@@ -689,33 +690,6 @@ fn unreadable(said: &str) -> El {
         .child(text(said.to_owned()).font(UNREADABLE).color(c.text_faint).wrap().grow(1.0).min_w(0.0))
 }
 
-/// A file posted in the chat. S3 draws attachments; until its
-/// `files::chat_attachment` lands, the file's name and size stand in.
-fn attachment(_app: &App, file: &ChannelFile) -> El {
-    let c = &kit().c;
-    let a = &file.attachment;
-    row()
-        .key(format!("{}-attachment", widgets::key::file(file)))
-        .self_start()
-        .max_w(480.0)
-        .gap(space::MD)
-        .items_center()
-        .px(space::LG)
-        .py(space::MD)
-        .radius(8.0)
-        .fill(c.layer_01)
-        .border(1.0, c.border_base)
-        .child(widgets::icon(Icon::File, 18.0, c.icon_muted))
-        .child(text(a.name.clone()).font(theme::text().body).color(c.text_base).truncate().shrink().min_w(0.0))
-        .child(text(super::files::size_label(a.size)).font(theme::text().small).color(c.text_faint))
-}
-
-/// The picture a message links to. S3 fetches and draws linked pictures;
-/// until its `files::linked_image` lands, nothing shows.
-fn linked_image(_app: &App, _url: &Uri) -> El {
-    col()
-}
-
 /// Where messages are written.
 pub(super) fn composer(app: &App, ui: &mut Ui) -> El {
     let c = &kit().c;
@@ -735,12 +709,12 @@ pub(super) fn composer(app: &App, ui: &mut Ui) -> El {
     let tab = &app.tabs[app.active_tab];
     let bindings = &app.settings.bindings;
     let upload_limit = app.files.limit.filter(|_| tab.kind == TabKind::Channel);
-    let files = upload_limit.is_some();
+    let attaches = upload_limit.is_some();
     let caret = app.input.text.get(..app.input.focus).map_or(usize::MAX, |before| before.chars().count());
     let writing_code = markdown::in_fenced_code(&app.input.text, caret);
     let count = app.input.text.chars().count();
-    let ready = (!app.input.text.trim().is_empty() || files && app.files.has_staged())
-        && !(files && app.files.preparing_image())
+    let ready = (!app.input.text.trim().is_empty() || attaches && app.files.has_staged())
+        && !(attaches && app.files.preparing_image())
         && count <= t7_proto::MAX_TEXT_LEN;
     let hint = match tab.kind {
         TabKind::Server => "Message everyone on the server".to_owned(),
@@ -800,7 +774,7 @@ pub(super) fn composer(app: &App, ui: &mut Ui) -> El {
             .self_end()
             .mb(space::SM)
     });
-    let staged = files.then(|| staged_tiles(app)).flatten();
+    let staged = attaches.then(|| files::staged(app, ui)).flatten();
     let focus = app.focus_input.then(|| {
         el().key("composer-focus").on_mount(|app: &mut App, _tx: &mut Tx| {
             app.focus_input = false;
@@ -825,12 +799,6 @@ pub(super) fn composer(app: &App, ui: &mut Ui) -> El {
     area.child(field_box).children(over)
 }
 
-/// The files waiting to go with the next message. S3 draws the tiles;
-/// until its `files::staged_tiles` lands, nothing shows here.
-fn staged_tiles(_app: &App) -> Option<El> {
-    None
-}
-
 /// A post a toolbar or menu acts on, found again when it is pressed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Target {
@@ -844,6 +812,51 @@ impl Target {
             Picked::Message(post) => Self::Message(post.id),
             Picked::File(file) => Self::File(file.attachment.key.id),
         }
+    }
+}
+
+/// The chat's parts the files pane draws: `attachment`, `linked_image` and
+/// `staged` in `files.rs` on t3/port-file-chat-ui. These stand-ins keep this
+/// branch building until it merges; then this module goes and `files` names
+/// `super::files`, as the `use` below says.
+mod files_seam {
+    use rune::{El, col, row, text};
+    use t7_proto::files::ChannelFile;
+    use ureq::http::Uri;
+
+    use super::super::root::Ui;
+    use super::super::{App, widgets};
+    use crate::icons::Icon;
+    use crate::theme::{self, kit, space};
+
+    /// A file post's tile: here only its name and size.
+    pub(super) fn attachment(_app: &App, _ui: &mut Ui, file: &ChannelFile) -> El {
+        let c = &kit().c;
+        let a = &file.attachment;
+        row()
+            .key(format!("{}-attachment", widgets::key::file(file)))
+            .self_start()
+            .max_w(480.0)
+            .gap(space::MD)
+            .items_center()
+            .px(space::LG)
+            .py(space::MD)
+            .radius(8.0)
+            .fill(c.layer_01)
+            .border(1.0, c.border_base)
+            .child(widgets::icon(Icon::File, 18.0, c.icon_muted))
+            .child(text(a.name.clone()).font(theme::text().body).color(c.text_base).truncate().shrink().min_w(0.0))
+            .child(text(super::super::files::size_label(a.size)).font(theme::text().small).color(c.text_faint))
+    }
+
+    /// A linked picture: nothing until the files pane fetches it.
+    pub(super) fn linked_image(_app: &App, _ui: &mut Ui, _url: &Uri) -> El {
+        col()
+    }
+
+    /// The files waiting to go with the next message: none shown here.
+    pub(super) fn staged(_app: &App, _ui: &mut Ui) -> Option<El> {
+        None
     }
 }
 
