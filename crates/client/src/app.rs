@@ -155,6 +155,7 @@ impl App {
             settings.nickname =
                 std::env::var("USERNAME").or_else(|_| std::env::var("USER")).unwrap_or_else(|_| "User".into());
         }
+        let hotkeys = crate::hotkey::Hotkeys::new(wake.clone());
         let playback = audio::Playback::new(wake.clone());
         let net = Net::spawn(wake.clone(), playback.clone());
         let voice = Voice::new(settings.audio.clone(), playback, net.voice_sink());
@@ -203,7 +204,7 @@ impl App {
             pressed: BTreeSet::new(),
             captured_keys: BTreeSet::new(),
             local_ptt: crate::ptt::Held::Up,
-            hotkeys: crate::hotkey::Hotkeys::new(),
+            hotkeys,
             menu: None,
             store: None,
         };
@@ -349,7 +350,8 @@ impl App {
         self.hotkeys.sync(|action| Self::hotkey_want(settings, recording, action))
     }
 
-    #[cfg(windows)]
+    /// Runs the background shortcut `id`, pressed while another app had
+    /// focus, if it still means what it did when it was registered.
     pub fn background_hotkey(&mut self, id: i32) -> bool {
         let Some((action, chord)) = self.hotkeys.resolve(id) else { return false };
         let current = self.settings.bindings.chord(action) == Some(chord);
@@ -415,6 +417,9 @@ impl App {
             changed |= std::mem::take(&mut tab.unread) > 0;
         }
         changed |= self.sync_hotkeys();
+        while let Some(id) = self.hotkeys.next_press() {
+            changed |= self.background_hotkey(id);
+        }
         changed
     }
 
