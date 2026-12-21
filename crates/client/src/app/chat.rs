@@ -722,6 +722,14 @@ pub(super) fn composer(app: &App, ui: &mut Ui) -> El {
     let send_action = if writing_code { Action::SendCode } else { Action::SendChat };
     let send = IconButton::from_el_with(|ink| widgets::icon(Icon::ArrowUp, 14.0, ink))
         .variant(IconButtonVariant::Submit)
+        // With nothing to send it is a faded grey, not a faded blue.
+        .skin_with(move |skin| {
+            if ready {
+                skin
+            } else {
+                skin.fill(c.layer_03).sheen(None).shadows(Vec::new()).icon(c.text_faint).disabled_opacity(0.5)
+            }
+        })
         .label("Send")
         .help(bindings.hint(send_action, "Send"))
         .side(28.0)

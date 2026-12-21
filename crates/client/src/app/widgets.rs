@@ -78,9 +78,14 @@ pub(super) fn secondary(label: &str) -> Button {
     Button::new(label).variant(ButtonVariant::Neutral)
 }
 
-/// An action that removes something for everyone.
+/// An action that removes something for everyone: white on red.
 pub(super) fn danger(label: &str) -> Button {
-    Button::new(label).variant(ButtonVariant::Danger)
+    let [fill, hover, pressed] = theme::danger_fills();
+    let k = kit();
+    let sheen = [k.on(k.c.submit_highlight, fill), k.light(0.0)];
+    Button::new(label)
+        .variant(ButtonVariant::Submit)
+        .skin_with(move |skin| skin.fill(fill).sheen(Some(sheen)).hover(hover).pressed(pressed))
 }
 
 /// A round avatar: the person's colour and initial.

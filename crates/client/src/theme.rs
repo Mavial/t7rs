@@ -140,6 +140,12 @@ pub fn red() -> Color {
     kit().c.danger.fg
 }
 
+/// A destructive button's fill at rest, hovered and pressed: a deeper red
+/// than [`red`] text, so its white label reads.
+pub fn danger_fills() -> [Color; 3] {
+    [0xd93a41, 0xe8464d, 0xbf3137].map(rgb)
+}
+
 /// The soft accent wash behind a picked row or an update banner.
 pub fn accent_wash() -> Color {
     rgb(ACCENT).alpha(0.18)
