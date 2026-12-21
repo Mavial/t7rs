@@ -834,6 +834,7 @@ impl Target {
 
 #[cfg(test)]
 mod tests {
+    use super::super::harness;
     use super::*;
 
     fn at(day: u32, hour: u32, minute: u32) -> NaiveDateTime {
@@ -915,5 +916,57 @@ mod tests {
         assert_eq!(day_label(today, today), "Today");
         assert_eq!(day_label(today.pred_opt().unwrap(), today), "Yesterday");
         assert_eq!(day_label(NaiveDate::from_ymd_opt(2026, 11, 20).unwrap(), today), "Friday, 20 November");
+    }
+
+    /// Where the element keyed `key` sits: x, y, width and height.
+    fn rect(rt: &harness::Rt, key: &str) -> [f32; 4] {
+        let shown = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting);
+        shown.unwrap_or_else(|| panic!("no element keyed {key} on screen")).rect
+    }
+
+    #[test]
+    fn composer_centers_single_line_text_with_send_button() {
+        for scale in [1.0, 1.5] {
+            for draft in ["", "hello"] {
+                let mut app = harness::connected();
+                app.files.limit = Some(1_000_000);
+                app.input = rune::TextEdit::new(draft.to_owned());
+                app.input.focused = true;
+                let mut rt = crate::shell::app(app).headless_runtime(harness::LARGE, rune::Env::new(true, scale));
+                rt.frame(0.0);
+                harness::settle(&mut rt);
+                // The line the draft, or the hint while it's empty, is written on.
+                let elements = rt.elements();
+                let line = elements.iter().find(|e| e.path.contains(COMPOSER) && e.role == "textbox" && e.focused);
+                let [_, y, _, h] = line.expect("the composer's text line").rect;
+                let [_, send_y, _, send_h] = rect(&rt, SEND_BUTTON);
+                let offset = (y + h / 2.0) - (send_y + send_h / 2.0);
+                assert!(offset.abs() <= 1.0, "{draft:?} at {scale}x: vertical offset {offset}");
+            }
+        }
+    }
+
+    #[test]
+    fn composer_grows_to_fit_wrapped_and_fenced_drafts() {
+        for size in [harness::SMALL, harness::LARGE] {
+            let mut rt = harness::runtime(harness::connected(), size);
+            let mut height = |draft: &str| {
+                let draft = draft.to_owned();
+                rt.update(move |app: &mut App, _tx: &mut Tx| app.input = rune::TextEdit::new(draft));
+                harness::settle(&mut rt);
+                rect(&rt, COMPOSER)[3]
+            };
+            let empty = height("");
+            let medium = height("```python\nfor i in range(10):\n    print(i)\n    print(i + 1)\n");
+            let wrapped = height(&"a longer line of text ".repeat(16));
+            let tall = height(&format!("```python\n{}", "    print(i)\n".repeat(60)));
+            let taller = height(&format!("```python\n{}", "    print(i)\n".repeat(100)));
+            assert!(medium > empty + 20.0 && wrapped > empty + 10.0, "{size:?}: {empty} {medium} {wrapped}");
+            assert!(
+                tall > medium && tall <= 242.0 && (tall - taller).abs() < 1.0,
+                "{size:?}: {medium} {tall} {taller}"
+            );
+            assert!((height("") - empty).abs() < 1.0);
+        }
     }
 }

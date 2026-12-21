@@ -476,6 +476,7 @@ mod tests {
     use t7_proto::perms::{ChannelPerms, Permissions, Perms};
     use t7_proto::{ChannelInfo, ChannelKind, ClientInfo, ClientStatus, Identity, ServerInfo, Speech};
 
+    use super::super::harness;
     use super::*;
 
     const HERE: u32 = 1;
@@ -525,5 +526,73 @@ mod tests {
         assert_eq!(Rights::of(&manager, false, server), Rights::default(), "only in that channel");
         let admin = view(&[Perm::ManageMessages], &[]);
         assert_eq!(Rights::of(&admin, false, None), Rights::default(), "private messages stay their authors'");
+    }
+
+    /// Where the element keyed `key` sits: x, y, width and height.
+    fn rect(rt: &harness::Rt, key: &str) -> [f32; 4] {
+        let shown = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting);
+        shown.unwrap_or_else(|| panic!("no element keyed {key} on screen")).rect
+    }
+
+    #[test]
+    fn a_message_is_edited_where_it_is() {
+        use rune::{Key, Mods};
+        let mut app = harness::connected();
+        for minute in 0..30 {
+            let at = chrono::Local::now().date_naive().and_hms_opt(20, minute, 0).unwrap();
+            app.tabs[1].lines.push(Line::new(at, LineKind::System, "Someone joined Games".into()));
+        }
+        app.input.focused = true;
+        let mut rt = harness::runtime(app, harness::SMALL);
+        harness::settle(&mut rt);
+        let sent = |rt: &harness::Rt| std::mem::take(&mut *rt.state.net.said.lock().unwrap());
+        sent(&rt);
+
+        harness::press(&mut rt, Key::Up, Mods::NONE);
+        let editing = rt.state.editing.as_ref().expect("Up in an empty message box edits your last message");
+        assert!(editing.target.is_message(2));
+        // Frames as the window draws them: `settle` would end the reveal by
+        // snapping the log back to its bottom, which only a test can do.
+        for _ in 0..30 {
+            rt.frame(harness::DT);
+        }
+        let ([_, top, _, height], [_, y, _, h]) = (rect(&rt, "chat-scroll"), rect(&rt, EDITOR));
+        assert!(y >= top && y + h <= top + height, "scrolled into view: {y}+{h} in {top}+{height}");
+        harness::type_text(&mut rt, "!");
+        harness::press(&mut rt, Key::Enter, Mods::SHIFT);
+        harness::type_text(&mut rt, "back soon");
+        let text = rt.state.editing.as_ref().map(|e| e.text.text.as_str());
+        assert_eq!(text, Some("two minutes, grabbing a drink!\nback soon"), "Shift-Enter adds a line");
+        assert_eq!(sent(&rt), []);
+
+        harness::press(&mut rt, Key::Enter, Mods::NONE);
+        assert!(rt.state.editing.is_none(), "Enter saves");
+        let content = Content::Text("two minutes, grabbing a drink!\nback soon".into());
+        assert_eq!(sent(&rt), [C2S::EditText { id: 2, content }]);
+        assert!(rt.state.input.text.is_empty(), "nothing went into the message box");
+
+        harness::settle(&mut rt);
+        harness::press(&mut rt, Key::Up, Mods::NONE);
+        harness::settle(&mut rt);
+        harness::type_text(&mut rt, " nope");
+        harness::press(&mut rt, Key::Escape, Mods::NONE);
+        assert!(rt.state.editing.is_none(), "Escape cancels");
+        assert_eq!(sent(&rt), [], "and sends nothing");
+        harness::settle(&mut rt);
+        let focused = rt.elements().into_iter().find(|e| e.focused).map(|e| e.path);
+        let composer = super::super::shortcuts::COMPOSER;
+        assert!(focused.as_deref().is_some_and(|path| path.contains(composer)), "the message box has the keys again");
+    }
+
+    #[test]
+    fn emptying_a_message_asks_to_delete_it() {
+        let mut app = harness::connected();
+        let mut editing = Editing::new(Owned::Message(harness::post_of(&app, 2)));
+        editing.text = rune::TextEdit::new("  ".to_owned());
+        app.editing = Some(editing);
+        app.save_edit();
+        assert!(app.editing.is_none());
+        assert!(app.deleting.as_ref().is_some_and(|target| target.is_message(2)));
+        assert!(app.net.said.lock().unwrap().is_empty(), "nothing goes before you confirm");
     }
 }

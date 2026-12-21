@@ -257,3 +257,153 @@ fn outdent(edit: &mut rune::TextEdit) {
     edit.insert("");
     edit.set_caret(caret.saturating_sub(indent).max(line.start));
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use rune::{ClipboardContent, Key as RuneKey, Mods as RuneMods};
+
+    use super::super::chat::LineKind;
+    use super::super::harness::{self, DT, Rt};
+    use super::*;
+
+    /// F`n`, as the keyboard sends it.
+    fn f(n: u8) -> RuneKey {
+        RuneKey::Function(n)
+    }
+
+    #[test]
+    fn remapped_composer_keys_work_with_prose_and_code() {
+        let mut app = harness::connected();
+        harness::bind(&mut app, Action::ToggleAway, Key::E, Mods::NONE);
+        for (action, key) in [
+            (Action::SendChat, Key::F6),
+            (Action::ChatNewline, Key::F7),
+            (Action::ChatIndent, Key::F8),
+            (Action::SendCode, Key::F6),
+            (Action::CodeNewline, Key::F7),
+            (Action::CodeIndent, Key::F8),
+            (Action::CodeOutdent, Key::F9),
+        ] {
+            harness::bind(&mut app, action, key, Mods::NONE);
+        }
+        app.input.focused = true;
+        let mut rt = harness::runtime(app, harness::SMALL);
+        harness::settle(&mut rt);
+        harness::type_text(&mut rt, "Example");
+        assert!(!rt.state.settings.status.away, "a bound letter still types");
+        harness::press(&mut rt, RuneKey::Enter, RuneMods::NONE);
+        harness::press(&mut rt, RuneKey::Enter, RuneMods::SHIFT);
+        assert_eq!(rt.state.input.text, "Example", "Enter is no longer bound to anything");
+        harness::press(&mut rt, f(8), RuneMods::NONE);
+        harness::press(&mut rt, f(7), RuneMods::NONE);
+        assert_eq!(rt.state.input.text, "Example\t\n");
+        rt.paste("```rust\n");
+        rt.frame(DT);
+        harness::press(&mut rt, f(8), RuneMods::NONE);
+        assert_eq!(rt.state.input.text, "Example\t\n```rust\n\t");
+        harness::press(&mut rt, f(9), RuneMods::NONE);
+        harness::press(&mut rt, f(7), RuneMods::NONE);
+        assert_eq!(rt.state.input.text, "Example\t\n```rust\n\n");
+        harness::press(&mut rt, RuneKey::Enter, RuneMods::CMD);
+        assert_eq!(rt.state.input.text, "Example\t\n```rust\n\n");
+        harness::press(&mut rt, f(6), RuneMods::NONE);
+        assert_eq!(rt.state.input.text, "");
+
+        harness::type_text(&mut rt, "Still here");
+        rt.focus_by_role("button", "Send");
+        rt.frame(DT);
+        harness::press(&mut rt, RuneKey::Enter, RuneMods::NONE);
+        assert_eq!(rt.state.input.text, "Still here", "focused send button cannot bypass the remap");
+        harness::press(&mut rt, f(6), RuneMods::NONE);
+        assert_eq!(rt.state.input.text, "");
+    }
+
+    #[test]
+    fn chat_paste_remap_keeps_platform_text_paste() {
+        let mut app = harness::connected();
+        harness::bind(&mut app, Action::ChatPaste, Key::F6, Mods::NONE);
+        app.input.focused = true;
+        let mut rt = harness::runtime(app, harness::SMALL);
+        harness::settle(&mut rt);
+        rt.paste("plain ");
+        rt.frame(DT);
+        assert_eq!(rt.state.input.text, "plain ");
+
+        harness::press(&mut rt, f(6), RuneMods::NONE);
+        let reads = rt.take_clipboard_read_requests();
+        let [read] = &reads[..] else { panic!("one clipboard read, not {}", reads.len()) };
+        assert!(rt.complete_clipboard_read(read.id, ClipboardContent::new("custom ")));
+        rt.frame(DT);
+        assert_eq!(rt.state.input.text, "plain custom ");
+
+        rt.paste_content(ClipboardContent::new("bold").with_html("<b>bold</b>"));
+        rt.frame(DT);
+        assert_eq!(rt.state.input.text, "plain custom **bold**", "the platform's paste keeps formatting too");
+    }
+
+    /// Frames until `condition` holds, as the window would draw them.
+    async fn until(rt: &mut Rt, condition: impl Fn(&App) -> bool) {
+        let wait = async {
+            while !condition(&rt.state) {
+                rt.frame(DT);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(15), wait).await.expect("client did not reach the expected state");
+    }
+
+    /// Two people on a local server: one writes prose and code, the other
+    /// reads it and copies the code. Pictures and files belong to the
+    /// files pane's own test.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "drives two clients and a local server through the chat"]
+    async fn clipboard_to_chat_and_files() {
+        let root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let path = root.path().to_owned();
+        let server = tokio::spawn(async move {
+            t7_server::serve(listener, &t7_server::config::Config::default(), Some(&path)).await.unwrap();
+        });
+        let client = |nickname: &str, size| {
+            let mut settings = crate::settings::Settings::default();
+            settings.status.muted = true;
+            settings.status.deafened = true;
+            let launch = super::super::Launch { nickname: Some(nickname.into()), address: address.clone() };
+            harness::runtime(App::new(settings, Some(launch)), size)
+        };
+        let mut sender = client("Mira", harness::LARGE);
+        let mut viewer = client("Jules", harness::SMALL);
+        until(&mut viewer, |app| app.files.can_post()).await;
+        until(&mut sender, |app| app.files.can_post()).await;
+        sender.update(|app: &mut App, _tx: &mut Tx| app.input.focused = true);
+        sender.frame(DT);
+
+        sender.paste("**Example**");
+        sender.frame(DT);
+        harness::press(&mut sender, RuneKey::Enter, RuneMods::SHIFT);
+        sender.paste("```python");
+        sender.frame(DT);
+        harness::press(&mut sender, RuneKey::Enter, RuneMods::NONE);
+        assert_eq!(sender.state.input.text, "**Example**\n```python\n", "Enter adds a line in code");
+        let code = "for i in range(10):\n    print(i)";
+        sender.paste(code);
+        sender.paste("\n```");
+        sender.frame(DT);
+        harness::press(&mut sender, RuneKey::Enter, RuneMods::NONE);
+        assert_eq!(sender.state.input.text, "", "and sends once the fence closes");
+
+        let said = |app: &App| app.tabs[1].lines.iter().any(|line| matches!(line.kind, LineKind::Msg { .. }));
+        until(&mut viewer, said).await;
+        harness::settle(&mut viewer);
+        assert!(harness::shows(&viewer, "Example"), "the receiver reads the prose");
+        assert!(harness::shows(&viewer, "    print(i)"), "and the indented code");
+        viewer.click_by_role("button", "Copy code");
+        viewer.frame(DT);
+        let copied = viewer.take_copy_request();
+        assert_eq!(copied.as_deref(), Some("for i in range(10):\n    print(i)\n"));
+        server.abort();
+    }
+}
