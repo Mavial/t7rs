@@ -92,6 +92,8 @@ fn theme() -> &'static Theme {
         (c.text_muted, c.icon_muted) = (rgb(TEXT_DIM), rgb(TEXT_DIM));
         (c.text_faint, c.icon_faint) = (rgb(TEXT_FAINT), rgb(TEXT_FAINT));
         (c.bg_accent, c.text_accent, c.icon_accent) = (rgb(ACCENT), rgb(ACCENT_TEXT), rgb(ACCENT_TEXT));
+        // A dialog's main button is T7's blue, as it always was.
+        (c.bg_icon_button_contrast, c.submit_fg) = (rgb(ACCENT), Color::WHITE);
         for (state, color) in [(&mut c.success, GREEN), (&mut c.warning, AMBER), (&mut c.danger, RED)] {
             (state.fg, state.icon) = (rgb(color), rgb(color));
         }
