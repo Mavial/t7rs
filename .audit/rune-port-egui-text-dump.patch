@@ -1,0 +1,21 @@
+diff --git a/crates/client/src/app/snapshot.rs b/crates/client/src/app/snapshot.rs
+index 53bb1f4..16db2e8 100644
+--- a/crates/client/src/app/snapshot.rs
++++ b/crates/client/src/app/snapshot.rs
+@@ -980,7 +980,15 @@ fn render(
+                 raw.events.push(egui::Event::PointerButton { pos, button, pressed, modifiers });
+             }
+         }
+-        canvas.draw(raw);
++        let mut texts = std::collections::BTreeSet::new();
++        canvas.draw_observing(raw, |shapes| {
++            for shape in shapes {
++                if let egui::Shape::Text(t) = &shape.shape {
++                    texts.extend(t.galley.text().lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned));
++                }
++            }
++        });
++        std::fs::write(dir.join(format!("{name}.txt")), texts.into_iter().collect::<Vec<_>>().join("\n")).expect("txt");
+     }
+     save_canvas(&canvas, dir, name);
+ }
