@@ -447,8 +447,9 @@ fn unread_pill(count: u32) -> El {
 pub(super) fn chat_log(app: &App, ui: &mut Ui) -> El {
     let tab = &app.tabs[app.active_tab];
     let log = col().key("chat-log").grow(1.0).min_h(0.0).w_full();
-    let spoken = tab.lines.iter().any(|line| matches!(line.kind, LineKind::Msg { .. } | LineKind::File(_)));
-    if tab.kind != TabKind::Server && !spoken && tab.backlog == Backlog::Complete {
+    // Comings and goings alone leave the hint up; what went wrong has to show.
+    let quiet = tab.lines.iter().all(|line| matches!(line.kind, LineKind::System));
+    if tab.kind != TabKind::Server && quiet && tab.backlog == Backlog::Complete {
         return log.child(empty_chat(tab));
     }
     let today = chrono::Local::now().date_naive();
@@ -1059,6 +1060,18 @@ mod tests {
 
     fn ids(app: &App) -> Vec<u64> {
         app.tabs[1].lines.iter().filter_map(Line::message_id).collect()
+    }
+
+    #[test]
+    fn a_refusal_shows_in_a_chat_without_messages() {
+        for scene in ["37-empty-channel", "73-empty-private-chat"] {
+            let mut rt = harness::open(scene);
+            let shows = |rt: &harness::Rt, text| harness::visible_strings(rt).iter().any(|s| s.starts_with(text));
+            assert!(shows(&rt, "No messages "), "{scene}");
+            rt.state.on_message(S2C::Error { message: "wrong channel password".into() });
+            harness::settle(&mut rt);
+            assert!(shows(&rt, "wrong channel password"), "{scene}");
+        }
     }
 
     #[test]
