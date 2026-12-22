@@ -27,6 +27,7 @@ fn default_shortcuts() {
     says(&format!("`{}`, the + next to T7", key(Action::OpenConnect)));
     says(&format!("`{}` / `{}`", key(Action::ToggleMic), key(Action::ToggleSound)));
     says(&format!("`{}` for away", key(Action::ToggleAway)));
+    says(&format!("`{}`, or the button at the left of the chat's header", key(Action::ToggleSidebar)));
     says(&format!("or `{}`. **Voice**", key(Action::OpenSettings)));
     says(&format!("**{}** sends and **{}** adds a line", key(Action::SendChat), key(Action::ChatNewline)));
     says(&format!("**{}** indents, **{}** outdents", key(Action::CodeIndent), key(Action::CodeOutdent)));

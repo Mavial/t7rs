@@ -16,8 +16,9 @@ use t7_proto::{C2S, ChannelId, ChannelInfo, ChannelKind, ClientId, ClientInfo, I
 
 use super::root::{OpenMenu, Ui};
 use super::sidebar::Submenu;
+use super::voice::Voice;
 use super::widgets::menu_item as item;
-use super::widgets::{self, key};
+use super::widgets::{self, VoiceRing, key};
 use super::{App, Conn, manages, sharing};
 use crate::channel_drop::{self, DropTarget, Outcome, Zone};
 use crate::icons::{self, Icon};
@@ -29,11 +30,11 @@ const ICON_X: f32 = 15.0;
 const TEXT_X: f32 = 30.0;
 const RIGHT_PAD: f32 = 8.0;
 const INDENT: f32 = 16.0;
-const CHANNEL_H: f32 = 30.0;
-const MEMBER_H: f32 = 28.0;
+/// How tall a row is: enough for the halo of the loudest voice.
+const ROW_H: f32 = 30.0;
 /// An avatar in the tree, and the ring around it while they talk.
 const AVATAR: f32 = 20.0;
-const AVATAR_RING: f32 = AVATAR + 5.0;
+const AVATAR_RING: f32 = widgets::ring_size(AVATAR);
 /// Room above a category, setting its channels apart from the ones before.
 const CATEGORY_GAP: f32 = 10.0;
 
@@ -109,8 +110,7 @@ struct Tree<'a> {
     /// Categories folded on this server.
     folded: Option<&'a BTreeSet<String>>,
     volumes: &'a BTreeMap<String, f32>,
-    speaking: Vec<ClientId>,
-    me_talking: bool,
+    voice: &'a Voice,
     dragging: Dragging,
     hovered: Option<Hovered>,
     watched: &'a [sharing::Watching],
@@ -141,7 +141,8 @@ struct ChannelRow<'a> {
 struct MemberRow<'a> {
     c: &'a ClientInfo,
     is_me: bool,
-    talking: bool,
+    /// Their ring, once they have talked.
+    voice: Option<&'a VoiceRing>,
     badge: Option<Badge>,
     owns_room: bool,
     volume: f32,
@@ -326,7 +327,7 @@ impl<'a> Tree<'a> {
         MemberRow {
             c,
             is_me,
-            talking: self.speaking.contains(&c.id) || (is_me && self.me_talking),
+            voice: if is_me { Some(&self.voice.mine) } else { self.voice.others.get(&c.id) },
             badge,
             owns_room: row.ch.temporary && row.ch.owner == Some(c.id),
             volume: self.volumes.get(&c.nickname).copied().unwrap_or(1.0),
@@ -401,23 +402,22 @@ impl<'a> Tree<'a> {
         let fill = if drop_into || mine {
             theme::accent_wash()
         } else if lit {
-            k.c.layer_02
+            k.c.pressed
         } else {
-            k.c.layer_02.alpha(0.0)
+            k.c.hover.alpha(0.0)
         };
         let border = if drop_into { k.c.bg_accent } else { k.c.bg_accent.alpha(0.0) };
-        let height = if category { MEMBER_H } else { CHANNEL_H };
         let mut el = rune::row()
             .key(row_key.clone())
             .w_full()
-            .h(height)
+            .h(ROW_H)
             .items_center()
             .radius(RADIUS)
             .fill(fill)
             .border(1.0, border)
             .hover_group_pointer();
         if !mine && !drop_into && !dragging {
-            el = el.hover_fill(k.c.layer_02);
+            el = el.hover_fill(k.c.hover);
         }
         el = el.child(el_spacer(row.depth as f32 * INDENT)).child(row.label(lit));
 
@@ -487,7 +487,7 @@ impl<'a> Tree<'a> {
         let k = kit();
         let row_key = key::channel(row.ch.id);
         let menu_key = row_key.clone();
-        let button = IconButton::from_el_with(move |ink| icons::icon(Icon::Dots, 16.0, ink))
+        let button = IconButton::from_el_with(move |ink| icons::icon(&icons::DOTS, 16.0, ink))
             .variant(IconButtonVariant::Ghost)
             .label("Channel menu")
             .side(22.0)
@@ -508,8 +508,7 @@ impl<'a> Tree<'a> {
             }
             None => button,
         };
-        let height = if row.ch.kind == ChannelKind::Category { MEMBER_H } else { CHANNEL_H };
-        let button = el().child(button).pin(None, Some((height - 22.0) / 2.0), Some(RIGHT_PAD - 4.0), None);
+        let button = el().child(button).pin(None, Some((ROW_H - 22.0) / 2.0), Some(RIGHT_PAD - 4.0), None);
         if lit { button } else { button.group_opacity(0.0, 1.0) }
     }
 
@@ -521,7 +520,7 @@ impl<'a> Tree<'a> {
         if !category {
             let join = if ch.kind == ChannelKind::Lobby { "Open a room" } else { "Join channel" };
             menu = menu.item(
-                entry("menu-channel-join", join, Icon::ArrowRight, false, TreeAction::Join(id))
+                entry("menu-channel-join", join, &icons::ARROW_RIGHT, false, TreeAction::Join(id))
                     .disabled(row.is_mine || row.full),
             );
         }
@@ -531,16 +530,16 @@ impl<'a> Tree<'a> {
         }
         if row.may_edit {
             let label = if category { "Edit category…" } else { "Edit channel…" };
-            menu = menu.item(entry("menu-channel-edit", label, Icon::Pencil, false, TreeAction::Edit(id)));
+            menu = menu.item(entry("menu-channel-edit", label, &icons::EDIT, false, TreeAction::Edit(id)));
         }
         if row.may_create {
             let label = if category { "Create channel…" } else { "Create sub-channel…" };
-            menu = menu.item(entry("menu-channel-create", label, Icon::Plus, false, TreeAction::Create(id)));
+            menu = menu.item(entry("menu-channel-create", label, &icons::PLUS, false, TreeAction::Create(id)));
         }
         if row.may_rearrange {
             for (key, icon, label, delta) in [
-                ("menu-channel-up", Icon::ArrowUp, "Move up", -1),
-                ("menu-channel-down", Icon::ArrowDown, "Move down", 1),
+                ("menu-channel-up", &icons::ARROW_UP, "Move up", -1),
+                ("menu-channel-down", &icons::ARROW_DOWN, "Move down", 1),
             ] {
                 menu = menu.item(
                     item(label, icon, false)
@@ -552,14 +551,14 @@ impl<'a> Tree<'a> {
         }
         if row.may_make_default {
             let action = TreeAction::MakeDefault(id);
-            menu = menu.item(entry("menu-channel-default", "Make default channel", Icon::Speaker, false, action));
+            menu = menu.item(entry("menu-channel-default", "Make default channel", &icons::SPEAKER, false, action));
         }
         if row.may_delete {
             if manage || !category {
                 menu = menu.separator();
             }
             let label = if category { "Delete category…" } else { "Delete channel…" };
-            menu = menu.item(entry("menu-channel-delete", label, Icon::Trash, true, TreeAction::Delete(id)));
+            menu = menu.item(entry("menu-channel-delete", label, &icons::TRASH, true, TreeAction::Delete(id)));
         }
         menu
     }
@@ -579,23 +578,23 @@ impl<'a> Tree<'a> {
         };
         let row_key = key::user(id);
         let menu = self.menu.filter(|m| m.key == row_key);
-        let fill = if menu.is_some() { k.c.layer_02 } else { k.c.layer_02.alpha(0.0) };
+        let fill = if menu.is_some() { k.c.pressed } else { k.c.hover.alpha(0.0) };
 
         let mut el = rune::row()
             .key(row_key.clone())
             .w_full()
-            .h(MEMBER_H)
+            .h(ROW_H)
             .items_center()
             .radius(RADIUS)
             .fill(fill)
             .pr(RIGHT_PAD)
             .child(el_spacer(row.indent() + TEXT_X + 10.0 - AVATAR_RING / 2.0))
-            .child(widgets::talking_avatar(&c.nickname, AVATAR, member.talking))
+            .child(widgets::talking_avatar(&c.nickname, AVATAR, member.voice, ui))
             .child(member.label())
             .child(el().grow(1.0).min_w(space::XS))
             .children(member.status_marks());
         if self.dragging == Dragging::Nothing {
-            el = el.hover_fill(k.c.layer_02);
+            el = el.hover_fill(k.c.hover);
         }
         if dragged {
             el = el.layer_opacity(0.4);
@@ -639,16 +638,16 @@ impl<'a> Tree<'a> {
             menu = menu.item(entry(
                 "menu-user-stop-watching",
                 "Stop watching",
-                Icon::ScreenStop,
+                &icons::SCREEN_STOP,
                 false,
                 TreeAction::StopWatching(id),
             ));
         } else if member.watchable {
-            menu = menu.item(entry("menu-user-watch", "Watch screen", Icon::Screen, false, TreeAction::Watch(id)));
+            menu = menu.item(entry("menu-user-watch", "Watch screen", &icons::SCREEN, false, TreeAction::Watch(id)));
         }
         menu = menu
-            .item(entry("menu-user-message", "Send private message", Icon::Chat, false, TreeAction::OpenPrivate(id)))
-            .item(entry("menu-user-poke", "Poke…", Icon::Bell, false, TreeAction::Poke(id)));
+            .item(entry("menu-user-message", "Send private message", &icons::CHAT, false, TreeAction::OpenPrivate(id)))
+            .item(entry("menu-user-poke", "Poke…", &icons::BELL, false, TreeAction::Poke(id)));
         let kicks = [
             (false, "menu-user-kick-channel", "Kick from channel…", !ch.default && view.may_in(ch.id, Perm::Kick)),
             (true, "menu-user-kick-server", "Kick from server…", view.may(Perm::Kick)),
@@ -671,22 +670,22 @@ impl<'a> Tree<'a> {
             let muted = c.speech == Speech::ServerMuted;
             let label = if muted { "Unmute on server" } else { "Mute on server" };
             let action = TreeAction::ServerMute { target: id, muted: !muted };
-            menu = menu.item(entry("menu-user-server-mute", label, Icon::MicLocked, false, action));
+            menu = menu.item(entry("menu-user-server-mute", label, &icons::MIC_LOCKED, false, action));
         }
         if set_moderator {
             let moderator = ch.moderators.contains(&c.identity);
             let label =
                 if moderator { "Remove as moderator".to_owned() } else { format!("Make moderator of {}", ch.name) };
             let action = TreeAction::SetModerator { channel: ch.id, identity: c.identity, moderator: !moderator };
-            menu = menu.item(entry("menu-user-moderator", &label, Icon::Star, false, action));
+            menu = menu.item(entry("menu-user-moderator", &label, &icons::STAR, false, action));
         }
         for (from_server, key, label, allowed) in kicks {
             if allowed {
-                menu = menu.item(entry(key, label, Icon::Kick, true, TreeAction::Kick { target: id, from_server }));
+                menu = menu.item(entry(key, label, &icons::KICK, true, TreeAction::Kick { target: id, from_server }));
             }
         }
         if ban {
-            menu = menu.item(entry("menu-user-ban", "Ban…", Icon::Ban, true, TreeAction::Ban(id)));
+            menu = menu.item(entry("menu-user-ban", "Ban…", &icons::BAN, true, TreeAction::Ban(id)));
         }
         menu
     }
@@ -705,11 +704,11 @@ impl<'a> Tree<'a> {
                 let may = to != from && view.may_in(to, Perm::MoveMembers);
                 let action = TreeAction::MoveMember { target, channel: to };
                 Some(MenuEntry::item(
-                    entry(&format!("menu-user-move-to-{to}"), &label, Icon::Speaker, false, action).disabled(!may),
+                    entry(&format!("menu-user-move-to-{to}"), &label, &icons::SPEAKER, false, action).disabled(!may),
                 ))
             })
             .collect();
-        submenu("menu-user-move-to", "Move to", Icon::ArrowRight, Submenu::MoveTo, entries, self.submenu)
+        submenu("menu-user-move-to", "Move to", &icons::ARROW_RIGHT, Submenu::MoveTo, entries, self.submenu)
     }
 
     fn roles_menu(&self, roles: &Roles, c: &ClientInfo) -> MenuItem {
@@ -734,7 +733,7 @@ impl<'a> Tree<'a> {
                 )
             })
             .collect();
-        submenu("menu-user-roles", "Roles", Icon::Shield, Submenu::Roles, entries, self.submenu)
+        submenu("menu-user-roles", "Roles", &icons::SHIELD, Submenu::Roles, entries, self.submenu)
     }
 }
 
@@ -769,9 +768,9 @@ impl ChannelRow<'_> {
         let category = ch.kind == ChannelKind::Category;
         let icon_color = if self.is_mine && !category { k.c.text_accent } else { k.c.text_faint };
         let (icon, icon_size) = match ch.kind {
-            ChannelKind::Voice => (Icon::Speaker, 14.0),
-            ChannelKind::Lobby => (Icon::SpeakerPlus, 14.0),
-            ChannelKind::Category => (Icon::ChevronDown, 12.0),
+            ChannelKind::Voice => (&icons::SPEAKER, 14.0),
+            ChannelKind::Lobby => (&icons::SPEAKER_PLUS, 14.0),
+            ChannelKind::Category => (&icons::CHEVRON_DOWN, 12.0),
         };
         // A folding category's chevron turns to point at the row it now stands for.
         let turn = if self.folded { -std::f32::consts::FRAC_PI_2 } else { 0.0 };
@@ -784,8 +783,8 @@ impl ChannelRow<'_> {
             .child(el_spacer(ICON_X - icon_size / 2.0))
             .child(icons::icon(icon, icon_size, icon_color).rotate(turn));
         let name = if category {
-            let color = if lit { k.c.text_muted } else { k.c.text_faint };
-            text(ch.name.to_uppercase()).font(theme::text().tiny).color(color).group_color(k.c.text_muted)
+            let color = if lit { k.c.text_base } else { k.c.text_muted };
+            text(ch.name.clone()).font(theme::text().label).color(color).group_color(k.c.text_base)
         } else {
             let color = if self.is_mine || lit { k.c.text_base } else { k.c.text_muted };
             text(ch.name.clone()).font(theme::text().body).color(color).group_color(k.c.text_base)
@@ -799,8 +798,8 @@ impl ChannelRow<'_> {
             .gap(space::SM)
             .child(icon)
             .child(name.truncate().ml(if category { 0.0 } else { -space::SM }))
-            .children(self.hidden.then(|| icons::icon(Icon::Eye, 14.0, faint)))
-            .children(ch.has_password.then(|| icons::icon(Icon::Lock, 12.0, faint)))
+            .children(self.hidden.then(|| icons::icon(&icons::EYE, 14.0, faint)))
+            .children(ch.has_password.then(|| icons::icon(&icons::LOCK, 12.0, faint)))
             .children(ch.temporary.then(|| text("temporary").font(theme::text().tiny).color(faint)))
             .child(el().grow(1.0))
     }
@@ -845,10 +844,10 @@ impl MemberRow<'_> {
         let color = if c.status.away { k.c.text_faint } else { k.c.text_base };
         let small = theme::text().tiny;
         let badge = self.badge.map(|badge| match badge {
-            Badge::Role => icons::icon(Icon::Shield, 12.0, k.c.text_accent),
-            Badge::Moderates => icons::icon(Icon::Star, 12.0, k.c.text_muted),
+            Badge::Role => icons::icon(&icons::SHIELD, 12.0, k.c.text_accent),
+            Badge::Moderates => icons::icon(&icons::STAR, 12.0, k.c.text_muted),
         });
-        let crown = self.owns_room.then(|| icons::icon(Icon::Crown, 12.0, theme::amber()));
+        let crown = self.owns_room.then(|| icons::icon(&icons::CROWN, 12.0, theme::amber()));
         let hint = if self.is_me {
             Some("you".to_owned())
         } else if self.volume == 0.0 {
@@ -893,14 +892,14 @@ impl MemberRow<'_> {
         let k = kit();
         let status = self.c.status;
         let mic = self.mic().0.map(|mark| match mark {
-            MicMark::Locked => icons::icon(Icon::MicLocked, 14.0, theme::red()),
-            MicMark::Muted => icons::icon(Icon::MicOff, 14.0, theme::red()),
-            MicMark::CantSpeak => icons::icon(Icon::MicOff, 14.0, k.c.text_faint),
+            MicMark::Locked => icons::icon(&icons::MIC_LOCKED, 14.0, theme::red()),
+            MicMark::Muted => icons::icon(&icons::MIC_OFF, 14.0, theme::red()),
+            MicMark::CantSpeak => icons::icon(&icons::MIC_OFF, 14.0, k.c.text_faint),
         });
         [
             mic,
-            status.deafened.then(|| icons::icon(Icon::HeadphonesOff, 14.0, theme::red())),
-            status.away.then(|| icons::icon(Icon::Moon, 14.0, theme::amber())),
+            status.deafened.then(|| icons::icon(&icons::HEADPHONES_OFF, 14.0, theme::red())),
+            status.away.then(|| icons::icon(&icons::MOON, 14.0, theme::amber())),
         ]
         .into_iter()
         .flatten()
@@ -941,19 +940,19 @@ fn lifted(nickname: &str, indent: f32) -> impl Fn(&App) -> El + 'static {
     move |_| {
         let k = kit();
         let tag = row()
-            .h(MEMBER_H)
+            .h(ROW_H)
             .pl(space::XXS)
             .pr(space::MD)
             .gap(5.5)
             .items_center()
-            .radius(MEMBER_H / 2.0)
+            .radius(ROW_H / 2.0)
             .fill(k.c.layer_03)
             .border(1.0, k.c.border_strong)
-            .child(widgets::talking_avatar(&nickname, AVATAR, false))
+            .child(el().size(AVATAR_RING, AVATAR_RING).center().child(widgets::avatar(&nickname, AVATAR)))
             .child(text(nickname.clone()).font(theme::text().body).color(k.c.text_base));
         row()
             .w_full()
-            .h(MEMBER_H)
+            .h(ROW_H)
             .items_center()
             .child(el_spacer(indent + TEXT_X + 10.0 - AVATAR_RING / 2.0 - space::XXS))
             .child(tag)
@@ -997,7 +996,7 @@ fn tree_menu(key: &str, width: f32) -> Menu {
 }
 
 /// A menu entry keyed `key` that closes the menu and does `action`.
-fn entry(key: &str, label: &str, icon: Icon, danger: bool, action: TreeAction) -> MenuItem {
+fn entry(key: &str, label: &str, icon: &'static Icon, danger: bool, action: TreeAction) -> MenuItem {
     item(label, icon, danger).key(key).on_select(move |app: &mut App| app.pick_from_menu(action.clone()))
 }
 
@@ -1005,7 +1004,7 @@ fn entry(key: &str, label: &str, icon: Icon, danger: bool, action: TreeAction) -
 fn submenu(
     key: &str,
     label: &str,
-    icon: Icon,
+    icon: &'static Icon,
     which: Submenu,
     entries: Vec<MenuEntry>,
     open: Option<Submenu>,
@@ -1075,8 +1074,7 @@ pub(super) fn channel_tree(app: &App, ui: &mut Ui) -> El {
         view,
         folded,
         volumes: &app.settings.user_volumes,
-        speaking: app.voice.playback.speaking(),
-        me_talking: app.voice.shared.transmitting(),
+        voice: &app.voice,
         dragging,
         hovered: None,
         watched: &app.watching,
@@ -1123,18 +1121,18 @@ mod tests {
     use t7_proto::perms::{ChannelPerms, Perm, Permissions, Perms};
     use t7_proto::{C2S, S2C};
 
-    use super::super::harness::{DT, LARGE, center, connected, right_click, runtime, settle};
-    use super::App;
+    use super::super::harness::{DT, LARGE, Rt, Talker, center, connected, rect, right_click, runtime, settle};
+    use super::{App, key};
 
     /// Presses on `from`, drags to the middle of `to` and lets go there.
-    fn drag(rt: &mut super::super::harness::Rt, from: &str, to: &str) {
+    fn drag(rt: &mut Rt, from: &str, to: &str) {
         let end = center(rt, to);
         drag_to(rt, from, end);
     }
 
     /// Presses on `from`, drags to a point and lets go there, as a hand
     /// would: a few steps, a frame after each.
-    fn drag_to(rt: &mut super::super::harness::Rt, from: &str, (tx, ty): (f32, f32)) {
+    fn drag_to(rt: &mut Rt, from: &str, (tx, ty): (f32, f32)) {
         let (fx, fy) = center(rt, from);
         rt.pointer_move(fx, fy);
         rt.frame(DT);
@@ -1149,7 +1147,7 @@ mod tests {
         rt.frame(DT);
     }
 
-    fn said(rt: &super::super::harness::Rt) -> Vec<C2S> {
+    fn said(rt: &Rt) -> Vec<C2S> {
         rt.state.net.said.lock().unwrap().clone()
     }
 
@@ -1217,7 +1215,7 @@ mod tests {
     }
 
     /// The entries of a person's menu on screen, by key.
-    fn entries(rt: &super::super::harness::Rt) -> Vec<&'static str> {
+    fn entries(rt: &Rt) -> Vec<&'static str> {
         const ALL: [&str; 11] = [
             "menu-user-watch",
             "menu-user-message",
@@ -1269,6 +1267,53 @@ mod tests {
         right_click(&mut rt, "user-2");
         settle(&mut rt);
         assert_eq!(entries(&rt).len(), 11, "the owner gets every entry");
+    }
+
+    /// Two neighbours talk at once: the louder one has the wider and brighter
+    /// halo, and even the loudest stays in its own row. Both go when the
+    /// talking stops. Under Reduce Motion nobody has one.
+    #[test]
+    fn a_halo_follows_a_voice_and_stays_in_its_row() {
+        const NEIGHBOURS: [u32; 2] = [6, 10];
+        let halo = |rt: &Rt, who: u32| {
+            let row = format!("{}/", rt.elements().into_iter().find(|e| e.key == Some(key::user(who))).unwrap().path);
+            rt.elements().into_iter().find(|e| e.key.as_deref() == Some("halo") && e.path.starts_with(&row))
+        };
+        let mut rt = runtime(connected(), LARGE);
+        settle(&mut rt);
+        let mut talkers = NEIGHBOURS.map(Talker::new);
+        let mut talk = |rt: &mut Rt, levels: [f32; 2]| {
+            for _ in 0..60 {
+                for (talker, level) in talkers.iter_mut().zip(levels) {
+                    talker.say(&rt.state.voice.playback, level);
+                }
+                (rt.state.wake)();
+                rt.frame(DT);
+            }
+        };
+
+        talk(&mut rt, [1.0, 0.03]);
+        let [loud, quiet] = NEIGHBOURS.map(|who| halo(&rt, who).expect("a halo"));
+        assert!(loud.rect[3] > quiet.rect[3] + 1.0, "{:?} loud, {:?} quiet", loud.rect, quiet.rect);
+        assert!(loud.opacity > quiet.opacity + 0.5, "{} loud, {} quiet", loud.opacity, quiet.opacity);
+
+        talk(&mut rt, [1.0, 1.0]);
+        for who in NEIGHBOURS {
+            let ([_, y, _, h], [_, top, _, room]) = (halo(&rt, who).expect("a halo").rect, rect(&rt, &key::user(who)));
+            assert!(h > 29.0, "as wide as it gets, not {h}");
+            assert!(y >= top - 0.01 && y + h <= top + room + 0.01, "{y} and {h} tall in a row at {top}, {room} tall");
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        (rt.state.wake)();
+        settle(&mut rt);
+        for who in NEIGHBOURS {
+            assert!(halo(&rt, who).is_none_or(|halo| halo.opacity < 0.01), "nobody talks");
+        }
+
+        rt.set_system_reduced_motion(true);
+        talk(&mut rt, [1.0, 1.0]);
+        assert!(NEIGHBOURS.iter().all(|&who| halo(&rt, who).is_none()), "nothing may move");
     }
 
     /// Someone the server says joined fades into the tree, as they would

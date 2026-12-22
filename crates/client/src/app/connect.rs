@@ -9,16 +9,14 @@ use super::root::{DialogKind, Ui};
 use super::widgets;
 use super::{App, Conn, Login};
 use crate::bindings::Action;
-use crate::icons::Icon;
+use crate::icons;
 use crate::net::ServerKey;
 use crate::settings::{self, Notice, Recent, Severity};
-use crate::theme::{self, RADIUS, kit, space};
+use crate::theme::{self, CARD_RADIUS, RADIUS, kit, space};
 
 /// Width of the first-run form, the recent-server cards and the button above them.
 const FORM_W: f32 = 340.0;
 const ADDRESS_HINT: &str = "example.com or 1.2.3.4:9988";
-/// Corner radius of the cards on the start screen: a recent server, a notice.
-const CARD_RADIUS: f32 = 8.0;
 /// The mark above a start screen's heading.
 const LOGO: f32 = 56.0;
 
@@ -275,7 +273,7 @@ fn recent_card(i: usize, recent: &Recent) -> El {
                 .child(text(recent.server_name.clone()).font(theme::text().body).color(c.text_base).truncate())
                 .child(text(recent.address.clone()).font(theme::text().small).color(c.text_faint).truncate()),
         )
-        .child(widgets::icon(Icon::ChevronRight, 14.0, c.icon_faint))
+        .child(widgets::icon(&icons::CHEVRON_RIGHT, 14.0, c.icon_faint))
 }
 
 /// The first start: pick a nickname and a server, right here.
@@ -330,7 +328,7 @@ fn notice(notice: &Notice) -> El {
         .fill(c.layer_01)
         .border(1.0, c.border_base)
         .role("status")
-        .child(widgets::note(Some(widgets::icon(Icon::Warning, 16.0, color)), 16.0, notice.text.clone()))
+        .child(widgets::note(Some(widgets::icon(&icons::WARNING, 16.0, color)), 16.0, notice.text.clone()))
 }
 
 // ---------------------------------------------------------------------------
@@ -436,7 +434,7 @@ pub(super) fn cert_change_dialog(app: &App, ui: &mut Ui) {
     let note = "It shows a different certificate than last time. That's expected if its admin reinstalled or \
                 moved the server. Otherwise someone may be intercepting the connection. If you're unsure, ask \
                 the admin for the fingerprint the server prints in its log.";
-    let warning = widgets::note(Some(widgets::icon(Icon::Warning, 16.0, theme::amber())), 16.0, note);
+    let warning = widgets::note(Some(widgets::icon(&icons::WARNING, 16.0, theme::amber())), 16.0, note);
     let fingerprint = |title: &str, fingerprint: Fingerprint, ink, outline, key: &str| {
         col().key(key.to_owned()).w_full().gap(space::XS).child(widgets::section(title).mt(0.0)).child(
             el().w_full()

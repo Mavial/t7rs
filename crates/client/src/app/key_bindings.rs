@@ -5,12 +5,12 @@ use rune_kit::Menu;
 
 use super::App;
 use super::root::Ui;
-use super::voice::SettingsDialog;
-use super::widgets::{self, hint, section};
+use super::voice::{SettingsDialog, named, page};
+use super::widgets::{self, group, hint};
 use crate::audio::PttKey;
 use crate::bindings::{Action, BackgroundShortcuts, Binding, Chord};
 use crate::hotkey::State;
-use crate::icons::Icon;
+use crate::icons;
 use crate::keys::{Input, Key, Mods, MouseButton};
 use crate::theme::{self, RADIUS, kit, space};
 
@@ -197,18 +197,16 @@ pub(super) fn slug(action: Action) -> String {
 /// what to do next, and the button turns into Cancel.
 pub(super) fn bindings_page(app: &App, dialog: &SettingsDialog, ui: &mut Ui) -> El {
     let other = Action::ALL.iter().copied().filter(|action| !VOICE.contains(action));
-    let mut page = col().w_full();
-    let mut group = "";
+    let mut groups: Vec<(&str, Vec<El>)> = Vec::new();
     for action in VOICE.into_iter().chain(other) {
-        let next = if VOICE.contains(&action) { "Voice" } else { action.group() };
-        if next != group {
-            let first = group.is_empty();
-            group = next;
-            page = page.child(section(group).mt(if first { 0.0 } else { space::LG }).mb(space::XS));
+        let name = if VOICE.contains(&action) { "Voice" } else { action.group() };
+        let row = binding_row(app, dialog, action, ui);
+        match groups.last_mut() {
+            Some((last, rows)) if *last == name => rows.push(row),
+            _ => groups.push((name, vec![row])),
         }
-        page = page.child(binding_row(app, dialog, action, ui));
     }
-    page
+    page(groups.into_iter().map(|(name, rows)| named(name, group(rows))))
 }
 
 fn binding_row(app: &App, dialog: &SettingsDialog, action: Action, ui: &mut Ui) -> El {
@@ -239,7 +237,7 @@ fn binding_row(app: &App, dialog: &SettingsDialog, action: Action, ui: &mut Ui) 
     let toggle_key = menu_key.clone();
     let options = Menu::new(menu_key.clone())
         .label("Shortcut options")
-        .trigger(widgets::icon_button(Icon::Dots, "Shortcut options").disabled(!idle).build(kit()))
+        .trigger(widgets::icon_button(&icons::DOTS, "Shortcut options").disabled(!idle).build(kit()))
         .open(open)
         .placement(rune_kit::Placement::BottomEnd)
         .on_toggle(move |app: &mut App| match app.menu(&toggle_key) {
@@ -248,7 +246,7 @@ fn binding_row(app: &App, dialog: &SettingsDialog, action: Action, ui: &mut Ui) 
         })
         .on_close(|app: &mut App| app.close_menu())
         .item(
-            widgets::menu_item("Clear shortcut", Icon::Cross, false)
+            widgets::menu_item("Clear shortcut", &icons::CLOSE, false)
                 .key(format!("{menu_key}-clear"))
                 .aria_disabled(binding.is_none())
                 .on_select(move |app: &mut App| {
@@ -256,7 +254,7 @@ fn binding_row(app: &App, dialog: &SettingsDialog, action: Action, ui: &mut Ui) 
                 }),
         )
         .item(
-            widgets::menu_item("Restore default", Icon::Update, false)
+            widgets::menu_item("Restore default", &icons::UPDATE, false)
                 .key(format!("{menu_key}-reset"))
                 .aria_disabled(s.bindings.is_default(action, s.audio.ptt_key))
                 .on_select(move |app: &mut App| {
@@ -273,7 +271,7 @@ fn binding_row(app: &App, dialog: &SettingsDialog, action: Action, ui: &mut Ui) 
 
     let line = row()
         .w_full()
-        .min_h(theme::CONTROL_H + space::XS)
+        .min_h(theme::CONTROL_H)
         .gap(space::MD)
         .items_center()
         .child(text(action.label()).font(theme::text().body).color(c.text_base).grow(1.0).min_w(0.0))
@@ -315,11 +313,7 @@ fn binding_row(app: &App, dialog: &SettingsDialog, action: Action, ui: &mut Ui) 
     if let Some(failed) = failed {
         block = block.child(hint(failed).color(theme::red()).w_full().pb(space::XS));
     }
-    block.px(space::SM).mx(-space::SM).radius(RADIUS).fill(if recording.is_some() {
-        theme::accent_wash()
-    } else {
-        c.layer_03.alpha(0.0)
-    })
+    block.fill(if recording.is_some() { theme::accent_wash() } else { theme::accent_wash().alpha(0.0) })
 }
 
 /// Whether a voice shortcut also works while another app has focus
@@ -331,7 +325,7 @@ fn background_toggle(app: &App, action: Action, idle: bool) -> El {
     let (fill, ink) = match (on, failed) {
         (true, true) => (theme::red().alpha(0.14), theme::red()),
         (true, false) => (theme::accent_wash(), c.text_accent),
-        (false, _) => (c.layer_03.alpha(0.0), c.text_muted),
+        (false, _) => (c.hover.alpha(0.0), c.icon_muted),
     };
     let tip = if on { "Use this shortcut only in T7" } else { "Use this shortcut when T7 is in the background" };
     let mut toggle = el()
@@ -345,14 +339,14 @@ fn background_toggle(app: &App, action: Action, idle: bool) -> El {
         .label("Works in background")
         .checked(on)
         .help(tip)
-        .child(widgets::icon(Icon::Globe, 18.0, ink));
+        .child(widgets::icon(&icons::GLOBE, 18.0, ink));
     if idle {
-        toggle = toggle.focusable(true).cursor(Cursor::Pointer).hover(c.layer_02).on_press(move |app: &mut App| {
+        toggle = toggle.focusable(true).cursor(Cursor::Pointer).hover(c.hover).on_press(move |app: &mut App| {
             let on = app.settings.background.get(action);
             app.settings.background.set(action, !on);
         });
     } else {
-        toggle = toggle.opacity(0.45);
+        toggle = toggle.layer_opacity(0.45);
     }
     toggle
 }

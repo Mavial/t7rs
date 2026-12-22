@@ -1,15 +1,15 @@
 //! The components every surface shares, built on rune-kit with T7's kit.
 //! Reach for these before building a look of your own, so the window reads
-//! as one app: text in T7's sizes, T7's icons on kit buttons, one dialog
-//! shell, one avatar, one status dot.
+//! as one app: text in T7's sizes, T7's icons on kit buttons, settings in
+//! groups on cards, one dialog shell, one avatar, one status dot.
 
-use rune::{Color, El, TextEdit, col, el, row, text};
+use rune::{Color, El, Live, TextEdit, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Dialog, IconButton, IconButtonVariant, MenuItem, Switch};
 
 use super::App;
 use super::root::{DialogKind, Ui};
 use crate::icons::{self, Icon};
-use crate::theme::{self, CONTROL_H, RADIUS, kit, space};
+use crate::theme::{self, CARD_RADIUS, CONTROL_H, RADIUS, kit, space};
 
 /// Body text in the main ink.
 pub(super) fn label(s: impl Into<String>) -> El {
@@ -21,9 +21,9 @@ pub(super) fn muted(s: impl Into<String>) -> El {
     text(s.into()).font(theme::text().body).color(kit().c.text_muted)
 }
 
-/// A faint explanatory line under a control. It wraps.
+/// An explanatory line under a control. It wraps.
 pub(super) fn hint(s: impl Into<String>) -> El {
-    text(s.into()).font(theme::text().small).color(kit().c.text_faint).wrap()
+    text(s.into()).font(theme::text().small).color(kit().c.text_muted).wrap()
 }
 
 /// A dialog title or the pane header.
@@ -37,9 +37,36 @@ pub(super) fn moves_window(el: El, ui: &Ui) -> El {
     if ui.cx.titlebar_inset() > 0.0 { el.window_drag() } else { el }
 }
 
-/// Starts a group of settings or menu entries: a small caps label.
+/// The name over a group of settings or menu entries.
 pub(super) fn section(title: &str) -> El {
-    text(title.to_uppercase()).font(theme::text().small.lh(14.0)).color(kit().c.text_faint).mt(space::LG)
+    text(title.to_owned()).font(theme::text().label).color(kit().c.text_muted).mt(space::LG)
+}
+
+/// A card for what belongs together in a dialog, a layer up from it.
+pub(super) fn card() -> El {
+    col().w_full().radius(CARD_RADIUS).clip_rounded(CARD_RADIUS).fill(kit().c.layer_01)
+}
+
+/// Rows that belong together, on a card with a hairline between them. A row
+/// keeps its key and transition; its padding is the card's.
+pub(super) fn group(rows: impl IntoIterator<Item = El>) -> El {
+    let hairline = kit().c.border_muted;
+    card().children(rows.into_iter().enumerate().map(|(i, row)| {
+        let above = if i > 0 { 1.0 } else { 0.0 };
+        row.w_full().px(space::LG).py(space::SM).border_sides([above, 0.0, 0.0, 0.0], hairline)
+    }))
+}
+
+/// A setting in a [`group`]: its name, its control at the right, and a note
+/// under both saying what it does.
+pub(super) fn setting(name: &str, note: Option<&str>, control: El) -> El {
+    setting_in(kit().c.text_base, name, note, control)
+}
+
+fn setting_in(ink: Color, name: &str, note: Option<&str>, control: El) -> El {
+    let name = text(name.to_owned()).font(theme::text().body).color(ink).wrap().grow(1.0).shrink().min_w(0.0);
+    let line = row().w_full().min_h(CONTROL_H).gap(space::XL).items_center().child(name).child(control);
+    col().w_full().gap(space::XXS).child(line).children(note.map(|note| hint(note).w_full()))
 }
 
 /// `edit` with the caret in it. A dialog opens its first field this way:
@@ -62,13 +89,13 @@ pub(super) fn field(label: &str, field: El) -> El {
 }
 
 /// One of T7's icons, `size` points square.
-pub(super) fn icon(icon: Icon, size: f32, color: Color) -> El {
+pub(super) fn icon(icon: &'static Icon, size: f32, color: Color) -> El {
     icons::icon(icon, size, color)
 }
 
 /// A square ghost button showing a T7 icon. `label` names it for screen
 /// readers and shows as its tooltip. Add `.on_press(..)`, then `.build(kit())`.
-pub(super) fn icon_button(icon: Icon, label: &str) -> IconButton {
+pub(super) fn icon_button(icon: &'static Icon, label: &str) -> IconButton {
     IconButton::from_el_with(move |ink| icons::icon(icon, 16.0, ink))
         .variant(IconButtonVariant::Ghost)
         .label(label)
@@ -126,14 +153,111 @@ fn initial_style(size: f32) -> (rune::TextStyle, f32) {
     (style, f32::midpoint(size, capitals) - baseline)
 }
 
-/// An avatar with the green ring a talking person gets. The ring hugs the
-/// avatar with a hairline gap and fades in and out on the kit's spring.
-pub(super) fn talking_avatar(name: &str, size: f32, talking: bool) -> El {
-    const GAP: f32 = 1.0;
-    const RING: f32 = 1.5;
-    let ring = if talking { theme::green() } else { theme::green().alpha(0.0) };
-    let outer = size + 2.0 * (GAP + RING);
-    el().size(outer, outer).radius(outer / 2.0).border(RING, ring).center().child(avatar(name, size))
+/// The gap between an avatar and the ring a talking person gets, and the ring.
+const RING_GAP: f32 = 1.0;
+const RING: f32 = 1.5;
+
+/// How wide an avatar `size` points wide is with the ring around it.
+pub(super) const fn ring_size(size: f32) -> f32 {
+    size + 2.0 * (RING_GAP + RING)
+}
+
+/// How wide the loudest voice makes the halo, in ring widths. In the channel
+/// tree that is the height of a row, so two neighbours who talk at once never
+/// light up the same spot.
+pub(super) const HALO: f32 = 1.2;
+
+/// Someone's voice as their avatar shows it: a green ring while they talk,
+/// and a halo around it, wider and brighter the louder they are. The halo
+/// moves without a new view.
+pub(super) struct VoiceRing {
+    talking: bool,
+    /// How loud they are, 0 to 1, evened out.
+    loudness: f32,
+    /// The halo's size, of its widest.
+    size: Live<f32>,
+    light: Live<f32>,
+}
+
+impl VoiceRing {
+    /// The levels, in dBFS, where the halo starts to show and where it is widest.
+    const QUIET_DB: f32 = -45.0;
+    const LOUD_DB: f32 = -12.0;
+    /// How far the halo goes towards a new level each time it follows: it
+    /// rises with a syllable and falls slower, so it breathes instead of
+    /// flickering.
+    const RISE: f32 = 0.6;
+    const FALL: f32 = 0.25;
+    /// A smaller change can't be seen, so it isn't drawn.
+    const STEPS: f32 = 32.0;
+
+    /// Shows a voice at `level_db`, or silence. True when they started or
+    /// stopped talking, which takes a new view.
+    ///
+    /// Drawing is what a voice costs, so while they talk the halo moves only
+    /// when this is called. A spring would draw every frame of the display.
+    pub(super) fn follow(&mut self, level_db: Option<f32>) -> bool {
+        if let Some(db) = level_db {
+            let heard = ((db - Self::QUIET_DB) / (Self::LOUD_DB - Self::QUIET_DB)).clamp(0.0, 1.0);
+            self.loudness += (heard - self.loudness) * if heard > self.loudness { Self::RISE } else { Self::FALL };
+            let shown = (self.loudness * Self::STEPS).round() / Self::STEPS;
+            self.size.snap(Self::size_at(shown));
+            self.light.snap(shown);
+        } else {
+            self.loudness = 0.0;
+            self.size.set(Self::size_at(0.0));
+            self.light.set(0.0);
+        }
+        std::mem::replace(&mut self.talking, level_db.is_some()) != self.talking
+    }
+
+    pub(super) fn talking(&self) -> bool {
+        self.talking
+    }
+
+    /// The halo's size at a loudness. At 0 it hides behind the ring.
+    fn size_at(loudness: f32) -> f32 {
+        (1.0 + (HALO - 1.0) * loudness) / HALO
+    }
+
+    /// The halo behind a ring `ring` points wide. It goes on a spring, with
+    /// the ring, when they stop.
+    fn halo(&self, ring: f32) -> El {
+        let size = ring * HALO;
+        let out = (size - ring) / 2.0;
+        let leave = kit().motion.control;
+        el().key("halo")
+            .pin(Some(-out), Some(-out), None, None)
+            .size(size, size)
+            .radius(size / 2.0)
+            // Only a band, so the gap inside the ring stays clear. Its inner
+            // edge is under the ring.
+            .border(out + 0.5, theme::green().alpha(0.35))
+            // Not `live_scale`: Rune draws on for 100 ms after a change of
+            // scale, so a voice would keep it drawing all the time.
+            .live_w_frac(self.size.smooth(leave))
+            .live_h_frac(self.size.smooth(leave))
+            .live_opacity(self.light.smooth(leave))
+    }
+}
+
+impl Default for VoiceRing {
+    fn default() -> Self {
+        Self { talking: false, loudness: 0.0, size: Live::new(Self::size_at(0.0)), light: Live::new(0.0) }
+    }
+}
+
+/// An avatar with room for the ring and halo of someone's voice, once they
+/// have one. The ring hugs the avatar with a hairline gap and fades in and
+/// out on the kit's spring. Under Reduce Motion there is only the ring.
+pub(super) fn talking_avatar(name: &str, size: f32, voice: Option<&VoiceRing>, ui: &Ui) -> El {
+    let ink = if voice.is_some_and(VoiceRing::talking) { theme::green() } else { theme::green().alpha(0.0) };
+    let outer = ring_size(size);
+    // Keyed, so the ring still fades in when the first halo joins it.
+    let ring = el().key("ring").size(outer, outer).radius(outer / 2.0).border(RING, ink).center();
+    let ring = ring.child(avatar(name, size));
+    let halo = voice.filter(|_| !ui.cx.is_reduced_motion()).map(|voice| voice.halo(outer));
+    el().size(outer, outer).children(halo).child(ring)
 }
 
 /// A setting that's on or off: its label with the switch at the right, and
@@ -155,22 +279,16 @@ pub(super) fn switch_row(
         .on_toggle(toggle)
         .build(kit())
         .key(format!("{key}-switch"));
-    let line = row()
-        .w_full()
-        .min_h(CONTROL_H)
-        .gap(space::LG)
-        .items_center()
-        .child(text(label.to_owned()).font(theme::text().body).color(ink).wrap().grow(1.0).shrink().min_w(0.0))
-        .child(switch);
-    col().key(key).w_full().gap(space::XXS).child(line).children(note.map(|note| hint(note).w_full()))
+    setting_in(ink, label, note, switch).key(key)
 }
 
 /// LIVE in white on red by someone sharing their screen, or WATCHING in a
 /// red outline once you watch it. The one badge changes colour, so starting
 /// to watch reads as a change of state.
 pub(super) fn live_badge(watching: bool) -> El {
-    let red = theme::red();
-    let (label, fill, ink) = if watching { ("WATCHING", red.alpha(0.0), red) } else { ("LIVE", red, Color::WHITE) };
+    let [red, ..] = theme::danger_fills();
+    let (label, fill, ink) =
+        if watching { ("WATCHING", red.alpha(0.0), theme::red()) } else { ("LIVE", red, Color::WHITE) };
     el().h(14.0)
         .px(space::XS)
         .radius(3.0)
@@ -184,7 +302,7 @@ pub(super) fn live_badge(watching: bool) -> El {
 /// tall, which sits on the middle of the note's first line however many
 /// lines it runs to.
 pub(super) fn note(mark: Option<El>, mark_h: f32, s: impl Into<String>) -> El {
-    let style = theme::text().note;
+    let style = theme::text().body;
     row()
         .w_full()
         .gap(space::MD)
@@ -211,7 +329,7 @@ pub(super) fn dot(color: Color, size: f32) -> El {
 /// A row in a list you pick from: label on the left, a faint note on the right.
 pub(super) fn list_row(label_text: &str, note: &str, picked: bool) -> El {
     let c = &kit().c;
-    let fill = if picked { c.layer_03 } else { c.layer_03.alpha(0.0) };
+    let fill = if picked { c.pressed } else { c.hover.alpha(0.0) };
     row()
         .w_full()
         .h(CONTROL_H)
@@ -230,12 +348,13 @@ pub(super) fn list_row(label_text: &str, note: &str, picked: bool) -> El {
 }
 
 /// A menu entry with a T7 icon in front, red when it ends or removes something.
-pub(super) fn menu_item(label: &str, icon: Icon, danger: bool) -> MenuItem {
+pub(super) fn menu_item(label: &str, icon: &'static Icon, danger: bool) -> MenuItem {
     let ink = if danger { theme::red() } else { kit().c.icon_muted };
     MenuItem::new(label).lead(icons::icon(icon, 14.0, ink)).danger(danger)
 }
 
-/// T7's dialog shell: the kit's dialog sized to its content, with padding,
+/// T7's dialog shell: the kit's dialog sized to its content, which scrolls in
+/// a window too short for it, with padding,
 /// the title, and closing (Escape, the close button) wired to
 /// [`App::dismiss`]. Add `.description(..)`, `.child(..)` and
 /// `.footer(footer([..]))`, then `.build(kit(), ui.layer)`.
@@ -244,6 +363,7 @@ pub(super) fn dialog(kind: DialogKind, title: &str) -> Dialog {
         .open(true)
         .fit()
         .body_padded(true)
+        .body_scrollable(true)
         .width(kind.width())
         .on_close(move |app: &mut App| app.dismiss(kind))
 }

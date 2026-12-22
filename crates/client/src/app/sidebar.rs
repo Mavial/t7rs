@@ -4,7 +4,8 @@
 
 use std::time::Duration;
 
-use rune::{Color, Cursor, Drag, El, Phase, TextStyle, Tx, col, el, row, text};
+use rune::{Color, Cursor, El, Tx, col, el, row, text};
+use rune_kit::shell::PaneState;
 use rune_kit::{IconButton, IconButtonVariant, Menu, MenuItem, Placement, Skeleton, TextInput};
 use t7_proto::model::ServerView;
 use t7_proto::perms::{Perm, Scope};
@@ -16,33 +17,40 @@ use super::widgets;
 use super::{App, Conn, Lost, manages};
 use crate::bindings::{Action, Binding};
 use crate::icons::{self, Icon};
-use crate::theme::{self, HEADER_H, RADIUS, kit, space};
+use crate::theme::{self, FRAME, HEADER_H, RADIUS, kit, space};
 
-/// The sidebar's width until the person drags its edge, and how narrow they may make it.
-const DEFAULT_W: f32 = 280.0;
-const MIN_W: f32 = 220.0;
+/// The sidebar's width until the person drags its edge, with room for the ping
+/// beside a Mac's window buttons, and how far they may drag it.
+const DEFAULT_W: f32 = 292.0;
+const WIDTHS: (f32, f32) = (244.0, 400.0);
+/// The button that shows and hides the sidebar.
+pub(super) const TOGGLE_KEY: &str = "sidebar-toggle";
 /// The panel with you in it, at the bottom.
 const YOU_H: f32 = 56.0;
 /// The "you" area shows your avatar only when it has this much room.
 const WHO_WITH_AVATAR: f32 = 150.0;
 /// The header shows the ping in figures only with this much room, which the
 /// narrowest sidebar has unless a Mac's window buttons take some of it.
-const HEADER_WITH_PING: f32 = MIN_W - space::XL;
-/// The server's name in the header.
-const SERVER_NAME: TextStyle = TextStyle::new(14.5, 500.0).lh(19.0);
+const HEADER_WITH_PING: f32 = 200.0;
 
 const NO_VOICE: &str = "Voice packets aren't getting through. The server's UDP port (same number as the TCP \
                         port, 9988 by default) is probably blocked by a firewall.";
 
 /// What the sidebar keeps between frames.
-#[derive(Default)]
 pub(super) struct Sidebar {
-    /// The width the person dragged the sidebar's edge to.
-    width: Option<f32>,
+    /// Whether it shows, and how wide the person dragged it.
+    pub(super) pane: PaneState,
     /// The nickname as typed in your menu.
     nickname: rune::TextEdit,
     /// Which side menu of a person's menu is open.
     pub(super) submenu: Option<Submenu>,
+}
+
+impl Default for Sidebar {
+    fn default() -> Self {
+        let pane = PaneState::new(DEFAULT_W).range(WIDTHS.0, WIDTHS.1);
+        Self { pane, nickname: rune::TextEdit::default(), submenu: None }
+    }
 }
 
 /// The side menus of a person's menu in the channel tree.
@@ -235,8 +243,7 @@ fn address_in_menu(address: &str) -> Option<&str> {
 /// The sidebar: the server header, the channel tree or the saved servers, a
 /// banner when something needs you, and you.
 pub(super) fn sidebar(app: &App, ui: &mut Ui) -> El {
-    let k = kit();
-    let width = width(app, ui);
+    let width = app.sidebar.pane.width();
     let body = match app.conn {
         Conn::Disconnected => saved_servers(app, ui),
         Conn::Connecting(_) => skeleton(),
@@ -255,22 +262,27 @@ pub(super) fn sidebar(app: &App, ui: &mut Ui) -> El {
         .children(super::whats_new::banner(app, ui));
     col()
         .key("sidebar")
-        .w(width)
-        .h_full()
+        .w_full()
+        .grow(1.0)
         .min_h(0.0)
-        .fill(k.c.bg_base)
         .child(header(app, width, ui))
         .child(middle)
         .child(you(app, width, ui))
-        .child(resize_handle(width, ui))
 }
 
-/// How wide the sidebar is: as the person left it, or 280 points, a little
-/// more where the header needs it for the ping, kept within a third of the
-/// window.
-fn width(app: &App, ui: &Ui) -> f32 {
-    let default = DEFAULT_W.max(header_start(ui) + HEADER_WITH_PING);
-    app.sidebar.width.unwrap_or(default).clamp(MIN_W, max_width(ui))
+/// The button at the start of the pane's header that shows and hides the
+/// sidebar. With it hidden, the header leaves room for a Mac's window buttons.
+pub(super) fn show_button(app: &App, ui: &Ui) -> El {
+    let open = app.sidebar.pane.is_open();
+    let window_buttons = if open { 0.0 } else { ui.cx.titlebar_inset() };
+    let start = if window_buttons > 0.0 { window_buttons + space::MD - FRAME } else { space::LG };
+    let label = if open { "Hide the sidebar" } else { "Show the sidebar" };
+    let button = widgets::icon_button(&icons::SIDEBAR, label)
+        .help(app.settings.bindings.hint(Action::ToggleSidebar, label))
+        .on_press(|app: &mut App| app.sidebar.pane.toggle())
+        .build(kit())
+        .key(TOGGLE_KEY);
+    row().pl(start).motion(kit().motion.control).child(button)
 }
 
 /// Where the header's text starts: at the edge, or after the window's own
@@ -278,26 +290,6 @@ fn width(app: &App, ui: &Ui) -> f32 {
 fn header_start(ui: &Ui) -> f32 {
     let window_buttons = ui.cx.titlebar_inset();
     if window_buttons > 0.0 { window_buttons + space::LG } else { space::XL }
-}
-
-fn max_width(ui: &Ui) -> f32 {
-    (ui.cx.window_size().0 * 0.32).clamp(232.0, 480.0)
-}
-
-/// The sidebar's right edge, which drags it wider or narrower.
-fn resize_handle(width: f32, ui: &Ui) -> El {
-    let max = max_width(ui);
-    el().key("sidebar-edge")
-        .w(4.0)
-        .pin(None, Some(0.0), Some(-2.0), Some(0.0))
-        .cursor(Cursor::ResizeEw)
-        .hover_fill(kit().c.border_strong)
-        .on_drag(move |app: &mut App, drag: &mut Drag, _tx: &mut Tx| {
-            if drag.phase == Phase::Down {
-                drag.data = width;
-            }
-            app.sidebar.width = Some((drag.data + drag.dx).clamp(MIN_W, max));
-        })
 }
 
 /// The server's name, how the connection is doing, and the server menu.
@@ -325,7 +317,7 @@ fn header(app: &App, width: f32, ui: &mut Ui) -> El {
             .children((!label.is_empty()).then(|| text(label).font(theme::text().small).color(k.c.text_faint)))
             .help(tooltip)
     });
-    let name = text(app.server_name()).font(SERVER_NAME).color(k.c.text_base).truncate().grow(1.0).min_w(0.0);
+    let name = text(app.server_name()).font(theme::text().strong).color(k.c.text_base).truncate().grow(1.0).min_w(0.0);
     let header = row()
         .key("sidebar-header")
         .w_full()
@@ -345,7 +337,7 @@ fn server_button(app: &App, ui: &mut Ui) -> El {
     let k = kit();
     let Some(address) = app.address() else {
         let tip = app.settings.bindings.hint(Action::OpenConnect, "Connect to a server");
-        return widgets::icon_button(Icon::Plus, "Connect to a server")
+        return widgets::icon_button(&icons::PLUS, "Connect to a server")
             .help(tip)
             .side(widgets::TOGGLE)
             .on_press(|app: &mut App| app.open_connect_form())
@@ -353,7 +345,7 @@ fn server_button(app: &App, ui: &mut Ui) -> El {
             .key("server-connect");
     };
     let open = app.menu("server").is_some();
-    let button = widgets::icon_button(Icon::Dots, "Server menu")
+    let button = widgets::icon_button(&icons::DOTS, "Server menu")
         .side(widgets::TOGGLE)
         .expanded(open)
         .on_press(|app: &mut App| {
@@ -383,14 +375,14 @@ fn server_button(app: &App, ui: &mut Ui) -> El {
 }
 
 /// A server-menu entry that does `action`.
-fn server_item(key: &str, label: &str, icon: Icon, action: ServerAction) -> MenuItem {
+fn server_item(key: &str, label: &str, icon: &'static Icon, action: ServerAction) -> MenuItem {
     widgets::menu_item(label, icon, false)
         .key(key)
         .on_select_tx(move |app: &mut App, tx: &mut Tx| app.apply_server_action(action, tx))
 }
 
 fn copy_address(address: &str) -> MenuItem {
-    let copy = server_item("menu-server-copy", "Copy address", Icon::Copy, ServerAction::CopyAddress);
+    let copy = server_item("menu-server-copy", "Copy address", &icons::COPY, ServerAction::CopyAddress);
     match address_in_menu(address) {
         Some(address) => copy.shortcut(address),
         None => copy,
@@ -398,9 +390,9 @@ fn copy_address(address: &str) -> MenuItem {
 }
 
 fn lost_menu(menu: Menu, address: &str) -> Menu {
-    menu.item(server_item("menu-server-reconnect", "Reconnect", Icon::ArrowRight, ServerAction::Reconnect))
+    menu.item(server_item("menu-server-reconnect", "Reconnect", &icons::ARROW_RIGHT, ServerAction::Reconnect))
         .item(copy_address(address))
-        .item(server_item("menu-server-back", "Back to servers", Icon::Cross, ServerAction::BackToServers))
+        .item(server_item("menu-server-back", "Back to servers", &icons::CLOSE, ServerAction::BackToServers))
 }
 
 fn server_menu(mut menu: Menu, view: Option<&ServerView>, address: &str) -> Menu {
@@ -412,26 +404,26 @@ fn server_menu(mut menu: Menu, view: Option<&ServerView>, address: &str) -> Menu
         };
         if let Some(label) = create {
             menu = menu
-                .item(server_item("menu-server-create", label, Icon::Plus, ServerAction::CreateChannel))
+                .item(server_item("menu-server-create", label, &icons::PLUS, ServerAction::CreateChannel))
                 .separator();
         }
         if view.may(Perm::ManageRoles) || view.may(Perm::Ban) {
             let action = ServerAction::ServerSettings;
-            menu = menu.item(server_item("menu-server-settings", "Server settings…", Icon::Sliders, action));
+            menu = menu.item(server_item("menu-server-settings", "Server settings…", &icons::SLIDERS, action));
         }
         menu = if view.is_owner() {
             menu.item(
-                widgets::menu_item("You own this server", Icon::Key, false).key("menu-server-owner").disabled(true),
+                widgets::menu_item("You own this server", &icons::KEY, false).key("menu-server-owner").disabled(true),
             )
         } else {
             let action = ServerAction::ClaimOwnership;
-            menu.item(server_item("menu-server-claim", "Claim ownership…", Icon::Key, action))
+            menu.item(server_item("menu-server-claim", "Claim ownership…", &icons::KEY, action))
         };
         menu = menu.separator();
     }
     let leave = if view.is_some() { "Disconnect" } else { "Cancel" };
     menu.item(copy_address(address)).item(
-        widgets::menu_item(leave, Icon::Power, true)
+        widgets::menu_item(leave, &icons::POWER, true)
             .key("menu-server-disconnect")
             .on_select_tx(|app: &mut App, tx: &mut Tx| app.apply_server_action(ServerAction::Disconnect, tx)),
     )
@@ -452,7 +444,7 @@ fn saved_servers(app: &App, ui: &mut Ui) -> El {
         let address = r.address.clone();
         let open = app.menu(&row_key);
         let lit = open.is_some();
-        let fill = if lit { k.c.layer_02 } else { k.c.layer_02.alpha(0.0) };
+        let fill = if lit { k.c.pressed } else { k.c.hover.alpha(0.0) };
         let menu_key = row_key.clone();
         let el = row()
             .key(row_key)
@@ -464,7 +456,7 @@ fn saved_servers(app: &App, ui: &mut Ui) -> El {
             .items_center()
             .radius(RADIUS)
             .fill(fill)
-            .hover_fill(k.c.layer_02)
+            .hover_fill(k.c.hover)
             .cursor(Cursor::Pointer)
             .child(widgets::avatar(&r.server_name, 24.0))
             .child(
@@ -490,14 +482,14 @@ fn saved_servers(app: &App, ui: &mut Ui) -> El {
                 .min_width(180.0)
                 .at(at.x, at.y)
                 .on_close(|app: &mut App| app.close_menu())
-                .item(widgets::menu_item("Connect", Icon::ArrowRight, false).key("menu-saved-connect").on_select(
+                .item(widgets::menu_item("Connect", &icons::ARROW_RIGHT, false).key("menu-saved-connect").on_select(
                     move |app: &mut App| {
                         app.close_menu();
                         let nickname = app.settings.nickname.clone();
                         app.connect(address.clone(), nickname, String::new());
                     },
                 ))
-                .item(widgets::menu_item("Remove from list", Icon::Trash, true).key("menu-saved-remove").on_select(
+                .item(widgets::menu_item("Remove from list", &icons::TRASH, true).key("menu-saved-remove").on_select(
                     move |app: &mut App| {
                         app.close_menu();
                         if i < app.settings.recent.len() {
@@ -519,7 +511,7 @@ fn saved_servers(app: &App, ui: &mut Ui) -> El {
                 .h(28.0)
                 .pl(space::MD)
                 .items_center()
-                .child(text("SERVERS").font(theme::text().tiny).color(k.c.text_faint)),
+                .child(text("Servers").font(theme::text().label).color(k.c.text_muted)),
         )
         .child(
             col().key("saved-servers").w_full().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec::default()).children(rows),
@@ -553,7 +545,6 @@ fn skeleton() -> El {
 /// You at the bottom: your name and how you're doing, your menu, and the mic,
 /// sound and screen-share buttons.
 fn you(app: &App, width: f32, ui: &mut Ui) -> El {
-    let k = kit();
     let who_w = width - 14.0 - 3.0 * (widgets::TOGGLE + space::XXS);
     row()
         .key("you")
@@ -563,7 +554,6 @@ fn you(app: &App, width: f32, ui: &mut Ui) -> El {
         .pr(space::MD)
         .gap(space::XXS)
         .items_center()
-        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
         .child(who(app, who_w >= WHO_WITH_AVATAR, ui))
         .children(voice_buttons(app))
         // S7's button, in a toggle's slot so your name keeps the rest of the row.
@@ -582,8 +572,7 @@ fn who(app: &App, with_avatar: bool, ui: &mut Ui) -> El {
     let me = app.view.as_ref().and_then(ServerView::me);
     let nick = me.map_or(app.settings.nickname.as_str(), |c| &c.nickname);
     let (status, color) = app.status_line();
-    let talking = app.voice.shared.transmitting();
-    let fill = if open { k.c.layer_02 } else { k.c.layer_02.alpha(0.0) };
+    let fill = if open { k.c.pressed } else { k.c.hover.alpha(0.0) };
     let trigger = row()
         .key("your-menu")
         .grow(1.0)
@@ -597,9 +586,9 @@ fn who(app: &App, with_avatar: bool, ui: &mut Ui) -> El {
         .items_center()
         .radius(8.0)
         .fill(fill)
-        .hover_fill(k.c.layer_02)
+        .hover_fill(k.c.hover)
         .cursor(Cursor::Pointer)
-        .children(with_avatar.then(|| widgets::talking_avatar(nick, 32.0, talking)))
+        .children(with_avatar.then(|| widgets::talking_avatar(nick, 32.0, Some(&app.voice.mine), ui)))
         .child(
             col()
                 .grow(1.0)
@@ -611,12 +600,12 @@ fn who(app: &App, with_avatar: bool, ui: &mut Ui) -> El {
                         .items_center()
                         .child(
                             text(nick.to_owned())
-                                .font(TextStyle::new(13.0, 500.0).lh(17.0))
+                                .font(theme::text().strong.lh(17.0))
                                 .color(k.c.text_base)
                                 .truncate()
                                 .shrink(),
                         )
-                        .child(icons::icon(Icon::ChevronDown, 11.0, k.c.text_faint).rotate(if open {
+                        .child(icons::icon(&icons::CHEVRON_DOWN, 11.0, k.c.text_faint).rotate(if open {
                             std::f32::consts::PI
                         } else {
                             0.0
@@ -665,13 +654,13 @@ fn your_menu(app: &App, menu: Menu) -> Menu {
         .item(
             MenuItem::new("Away")
                 .key("menu-you-away")
-                .lead(icons::icon(Icon::Moon, 14.0, moon))
+                .lead(icons::icon(&icons::MOON, 14.0, moon))
                 .checked(away)
                 .shortcut(shortcut(Action::ToggleAway))
                 .on_select(|app: &mut App| app.apply_you_action(YouAction::Away)),
         )
         .item(
-            widgets::menu_item("Settings…", Icon::Sliders, false)
+            widgets::menu_item("Settings…", &icons::SLIDERS, false)
                 .key("menu-you-settings")
                 .shortcut(shortcut(Action::OpenSettings))
                 .on_select(|app: &mut App| app.apply_you_action(YouAction::Settings)),
@@ -687,16 +676,16 @@ fn voice_buttons(app: &App) -> [El; 2] {
                 .settings
                 .bindings
                 .hint(Action::ToggleMic, if s.muted { "Unmute microphone" } else { "Mute microphone" });
-            toggle("mic", s.muted, Icon::Mic, Icon::MicOff, &tip, |s| ClientStatus { muted: !s.muted, ..s })
+            toggle("mic", s.muted, &icons::MIC, &icons::MIC_OFF, &tip, |s| ClientStatus { muted: !s.muted, ..s })
         }
-        Speech::NotHere => held("You can't speak in this channel", Icon::MicOff),
+        Speech::NotHere => held("You can't speak in this channel", &icons::MIC_OFF),
         Speech::ServerMuted => {
-            held("A moderator muted you on the server. Only a moderator can unmute you.", Icon::MicLocked)
+            held("A moderator muted you on the server. Only a moderator can unmute you.", &icons::MIC_LOCKED)
         }
     };
     let tip =
         app.settings.bindings.hint(Action::ToggleSound, if s.deafened { "Turn sound on" } else { "Turn sound off" });
-    let sound = toggle("sound", s.deafened, Icon::Headphones, Icon::HeadphonesOff, &tip, |s| ClientStatus {
+    let sound = toggle("sound", s.deafened, &icons::HEADPHONES, &icons::HEADPHONES_OFF, &tip, |s| ClientStatus {
         deafened: !s.deafened,
         ..s
     });
@@ -707,8 +696,8 @@ fn voice_buttons(app: &App) -> [El; 2] {
 fn toggle(
     key: &str,
     off: bool,
-    on_icon: Icon,
-    off_icon: Icon,
+    on_icon: &'static Icon,
+    off_icon: &'static Icon,
     tip: &str,
     flip: impl Fn(ClientStatus) -> ClientStatus + 'static,
 ) -> El {
@@ -731,7 +720,7 @@ fn toggle(
 }
 
 /// The mic when you may not turn it on, with why.
-fn held(why: &str, icon: Icon) -> El {
+fn held(why: &str, icon: &'static Icon) -> El {
     widgets::icon_button(icon, why).side(widgets::TOGGLE).disabled(true).build(kit()).key("mic")
 }
 
@@ -810,15 +799,41 @@ mod tests {
 
     #[test]
     fn the_server_name_sits_beside_a_macs_window_buttons() {
-        for (size, ping) in [(harness::LARGE, true), (crate::shell::MIN_SIZE, false)] {
-            let rt = on_a_mac(harness::connected(), size);
+        for (width, ping) in [(DEFAULT_W, true), (WIDTHS.0, false)] {
+            let mut app = harness::connected();
+            app.sidebar.pane.set_width(width);
+            let rt = on_a_mac(app, harness::LARGE);
             let chrome = crate::shell::CHROME;
             let [_, y, _, h] = chrome.traffic_light_rects().expect("a Mac's window buttons")[2];
             let name = rect(&rt, "server-name");
-            assert!(name[0] >= chrome.titlebar_inset() + space::MD, "{size:?}: the name at {} is under them", name[0]);
-            assert!((y + h / 2.0 - (name[1] + name[3] / 2.0)).abs() <= 0.5, "{size:?}: they are level with the name");
-            assert!(name[2] >= 84.0, "{size:?}: \"Friday Night\" wants 84 points and has {}", name[2]);
-            assert_eq!(harness::shows(&rt, "23 ms"), ping, "{size:?}: the ping gives way to the name");
+            assert!(name[0] >= chrome.titlebar_inset() + space::MD, "{width}: the name at {} is under them", name[0]);
+            assert!((y + h / 2.0 - (name[1] + name[3] / 2.0)).abs() <= 0.5, "{width}: they are level with the name");
+            assert!(name[2] >= 84.0, "{width}: \"Friday Night\" wants 84 points and has {}", name[2]);
+            assert_eq!(harness::shows(&rt, "23 ms"), ping, "{width}: the ping gives way to the name");
+        }
+    }
+
+    #[test]
+    fn the_sidebar_hides_and_comes_back_by_its_button_or_the_shortcut() {
+        let mut rt = on_a_mac(harness::connected(), harness::LARGE);
+        let pane = rect(&rt, "main-pane");
+        let by_button = |rt: &mut Runtime<App>| harness::click(rt, TOGGLE_KEY);
+        let by_shortcut = |rt: &mut Runtime<App>| {
+            let command = if cfg!(target_os = "macos") { rune::Mods::CMD } else { rune::Mods::CTRL };
+            harness::press(rt, rune::Key::Text("b".into()), rune::Mods { shift: true, ..command });
+        };
+        for toggle in [&by_button as &dyn Fn(&mut Runtime<App>), &by_shortcut] {
+            toggle(&mut rt);
+            harness::settle(&mut rt);
+            assert!(!harness::shows(&rt, "Friday Night"), "the sidebar is away");
+            assert_eq!(rect(&rt, "main-pane")[0], FRAME, "the pane has the whole window");
+            let [_, _, buttons_end, _] = crate::shell::CHROME.traffic_light_rects().expect("a Mac's window buttons")[2];
+            let shows_it = rect(&rt, TOGGLE_KEY)[0];
+            assert!(shows_it > buttons_end, "the button at {shows_it} is under the window's own");
+            toggle(&mut rt);
+            harness::settle(&mut rt);
+            assert!(harness::shows(&rt, "Friday Night"));
+            assert_eq!(rect(&rt, "main-pane"), pane);
         }
     }
 }

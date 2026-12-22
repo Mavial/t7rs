@@ -1,15 +1,16 @@
-//! The window's layout: the sidebar, the main pane and the dialogs over them,
-//! and which dialog is on top. Each surface draws itself in its own module;
+//! The window's layout: the sidebar, the main pane beside it on its card, the
+//! dialogs over them, and which dialog is on top. Each surface draws itself in its own module;
 //! this file only decides where each one goes and in what order.
 
-use rune::{Cx, El, PointerButton, PointerPress, col, row};
+use rune::{Cx, El, PointerButton, PointerPress, col, el, row};
+use rune_kit::shell::{SidebarPeek, SplitView};
 
 use super::{
     App, channel_dialog, chat, connect, files, moderation, outdated, posts, server_settings, shelf, sidebar, voice,
     whats_new, widgets,
 };
 use crate::bindings::Action;
-use crate::theme::kit;
+use crate::theme::{self, kit};
 
 /// What a surface draws with. Panes return an `El`; overlays (dialogs, menus,
 /// popovers) build into `layer`, as rune-kit's `.build(kit(), ui.layer)` does.
@@ -22,30 +23,42 @@ pub(super) struct Ui<'a> {
 pub(crate) fn view(app: &App, cx: &mut Cx<App>) -> El {
     let mut layer = Vec::new();
     let mut ui = Ui { cx, layer: &mut layer };
-    let body = row()
+    let sidebar = sidebar::sidebar(app, &mut ui);
+    // The headers are T7's own, so the split needs no title bar or toggle.
+    let split = SplitView::new(main_pane(app, &mut ui))
+        .sidebar(&app.sidebar.pane, |app: &mut App| &mut app.sidebar.pane, sidebar)
+        .titlebar(false)
+        .hide_sidebar_toggle()
+        .sidebar_toggle_key(sidebar::TOGGLE_KEY)
+        .sidebar_peek(SidebarPeek::new())
+        .frame_inset(theme::FRAME)
+        .reduced_motion(ui.cx.is_reduced_motion())
+        .no_background()
+        .build(kit());
+    let body = col()
         .w_full()
         .h_full()
-        .fill(kit().c.page)
-        .child(sidebar::sidebar(app, &mut ui))
-        .child(main_pane(app, &mut ui))
+        .fill(kit().c.bg_deep)
+        .child(widgets::moves_window(el().w_full().h(theme::FRAME), &ui))
+        .child(split.grow(1.0).shrink().min_h(0.0))
         .on_button(|app: &mut App, button: PointerButton, _| app.mouse_button(button));
     dialogs(app, &mut ui);
     rune_kit::root(body, layer)
 }
 
+/// What the card beside the sidebar holds: a header over the start screen,
+/// the chat or the library.
 fn main_pane(app: &App, ui: &mut Ui) -> El {
-    let pane = col().key("main-pane").grow(1.0).min_w(0.0).h_full().min_h(0.0);
-    if app.shown_view().is_none() {
+    let pane = col().w_full().min_h(0.0);
+    let on_server = app.shown_view().is_some();
+    let header = row().w_full().h(theme::HEADER_H).items_center().child(sidebar::show_button(app, ui));
+    let header =
+        if on_server { header.child(chat::pane_header(app, ui)).child(files::header_tools(app, ui)) } else { header };
+    let pane = pane.child(widgets::moves_window(header, ui));
+    if !on_server {
         return pane.child(connect::start_screen(app, ui));
     }
-    // One hairline under the tabs and the file tools beside them.
-    let header = row()
-        .w_full()
-        .items_center()
-        .border_sides([0.0, 0.0, 1.0, 0.0], kit().c.border_base)
-        .child(chat::pane_header(app, ui))
-        .child(files::header_tools(app, ui));
-    let pane = pane.child(widgets::moves_window(header, ui)).child(files::transfers(app, ui));
+    let pane = pane.child(files::transfers(app, ui));
     if let Some(library) = files::library(app, ui) {
         return pane.child(library);
     }
@@ -57,7 +70,7 @@ fn main_pane(app: &App, ui: &mut Ui) -> El {
 }
 
 /// The dialogs, bottom to top. The incoming-poke cards sit between the
-/// server settings and the channel dialog, as they always have.
+/// server settings and the channel dialog.
 fn dialogs(app: &App, ui: &mut Ui) {
     for kind in DialogKind::ALL {
         if app.is_open(kind) {
@@ -129,14 +142,13 @@ impl DialogKind {
         }
     }
 
-    /// The width the old dialog had, margins included. A surface may set its own.
+    /// Its width, margins included. A surface may set its own.
     pub(super) fn width(self) -> f32 {
         match self {
             Self::Connect => 420.0,
-            Self::Settings => 680.0,
             Self::Poke => 440.0,
             Self::Moderation | Self::Channel => 480.0,
-            Self::ServerSettings => 760.0,
+            Self::Settings | Self::ServerSettings => 760.0,
             Self::FileDetail | Self::DeletePost | Self::Outdated => 460.0,
             Self::CertChange | Self::WhatsNew => 520.0,
         }

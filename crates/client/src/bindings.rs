@@ -71,6 +71,7 @@ actions! {
     ToggleMic, "Toggle microphone mute", Main, Some(new_chord(Mods::COMMAND_SHIFT, Key::M));
     ToggleSound, "Toggle incoming voice", Main, Some(new_chord(Mods::COMMAND_SHIFT, Key::D));
     ToggleAway, "Toggle away", Main, Some(new_chord(Mods::COMMAND_SHIFT, Key::A));
+    ToggleSidebar, "Show or hide the sidebar", Main, Some(new_chord(Mods::COMMAND_SHIFT, Key::B));
     OpenSettings, "Open Settings", Main, Some(new_chord(Mods::COMMAND, Key::Comma));
     HoldToTalk, "Hold to talk", Hold, None;
     SendChat, "Send message", Chat, ENTER;

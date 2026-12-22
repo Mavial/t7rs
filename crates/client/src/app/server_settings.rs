@@ -266,7 +266,8 @@ pub(super) fn server_settings_dialog(app: &App, ui: &mut Ui) {
                 }
             })
             .build(kit());
-        dialog = dialog.header_action(picker);
+        // The header is as tall as its title, and the tabs sit level with it.
+        dialog = dialog.header_action(picker.my(-space::XS));
     }
     dialog.build(kit(), ui.layer);
 }
@@ -288,6 +289,8 @@ fn roles_tab(app: &App, view: &ServerView, roles: &Roles, s: &ServerSettings) ->
     let details = col()
         .w_full()
         .gap(space::MD)
+        // Room for a field's outline, which the scrolling area would cut off.
+        .pl(space::XS)
         .pr(space::LG)
         .pb(space::LG)
         .children(role_details(view, roles, mine, s, picked))
@@ -298,6 +301,7 @@ fn roles_tab(app: &App, view: &ServerView, roles: &Roles, s: &ServerSettings) ->
             .grow(1.0)
             .min_w(0.0)
             .h_full()
+            .ml(-space::XS)
             .child(details)
             .scroll(ScrollSpec { stick_bottom: false })
             .key("role-details"),
@@ -317,7 +321,7 @@ fn role_list(app: &App, roles: &Roles, mine: Rank, s: &ServerSettings, picked: P
         let id = role.id;
         let row = widgets::list_row(&role.name, &count, picked == Pick::Role(id));
         // The row being dragged stays behind, dimmed, while its ghost follows the pointer.
-        let row = if s.dragging == Some(id) { row.opacity(0.4) } else { row };
+        let row = if s.dragging == Some(id) { row.layer_opacity(0.4) } else { row };
         let row = pickable(row, Pick::Role(id), format!("role-{}", id.0));
         if !below(id) {
             return row;
@@ -489,8 +493,9 @@ fn role_details(view: &ServerView, roles: &Roles, mine: Rank, s: &ServerSettings
 fn members(view: &ServerView, roles: &Roles, mine: Rank, id: RoleId, editable: bool) -> El {
     let c = &kit().c;
     let holders: Vec<_> = roles.members.iter().filter(|(_, m)| m.roles.contains(&id)).collect();
-    let empty =
-        holders.is_empty().then(|| widgets::hint("Nobody yet. Right-click someone in the channel tree, then Roles."));
+    if holders.is_empty() {
+        return widgets::hint("Nobody yet. Right-click someone in the channel tree, then Roles.");
+    }
     let rows = holders.into_iter().map(|(identity, member)| {
         let online = view.clients.values().any(|c| c.identity == *identity);
         let identity = *identity;
@@ -504,8 +509,6 @@ fn members(view: &ServerView, roles: &Roles, mine: Rank, id: RoleId, editable: b
             .build(kit());
         // Someone losing the role folds out of the list once the server agrees.
         row()
-            .w_full()
-            .min_h(32.0)
             .gap(space::MD)
             .items_center()
             .child(widgets::avatar(&member.nickname, 20.0))
@@ -516,7 +519,7 @@ fn members(view: &ServerView, roles: &Roles, mine: Rank, id: RoleId, editable: b
             .key(format!("member-{identity}"))
             .transition(Transition::opacity().combined(Transition::offset(0.0, -4.0)))
     });
-    col().w_full().gap(space::XXS).children(empty).children(rows)
+    widgets::group(rows)
 }
 
 /// A switch per permission, in two columns.
@@ -539,7 +542,8 @@ fn perm_switches(id: RoleId, perms: Perms, enabled: bool) -> El {
     let column =
         |list: &[Perm]| col().grow(1.0).min_w(0.0).gap(space::XXS).children(list.iter().map(|&perm| switch(perm)));
     let (left, right) = Perm::ALL.split_at(per_column);
-    row().w_full().gap(space::XXL).items_start().child(column(left)).child(column(right))
+    let columns = row().w_full().px(space::LG).py(space::SM).gap(space::XXL).items_start();
+    widgets::card().child(columns.child(column(left)).child(column(right)))
 }
 
 /// The ban list, each ban with what it's for and a way to lift it.
@@ -549,14 +553,13 @@ fn bans_tab(bans: Option<&[BanInfo]>) -> El {
         None => Spinner::new().size(18.0).build(kit()),
         Some([]) => text("Nobody is banned.").font(theme::text().body).color(c.text_muted),
         Some(list) => {
-            let rows = list.iter().enumerate().map(|(i, ban)| ban_row(ban, i > 0));
-            let list = col().w_full().radius(8.0).border(1.0, c.border_base).children(rows);
+            let list = widgets::group(list.iter().map(ban_row));
             col().w_full().h_full().child(list).scroll(ScrollSpec { stick_bottom: false })
         }
     }
 }
 
-fn ban_row(ban: &BanInfo, divided: bool) -> El {
+fn ban_row(ban: &BanInfo) -> El {
     let c = &kit().c;
     let local = |secs: u64, format: &str| {
         chrono::DateTime::from_timestamp(secs.cast_signed(), 0)
@@ -569,14 +572,13 @@ fn ban_row(ban: &BanInfo, divided: bool) -> El {
     if ban.ip.is_some() {
         length.push_str(" · IP too");
     }
-    let small = rune::TextStyle { size: 11.5, ..theme::text().small };
     let first = format!("{}  · {length}", ban.nickname);
     let split = ban.nickname.len();
     let first = rich(
         first.clone(),
         vec![
-            Span::new(0, split).color(c.text_base).size(13.5),
-            Span::new(split, first.len()).color(c.text_faint).size(small.size),
+            Span::new(0, split).color(c.text_base),
+            Span::new(split, first.len()).color(c.text_faint).size(theme::text().small.size),
         ],
     )
     .font(theme::text().body);
@@ -589,7 +591,7 @@ fn ban_row(ban: &BanInfo, divided: bool) -> El {
         second.clone(),
         vec![Span::new(0, reason.len()).color(reason_ink), Span::new(reason.len(), second.len()).color(c.text_muted)],
     )
-    .font(rune::TextStyle { size: 12.0, ..theme::text().small })
+    .font(theme::text().small)
     .wrap();
     let id = ban.id;
     let unban = widgets::secondary("Unban")
@@ -606,12 +608,8 @@ fn ban_row(ban: &BanInfo, divided: bool) -> El {
         .help(format!("Identity {}", ban.identity));
     // A lifted ban slides out of the list once the server sends the new one.
     row()
-        .w_full()
-        .px(space::LG)
-        .py(10.0)
         .gap(space::LG)
         .items_center()
-        .border_sides([if divided { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0], c.border_base)
         .child(widgets::avatar(&ban.nickname, 28.0))
         .child(who)
         .child(unban)

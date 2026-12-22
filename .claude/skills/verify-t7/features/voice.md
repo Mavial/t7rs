@@ -34,7 +34,7 @@ Preconditions: a new run from `t up vera bruno`, both in Lobby, muted and with t
   t wait vera "text=In Lobby" --in your-menu
   t snap bruno vera-unmuted
   ```
-- **Hear someone.** ToneBot talks for 8 seconds. vera, who has the sound on, sees a green ring around its avatar.
+- **Hear someone.** ToneBot talks for 8 seconds. vera, who has the sound on, sees a green ring around its avatar, and a halo that swells with each note.
   ```sh
   t voicebot tone 8
   t wait vera text=ToneBot --in channel-tree

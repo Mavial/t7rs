@@ -33,6 +33,8 @@ const MAX_BACKLOG: usize = FRAME_SAMPLES * 12;
 /// Gaps up to this many frames are concealed; longer ones start a new talk spurt.
 const MAX_CONCEAL: u32 = 4;
 const SPEAKING_FOR: Duration = Duration::from_millis(250);
+/// The level of no sound at all, in dBFS.
+const SILENT_DB: f32 = -100.0;
 /// Speaker audio kept for the echo canceller if capture falls behind (0.5 s).
 const ECHO_REFERENCE_MAX: usize = SAMPLE_RATE as usize / 2;
 /// Frames sent ahead of a voice-activation onset, so first syllables aren't clipped.
@@ -115,7 +117,7 @@ impl Shared {
         let s = Arc::new(Self {
             settings: Mutex::new(AudioSettings::default()),
             output_volume: AtomicU32::new(1.0f32.to_bits()),
-            level_db: AtomicU32::new((-100.0f32).to_bits()),
+            level_db: AtomicU32::new(SILENT_DB.to_bits()),
             transmitting: AtomicBool::new(false),
             muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
@@ -192,6 +194,8 @@ struct Speaker {
     primed: bool,
     next_seq: Option<u32>,
     last_heard: Instant,
+    /// How loud their last frame was, in dBFS.
+    level_db: f32,
 }
 
 /// Received voice, per speaker, waiting to be mixed into the output.
@@ -224,6 +228,7 @@ impl Playback {
                     primed: false,
                     next_seq: None,
                     last_heard: now.checked_sub(SPEAKING_FOR * 4).unwrap(),
+                    level_db: SILENT_DB,
                 })
             }
         };
@@ -252,7 +257,10 @@ impl Playback {
             }
         }
         match speaker.decoder.decode(payload, FRAME_SAMPLES, &mut pcm) {
-            Ok(n) => speaker.queue.extend(&pcm[..n]),
+            Ok(n) => {
+                speaker.queue.extend(&pcm[..n]);
+                speaker.level_db = level_db(&pcm[..n]);
+            }
             Err(_) => return, // garbage; ignore
         }
         speaker.next_seq = Some(seq.wrapping_add(1));
@@ -296,11 +304,13 @@ impl Playback {
         self.effects.lock().unwrap().mix(out);
     }
 
-    /// Clients heard in the last moment.
-    pub fn speaking(&self) -> Vec<ClientId> {
+    /// Clients heard in the last moment, each with how loud they are in dBFS,
+    /// as they sent it: the listener's volumes don't count.
+    pub fn speaking(&self) -> HashMap<ClientId, f32> {
         let now = Instant::now();
         let speakers = self.speakers.lock().unwrap();
-        speakers.iter().filter(|(_, s)| now.duration_since(s.last_heard) < SPEAKING_FOR).map(|(&id, _)| id).collect()
+        let heard = speakers.iter().filter(|(_, s)| now.duration_since(s.last_heard) < SPEAKING_FOR);
+        heard.map(|(&id, s)| (id, s.level_db)).collect()
     }
 
     pub fn clear(&self) {
@@ -504,8 +514,7 @@ fn capture_worker(rx: mpsc::Receiver<Vec<f32>>, rate: u32, shared: &Shared, sink
                 (cleanup_time, cleanup_frames) = (Duration::ZERO, 0);
             }
 
-            let energy: f32 = frame.iter().map(|v| v * v).sum();
-            let level = 10.0 * (energy / FRAME_SAMPLES as f32).max(1e-10).log10();
+            let level = level_db(&frame);
             shared.level_db.store(level.to_bits(), Ordering::Relaxed);
 
             let wants = match mode {
@@ -545,6 +554,12 @@ fn capture_worker(rx: mpsc::Receiver<Vec<f32>>, rate: u32, shared: &Shared, sink
     }
     shared.transmitting.store(false, Ordering::Relaxed);
     repaint();
+}
+
+/// How loud a stretch of sound is, in dBFS.
+fn level_db(pcm: &[f32]) -> f32 {
+    let energy: f32 = pcm.iter().map(|v| v * v).sum();
+    (10.0 * (energy / pcm.len() as f32).log10()).max(SILENT_DB)
 }
 
 /// Hands the canceller everything the speakers played since the last call.
@@ -920,12 +935,14 @@ mod tests {
                 assert!(packet.0 >= 2 || out.iter().all(|&v| v == 0.0), "played before enough had come");
                 heard.extend(out);
             }
-            assert_eq!(speakers.speaking(), [7]);
+            let said = speakers.speaking();
             let heard = &heard[SAMPLE_RATE as usize / 2..];
             let (hz, level) = (pitch(heard), db(heard));
             assert!((hz - 440.0).abs() < if clean { 2.0 } else { 25.0 }, "{hz} Hz from {rate} Hz, seed {seed}");
             let meant = db(&tone(440.0, 0.4, SAMPLE_RATE, SAMPLE_RATE as usize));
             assert!((level - meant).abs() < if clean { 1.0 } else { 3.0 }, "{level} dB for {meant}, seed {seed}");
+            assert_eq!(said.keys().collect::<Vec<_>>(), [&7]);
+            assert!((said[&7] - meant).abs() < 3.0, "shown at {} dB for {meant}, seed {seed}", said[&7]);
         }
     }
 

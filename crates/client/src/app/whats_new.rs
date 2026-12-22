@@ -4,7 +4,7 @@
 use std::sync::LazyLock;
 
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
-use rune::{Color, Cursor, El, ScrollSpec, TextStyle, Transition, col, rich, row, rule, text};
+use rune::{Color, Cursor, El, ScrollSpec, Transition, col, rich, row, rule, text};
 use rune_kit::ControlSize;
 use t7_proto::changelog::{self, Entry};
 use t7_proto::update::parse_version;
@@ -13,8 +13,8 @@ use super::App;
 use super::root::{DialogKind, Ui};
 use super::sidebar::Banner;
 use super::widgets;
-use crate::icons::Icon;
-use crate::theme::{self, kit, space};
+use crate::icons;
+use crate::theme::{self, CARD_RADIUS, kit, space};
 
 /// Built into T7, so no server or `latest.json` can change them.
 static CHANGELOG: LazyLock<Vec<Entry<'static>>> = LazyLock::new(|| {
@@ -201,10 +201,6 @@ impl App {
 // ---------------------------------------------------------------------------
 // The notes
 
-/// Every row of an item is this tall, whatever fonts it mixes, so rows are evenly spaced.
-const LINE_H: f32 = 20.0;
-const TEXT_SIZE: f32 = 13.5;
-const CODE_SIZE: f32 = 12.0;
 const BULLET_D: f32 = 4.0;
 /// Kept clear on the right for the scroll bar.
 const BAR_GUTTER: f32 = 10.0;
@@ -249,8 +245,8 @@ fn note(note: &Note, first: bool) -> El {
         .h(PILL_H.max(20.0))
         .gap(space::MD)
         .items_center()
-        .child(text(note.version.clone()).font(TextStyle::new(15.0, 600.0).lh(20.0)).color(c.text_base))
-        .children(note.date.clone().map(|date| text(date).font(TextStyle::new(12.0, 400.0)).color(c.text_faint)))
+        .child(text(note.version.clone()).font(theme::text().heading).color(c.text_base))
+        .children(note.date.clone().map(|date| text(date).font(theme::text().small).color(c.text_faint)))
         .children(note.new.then(new_pill));
     col()
         .w_full()
@@ -267,11 +263,10 @@ fn new_pill() -> El {
         .radius(PILL_H / 2.0)
         .fill(theme::accent_wash())
         .items_center()
-        .child(text("New").font(TextStyle::new(11.0, 500.0)).color(kit().c.text_accent))
+        .child(text("New").font(theme::text().tiny).color(kit().c.text_accent))
 }
 
-/// A `### ` heading's items, under the heading in small capitals as the
-/// sidebar's group labels are.
+/// A `### ` heading's items, under the heading.
 fn section(section: &Section) -> El {
     let label = (!section.title.is_empty()).then(|| widgets::section(&section.title).mt(14.0).mb(6.0));
     col()
@@ -301,7 +296,8 @@ fn item(spans: &[Span]) -> El {
                 content.push('\u{a0}');
                 let start = content.len();
                 content.push_str(t);
-                let chip = rune::Span::new(start, content.len()).mono().size(CODE_SIZE).color(c.text_base);
+                let chip =
+                    rune::Span::new(start, content.len()).mono().size(theme::text().mono.size).color(c.text_base);
                 styled.push(chip.bg(c.layer_03, 3.0));
                 content.push('\u{a0}');
             }
@@ -311,15 +307,8 @@ fn item(spans: &[Span]) -> El {
         .w_full()
         .gap(space::MD + space::XS)
         .items_start()
-        .child(widgets::dot(c.text_faint, BULLET_D).mt((LINE_H - BULLET_D) / 2.0))
-        .child(
-            rich(content, styled)
-                .font(TextStyle::new(TEXT_SIZE, 400.0).lh(LINE_H))
-                .color(c.text_muted)
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0),
-        )
+        .child(widgets::dot(c.text_faint, BULLET_D).mt((theme::text().chat.line_height - BULLET_D) / 2.0))
+        .child(rich(content, styled).font(theme::text().chat).color(c.text_muted).grow(1.0).shrink().min_w(0.0))
 }
 
 // ---------------------------------------------------------------------------
@@ -336,11 +325,11 @@ pub(super) fn banner(app: &App, _ui: &mut Ui) -> Option<El> {
             .key("banner")
             .w_full()
             .min_h(40.0)
-            .px(10.0)
+            .px(space::LG)
             .py(space::MD)
             .gap(space::MD)
             .items_center()
-            .radius(8.0)
+            .radius(CARD_RADIUS)
             .fill(fill)
             .transition(Transition::offset(0.0, 8.0).combined(Transition::opacity()).hold_layout())
     };
@@ -349,14 +338,14 @@ pub(super) fn banner(app: &App, _ui: &mut Ui) -> Option<El> {
     };
     Some(match app.banner()? {
         Banner::UpdateReady(version) => shell(theme::accent_wash())
-            .child(widgets::icon(Icon::Update, 14.0, k.c.text_accent))
+            .child(widgets::icon(&icons::UPDATE, 14.0, k.c.text_accent))
             .child(headline(format!("T7 {version} is ready"), None))
             .child(small(
                 widgets::primary("Restart").on_press(|app: &mut App| app.restart_to_update(None)),
                 "T7 restarts with the update and reconnects.",
             )),
         Banner::Lost(why) => shell(theme::red().alpha(0.12))
-            .child(widgets::icon(Icon::Warning, 14.0, theme::red()))
+            .child(widgets::icon(&icons::WARNING, 14.0, theme::red()))
             .child(headline(why.headline, Some(why.detail)))
             .child(small(
                 widgets::secondary("Reconnect").on_press(|app: &mut App| app.reconnect()),
@@ -365,7 +354,7 @@ pub(super) fn banner(app: &App, _ui: &mut Ui) -> Option<El> {
         Banner::WhatsNew => {
             // All of it opens the notes but its ✕, which ends the offer.
             let offer = format!("What's new in T7 {}", app.version);
-            let close = widgets::icon_button(Icon::Cross, "Close")
+            let close = widgets::icon_button(&icons::CLOSE, "Close")
                 .on_press(|app: &mut App| app.saw_notes())
                 .build(k)
                 .key("banner-close")
@@ -377,10 +366,10 @@ pub(super) fn banner(app: &App, _ui: &mut Ui) -> Option<El> {
                 .label(offer.clone())
                 .help("See what changed")
                 .on_press(|app: &mut App| app.open_whats_new())
-                .child(widgets::icon(Icon::Star, 14.0, k.c.text_accent))
+                .child(widgets::icon(&icons::STAR, 14.0, k.c.text_accent))
                 .child(
                     text(offer)
-                        .font(TextStyle::new(12.5, 500.0))
+                        .font(theme::text().strong)
                         .color(k.c.text_base)
                         .truncate()
                         .grow(1.0)
@@ -400,7 +389,7 @@ fn headline(headline: String, detail: Option<String>) -> El {
         .shrink()
         .min_w(0.0)
         .gap(1.0)
-        .child(text(headline).font(TextStyle::new(12.5, 500.0)).color(c.text_base).wrap())
+        .child(text(headline).font(theme::text().strong).color(c.text_base).wrap())
         .children(detail.map(|detail| text(detail).font(theme::text().small).color(c.text_muted).wrap()))
 }
 
@@ -445,8 +434,7 @@ mod tests {
         let mut app = running_0_12(Some("0.12.0"));
         app.open_whats_new();
         let shown = notes(app).concat().replace(['(', ')'], "");
-        // Section titles are in capitals.
-        assert_eq!(bare(&shown).to_uppercase(), bare(&written.collect::<String>()).to_uppercase());
+        assert_eq!(bare(&shown), bare(&written.collect::<String>()));
     }
 
     #[test]
@@ -464,12 +452,12 @@ mod tests {
                 "2026-12-20",
                 "New",
                 "Before any heading.",
-                "NEW",
+                "New",
                 "Lead. Text with \u{a0}code\u{a0} in it.",
                 "A link and a nested item",
                 "A paragraph, emphasized.",
                 "0.12.0",
-                "CHANGED",
+                "Changed",
                 "Last."
             ]
         );

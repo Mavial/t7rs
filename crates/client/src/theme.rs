@@ -1,13 +1,20 @@
-//! T7's look: rune-kit's `Kit` in T7's colours, plus the spacing, type and
-//! motion every surface shares. T7 is dark only.
+//! T7's look: `OpenCode`'s design language as Rune ships it
+//! (`rune-theme-opencode`), with T7's blue as the accent. T7 is dark only.
 //!
-//! Colours come from `kit().c` (rune-kit's names) or from the few T7 extras
-//! below. Sizes come from [`space`], [`CONTROL_H`] and [`RADIUS`]; text from
-//! [`Text`]. Nothing here is drawn: the components live in `app::widgets`.
+//! Surfaces come in layers. The window and the sidebar are `bg_deep`; what you
+//! read sits on `bg_base`, a card in the window or a dialog over it; controls
+//! and the cards inside those are `layer_01` and up. A row lights up with
+//! `hover` and `pressed`, which are see-through and so work on any of them.
+//! Borders are see-through too, so they never colour text or an icon: those
+//! have inks of their own (`text_*`, `icon_*`).
+//!
+//! Colours come from `kit().c` or from the few T7 extras below. Sizes come
+//! from [`space`], [`CONTROL_H`] and the radii; text from [`Text`]. Nothing
+//! here is drawn: the components live in `app::widgets`.
 //!
 //! Motion: rune-kit's springs (`kit().motion`) animate what changes between
 //! frames, such as a hover fill, a dialog opening or a row appearing. Use them
-//! where a change needs following (the speaking ring, a panel opening); a
+//! where a change needs following (a voice's halo, a panel opening); a
 //! static screen should not move. Rune swaps spatial motion for a fade under
 //! the system's Reduce Motion setting; custom motion checks
 //! `cx.is_reduced_motion()` itself.
@@ -15,36 +22,24 @@
 use std::sync::OnceLock;
 
 use rune::{Color, TextStyle};
-use rune_kit::{Kit, PaletteSeed};
+use rune_kit::{DialogMetrics, Kit, SegmentedLook};
 
-/// The window behind everything: the chat pane, the page.
-const BG: u32 = 0x101010;
-/// The sidebar and dialogs: rune-kit's `bg_base`.
-const PANEL: u32 = 0x161616;
-const SURFACE: u32 = 0x1c1c1c;
-const SURFACE_HOVER: u32 = 0x232323;
-const SURFACE_ACTIVE: u32 = 0x2e2e2e;
-const BORDER: u32 = 0x282828;
-const BORDER_STRONG: u32 = 0x3a3a3a;
-const TEXT: u32 = 0xededed;
-const TEXT_DIM: u32 = 0xa0a0a0;
-const TEXT_FAINT: u32 = 0x707070;
+/// T7's blue, from its mark: the main button, a switch that's on.
 const ACCENT: u32 = 0x2580c3;
+/// The same blue, light enough to read as text on every layer.
 const ACCENT_TEXT: u32 = 0x6ab4ea;
-const GREEN: u32 = 0x49c970;
-const AMBER: u32 = 0xf6c251;
-const RED: u32 = 0xf1484f;
-/// How dark the window goes behind a dialog: black at 150 of 255.
-const SCRIM: f32 = 150.0 / 255.0;
 
-/// Corner radius of controls, rows and cards.
+/// Corner radius of controls, rows and small cards.
 pub const RADIUS: f32 = 6.0;
-/// Corner radius of dialogs and the larger cards.
-pub const DIALOG_RADIUS: f32 = 12.0;
+/// Corner radius of what holds them: a group of settings, the composer, a file.
+pub const CARD_RADIUS: f32 = 10.0;
 /// Height of a button, field or list row.
-pub const CONTROL_H: f32 = 30.0;
-/// The rows along the top of the window: the server's name and the pane's title.
-pub const HEADER_H: f32 = 52.0;
+pub const CONTROL_H: f32 = 28.0;
+/// The window that shows around the card you read in.
+pub const FRAME: f32 = 8.0;
+/// The row along the top of the window, below the frame: the server's name
+/// and the pane's title. rune-kit's toolbar is this tall.
+pub const HEADER_H: f32 = 48.0;
 
 /// The spacing scale, in points. Gaps and padding use these, not new numbers.
 pub mod space {
@@ -57,23 +52,24 @@ pub mod space {
     pub const XXL: f32 = 20.0;
 }
 
-/// T7's text styles. The kit's own (`kit().ty`) are sized to match, so kit
-/// components and T7's text agree.
+/// T7's text styles, named for what they're for. All but the last few are the
+/// kit's own.
 pub struct Text {
-    /// Times, section labels and the faint notes after a name: 11.
+    /// Times, counts and the faint notes after a name: 11.
     pub tiny: TextStyle,
-    /// Notes under a field, timestamps, badges: 11.5.
+    /// Notes under a field, a row's second line: 12.
     pub small: TextStyle,
-    /// Labels, list rows, chat: 13.5.
+    /// The name over a group of rows: 12 medium.
+    pub label: TextStyle,
+    /// Labels, list rows, buttons: 13.
     pub body: TextStyle,
-    /// A row's name, a button: 13.5 medium.
+    /// A row's name, a person's name: 13 medium.
     pub strong: TextStyle,
-    /// A dialog's or the start screen's note beside a warning or a spinner:
-    /// 12.5.
-    pub note: TextStyle,
-    /// Dialog titles and the pane header: 17 semibold.
+    /// What people write: 14.
+    pub chat: TextStyle,
+    /// The title of a page: 16 semibold.
     pub heading: TextStyle,
-    /// Code: 12.5.
+    /// Code: 12.
     pub mono: TextStyle,
 }
 
@@ -85,38 +81,35 @@ struct Theme {
 fn theme() -> &'static Theme {
     static THEME: OnceLock<Theme> = OnceLock::new();
     THEME.get_or_init(|| {
-        let text = Text {
-            tiny: TextStyle::new(11.0, 400.0).lh(14.0),
-            small: TextStyle::new(11.5, 400.0).lh(15.0),
-            body: TextStyle::new(13.5, 400.0).lh(19.0),
-            strong: TextStyle::new(13.5, 500.0).lh(19.0),
-            note: TextStyle::new(12.5, 400.0).lh(18.0),
-            heading: TextStyle::new(17.0, 600.0).lh(22.0),
-            mono: TextStyle::new(12.5, 400.0).mono().lh(18.0),
-        };
-        let mut k = Kit::from_palette(PaletteSeed { bg: rgb(PANEL), fg: rgb(TEXT), accent: rgb(ACCENT) });
+        let mut k = rune_theme_opencode::kit(true).clone();
         let c = &mut k.c;
-        (c.page, c.bg_deep, c.bg_base) = (rgb(BG), rgb(BG), rgb(PANEL));
-        (c.layer_01, c.layer_02, c.layer_03) = (rgb(SURFACE), rgb(SURFACE_HOVER), rgb(SURFACE_ACTIVE));
-        (c.border_base, c.border_strong) = (rgb(BORDER), rgb(BORDER_STRONG));
-        (c.text_base, c.icon_base) = (rgb(TEXT), rgb(TEXT));
-        (c.text_muted, c.icon_muted) = (rgb(TEXT_DIM), rgb(TEXT_DIM));
-        (c.text_faint, c.icon_faint) = (rgb(TEXT_FAINT), rgb(TEXT_FAINT));
-        (c.bg_accent, c.text_accent, c.icon_accent) = (rgb(ACCENT), rgb(ACCENT_TEXT), rgb(ACCENT_TEXT));
-        // The focused field's ring is the light accent, as it always was.
-        c.border_focus = rgb(ACCENT_TEXT);
-        // A dialog's main button is T7's blue, as it always was.
-        (c.bg_icon_button_contrast, c.submit_fg) = (rgb(ACCENT), Color::WHITE);
-        // A dialog dims the window behind it as far as T7's dialogs always did.
-        c.scrim = Color::BLACK.alpha(SCRIM);
-        for (state, color) in [(&mut c.success, GREEN), (&mut c.warning, AMBER), (&mut c.danger, RED)] {
-            (state.fg, state.icon) = (rgb(color), rgb(color));
-        }
-        k.radius.md = RADIUS;
-        k.ty.ui = text.body;
-        k.ty.ui_medium = text.strong;
-        k.ty.small = text.small;
-        k.ty.mono = text.mono;
+        (c.bg_accent, c.text_accent, c.icon_accent, c.border_focus) =
+            (rgb(ACCENT), rgb(ACCENT_TEXT), rgb(ACCENT_TEXT), rgb(ACCENT_TEXT));
+        // OpenCode's main button is white here. T7's is its blue, which takes
+        // the sheen and hover that a dark button has in the light theme.
+        let on_dark = &rune_theme_opencode::kit(false).c;
+        (c.bg_icon_button_contrast, c.submit_fg, c.submit_icon) = (rgb(ACCENT), Color::WHITE, Color::WHITE);
+        (c.submit_highlight, c.submit_hover) = (on_dark.submit_highlight, on_dark.submit_hover);
+        // A dialog is a pane, so the cards in it stand out from it.
+        k.metrics.dialog = Some(DialogMetrics { fill: Some(k.c.bg_base), ..DialogMetrics::kit(&k) });
+        // The same on a pane and on a card: a field, with the picked segment raised in it.
+        k.metrics.segmented_look = Some(SegmentedLook {
+            track_fill: k.c.bg_base,
+            track_border_width: 1.0,
+            indicator_fill: k.c.layer_03,
+            ..SegmentedLook::flat(&k)
+        });
+        let ty = &k.ty;
+        let text = Text {
+            tiny: ty.small.lh(14.0),
+            small: ty.text_xsmall.lh(16.0),
+            label: ty.text_xsmall_medium.lh(16.0),
+            body: ty.ui,
+            strong: ty.ui_medium,
+            chat: ty.body.lh(20.0),
+            heading: TextStyle::new(16.0, 600.0).lh(22.0).tracking(-0.16),
+            mono: ty.mono,
+        };
         Theme { kit: k, text }
     })
 }
@@ -149,10 +142,10 @@ pub fn red() -> Color {
     kit().c.danger.fg
 }
 
-/// A destructive button's fill at rest, hovered and pressed: a deeper red
-/// than [`red`] text, so its white label reads.
+/// A destructive button's fill at rest, hovered and pressed: `OpenCode`'s reds
+/// deeper than [`red`] text, so a white label reads on them.
 pub fn danger_fills() -> [Color; 3] {
-    [0xd93a41, 0xe8464d, 0xbf3137].map(rgb)
+    [0xd92e3c, 0xf1484f, 0xb82d35].map(rgb)
 }
 
 /// The soft accent wash behind a picked row or an update banner.
@@ -162,15 +155,35 @@ pub fn accent_wash() -> Color {
 
 /// White, for initials on an avatar and text on the accent.
 pub fn on_accent() -> Color {
-    rgb(0xffffff)
+    Color::WHITE
 }
 
-/// A stable colour per nickname for avatars: the same person has the same
-/// colour on every machine.
-pub fn avatar_color(name: &str) -> Color {
-    // OC-2 hues, mid-dark so white initials stay readable.
-    const PALETTE: [u32; 8] = [0xd16427, 0xcb9f34, 0x198b43, 0x007d9b, 0x3250df, 0xb82d35, 0xc83d8b, 0x5c5c5c];
+/// `OpenCode`'s hues, as (behind white initials, as a name on a dark surface).
+const PEOPLE: [(u32, u32); 8] = [
+    (0xd16427, 0xffc1a4),
+    (0xcb9f34, 0xf3da9b),
+    (0x198b43, 0x96e3a6),
+    (0x007d9b, 0x65d9eb),
+    (0x3250df, 0xa2bcff),
+    (0xb82d35, 0xf29b96),
+    (0xc83d8b, 0xf799c6),
+    (0x5c5c5c, 0xc4c4c4),
+];
+
+/// A person's colours. They depend on the nickname alone, so the same person
+/// has the same ones on every machine.
+fn person(name: &str) -> (u32, u32) {
     // FNV-1a: tiny and stable across runs and platforms.
     let hash = name.to_lowercase().bytes().fold(0x811c_9dc5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
-    rgb(PALETTE[hash as usize % PALETTE.len()])
+    PEOPLE[hash as usize % PEOPLE.len()]
+}
+
+/// The fill of a person's avatar, dark enough for white initials.
+pub fn avatar_color(name: &str) -> Color {
+    rgb(person(name).0)
+}
+
+/// A person's name in the chat: their avatar's hue, light enough to read.
+pub fn name_color(name: &str) -> Color {
+    rgb(person(name).1)
 }

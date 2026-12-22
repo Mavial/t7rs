@@ -1,6 +1,6 @@
 //! Voice test bot.
 //!
-//!     cargo run --example voicebot -- ADDR tone   [SECONDS]   # speak a quiet two-note tone
+//!     cargo run --example voicebot -- ADDR tone   [SECONDS]   # speak a quiet two-note tone, in syllables
 //!     cargo run --example voicebot -- ADDR listen [SECONDS]   # report voice frames heard
 //!     cargo run --example voicebot -- ADDR poke NICK [MESSAGE]  # poke someone
 //!     cargo run --example voicebot -- ADDR claim TOKEN [SECONDS]  # claim ownership and stay
@@ -19,6 +19,7 @@ mod rgba;
 mod screen;
 
 use std::collections::HashMap;
+use std::f32::consts::TAU;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -191,12 +192,12 @@ async fn main() {
         let mut seq = 0u32;
         while Instant::now() < deadline {
             tick.tick().await;
-            // Alternate two notes every half second, quietly.
+            // Alternate two notes every half second, quietly, each swelling twice.
             let hz = if (seq / 25).is_multiple_of(2) { 440.0 } else { 554.0 };
             let pcm: Vec<f32> = (0..FRAME_SAMPLES)
                 .map(|i| {
                     let t = (seq as usize * FRAME_SAMPLES + i) as f32 / 48_000.0;
-                    (std::f32::consts::TAU * hz * t).sin() * 0.08
+                    (TAU * hz * t).sin() * 0.16 * (TAU * 2.0 * t).sin().abs()
                 })
                 .collect();
             let n = enc.encode(&pcm, FRAME_SAMPLES, &mut pkt).unwrap();

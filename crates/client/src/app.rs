@@ -313,6 +313,9 @@ impl App {
             let s = self.settings.status;
             self.set_status(ClientStatus { away: !s.away, ..s });
         }
+        if self.pressed.remove(&Action::ToggleSidebar) {
+            self.sidebar.pane.toggle();
+        }
         if self.pressed.remove(&Action::OpenSettings) && self.settings_dialog.is_none() {
             self.open_voice_settings();
         }

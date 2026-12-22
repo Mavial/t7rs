@@ -3,9 +3,7 @@
 //! the box you type in.
 
 use chrono::{NaiveDate, NaiveDateTime, TimeDelta};
-use rune::{
-    ClipboardContent, El, Key, KeyEvent, Mods, PointerPress, ScrollSpec, TextStyle, Transition, Tx, col, el, row, text,
-};
+use rune::{ClipboardContent, El, Key, KeyEvent, Mods, PointerPress, ScrollSpec, Transition, Tx, col, el, row, text};
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, TextArea, context_menu};
 use t7_proto::files::{ChannelFile, FileId};
 use t7_proto::model::ServerView;
@@ -19,8 +17,8 @@ use super::shortcuts::{COMPOSER, SEND_BUTTON};
 use super::widgets;
 use super::{App, Conn};
 use crate::bindings::{Action, Binding};
-use crate::icons::Icon;
-use crate::theme::{self, HEADER_H, RADIUS, kit, space};
+use crate::icons;
+use crate::theme::{self, CARD_RADIUS, HEADER_H, RADIUS, kit, space};
 
 pub(super) const MAX_LINES: usize = 1000;
 const GROUP_GAP: TimeDelta = TimeDelta::minutes(5);
@@ -28,14 +26,6 @@ const GROUP_GAP: TimeDelta = TimeDelta::minutes(5);
 const TEXT_X: f32 = 44.0;
 /// The chat's margin on either side.
 const PAD_X: f32 = 20.0;
-/// A sender's name, and the open tab's in the header.
-const NAME: TextStyle = TextStyle::new(14.0, 500.0).lh(19.0);
-/// Tab labels and the header's aside.
-const ASIDE: TextStyle = TextStyle::new(12.5, 400.0).lh(16.0);
-/// Joins, leaves and errors in the chat.
-const NOTE: TextStyle = TextStyle::new(12.5, 400.0).lh(17.0);
-/// A message sealed for someone else.
-const UNREADABLE: TextStyle = TextStyle::new(13.0, 400.0).lh(18.0);
 
 pub(super) enum LineKind {
     System,
@@ -341,7 +331,7 @@ fn title(app: &App, ui: &Ui) -> El {
         TabKind::Server | TabKind::Channel => {
             let channel = view.my_channel().and_then(|id| view.channels.get(&id));
             let lobby = channel.is_some_and(|ch| ch.kind == ChannelKind::Lobby);
-            let icon = if lobby { Icon::SpeakerPlus } else { Icon::Speaker };
+            let icon = if lobby { &icons::SPEAKER_PLUS } else { &icons::SPEAKER };
             let topic = channel.map_or_else(String::new, |ch| ch.topic.clone());
             (widgets::icon(icon, 16.0, c.text_accent), app.tabs[1].title.clone(), topic)
         }
@@ -352,13 +342,15 @@ fn title(app: &App, ui: &Ui) -> El {
         (Some([_, _, title, _]), Some([_, _, name, _])) => title - name - 16.0 - 2.0 * space::MD,
         _ => f32::INFINITY,
     };
-    let name = text(name).font(NAME).color(c.text_base).truncate().shrink_by(0.01).min_w(0.0);
+    let name = text(name).font(theme::text().strong).color(c.text_base).truncate().shrink_by(0.01).min_w(0.0);
     let place = place.child(lead).child(name.key("pane-title-name"));
     match aside {
         aside if aside.is_empty() => place,
         // Hidden for room, it still shows on hover.
         aside if room < 48.0 => place.help(aside),
-        aside => place.child(text(aside).font(ASIDE).color(c.text_faint).truncate().shrink().min_w(0.0).ml(space::XXS)),
+        aside => place.child(
+            text(aside).font(theme::text().small).color(c.text_faint).truncate().shrink().min_w(0.0).ml(space::XXS),
+        ),
     }
 }
 
@@ -385,16 +377,16 @@ fn tab_button(app: &App, ui: &mut Ui, i: usize, tab: &Tab) -> El {
     let c = &kit().c;
     let active = i == app.active_tab;
     let private = matches!(tab.kind, TabKind::Private(_));
-    let label = text(tab.label()).font(ASIDE).color(if active { c.text_base } else { c.text_muted });
+    let label = text(tab.label()).font(theme::text().small).color(if active { c.text_base } else { c.text_muted });
     let unread = (tab.unread > 0 && !active).then(|| unread_pill(tab.unread));
     let close = (private && active).then(|| {
-        widgets::icon_button(Icon::Cross, "Close")
+        widgets::icon_button(&icons::CLOSE, "Close")
             .side(18.0)
             .on_press(move |app: &mut App| app.close_tab(i))
             .build(kit())
             .key(format!("tab-{i}-close"))
     });
-    let fill = if active { c.layer_03 } else { c.layer_03.alpha(0.0) };
+    let fill = if active { c.pressed } else { c.hover.alpha(0.0) };
     let button = row()
         .key(format!("tab-{i}"))
         .h(28.0)
@@ -404,7 +396,7 @@ fn tab_button(app: &App, ui: &mut Ui, i: usize, tab: &Tab) -> El {
         .items_center()
         .radius(RADIUS)
         .fill(fill)
-        .hover_fill(if active { c.layer_03 } else { c.layer_02 })
+        .hover_fill(if active { c.pressed } else { c.hover })
         .role("tab")
         .label(tab.label())
         .on_press(move |app: &mut App| app.open_tab(i))
@@ -420,7 +412,7 @@ fn tab_button(app: &App, ui: &mut Ui, i: usize, tab: &Tab) -> El {
     let key = format!("menu-tab-{i}");
     let at = app.menu(&key).map(|menu| menu.at);
     context_menu(key, button, at.flatten())
-        .item(widgets::menu_item("Close", Icon::Cross, false).key(format!("menu-tab-{i}-close")).on_select(
+        .item(widgets::menu_item("Close", &icons::CLOSE, false).key(format!("menu-tab-{i}-close")).on_select(
             move |app: &mut App| {
                 app.close_menu();
                 app.close_tab(i);
@@ -440,7 +432,7 @@ fn unread_pill(count: u32) -> El {
         .radius(7.5)
         .fill(kit().c.bg_accent)
         .center()
-        .child(text(label).font(TextStyle::new(10.5, 600.0).lh(12.0)).color(theme::on_accent()))
+        .child(text(label).font(theme::text().tiny).color(theme::on_accent()))
 }
 
 /// The messages of the open tab.
@@ -481,7 +473,9 @@ pub(super) fn chat_log(app: &App, ui: &mut Ui) -> El {
             }
         }));
     }
-    log.child(col().key("chat-scroll").grow(1.0).min_h(0.0).w_full().scroll(ScrollSpec::stick_bottom()).child(rows))
+    let scroll = col().key("chat-scroll").grow(1.0).min_h(0.0).w_full().scroll(ScrollSpec::stick_bottom());
+    // Messages fade out under the header instead of a line cutting them off.
+    log.child(scroll.scroll_edge_fade(16.0).child(rows))
 }
 
 fn tab_key(kind: TabKind) -> String {
@@ -509,9 +503,9 @@ fn empty_chat(tab: &Tab) -> El {
         .center()
         .gap(space::SM)
         .padding(space::XXL)
-        .child(widgets::icon(Icon::Chat, 28.0, c.icon_faint).mb(space::XS))
-        .child(text(title).font(NAME).color(c.text_muted))
-        .child(text(note.to_owned()).font(ASIDE).color(c.text_faint))
+        .child(widgets::icon(&icons::CHAT, 28.0, c.icon_faint).mb(space::XS))
+        .child(text(title).font(theme::text().strong).color(c.text_muted))
+        .child(text(note.to_owned()).font(theme::text().small).color(c.text_faint))
         .transition(Transition::offset(0.0, 6.0).combined(Transition::opacity()))
 }
 
@@ -533,7 +527,7 @@ fn earlier(backlog: Backlog) -> Option<El> {
 
 fn day_separator(label: String) -> El {
     let c = &kit().c;
-    let rule = || el().grow(1.0).h(1.0).fill(c.border_base);
+    let rule = || el().grow(1.0).h(1.0).fill(c.border_muted);
     row()
         .key(format!("day-{label}"))
         .w_full()
@@ -554,7 +548,7 @@ fn note(line: &Line) -> El {
         .py(space::XXS)
         .child(
             text(format!("{} · {}", line.body.text, line.time))
-                .font(NOTE)
+                .font(theme::text().small)
                 .color(color)
                 .wrap()
                 .selectable(true)
@@ -587,7 +581,7 @@ fn said_header(name: &str, time: &str) -> (El, El) {
     let header = row()
         .gap(space::MD)
         .items_baseline()
-        .child(text(name.to_owned()).font(NAME).color(theme::avatar_color(name)))
+        .child(text(name.to_owned()).font(theme::text().strong).color(theme::name_color(name)))
         .child(text(time.to_owned()).font(theme::text().tiny).color(kit().c.text_faint));
     (avatar, header)
 }
@@ -634,8 +628,8 @@ fn message_row(app: &App, ui: &mut Ui, line: &Line, header: Option<(El, El)>, ke
     let at = app.menu(&menu_key).map(|menu| menu.at);
     let lit = at.is_some();
     let face = face
-        .fill(if lit { c.layer_01 } else { c.layer_01.alpha(0.0) })
-        .hover_fill(c.layer_01)
+        .fill(if lit { c.hover } else { c.hover.alpha(0.0) })
+        .hover_fill(c.hover)
         .hover_group()
         .child(lead)
         .child(body)
@@ -679,8 +673,8 @@ fn unreadable(said: &str) -> El {
         .w_full()
         .gap(space::SM)
         .items_start()
-        .child(widgets::icon(Icon::Lock, 12.0, c.icon_faint).mt(3.0))
-        .child(text(said.to_owned()).font(UNREADABLE).color(c.text_faint).wrap().grow(1.0).min_w(0.0))
+        .child(widgets::icon(&icons::LOCK, 12.0, c.icon_faint).mt(3.0))
+        .child(text(said.to_owned()).font(theme::text().body).color(c.text_faint).wrap().grow(1.0).min_w(0.0))
 }
 
 /// Where messages are written.
@@ -694,7 +688,7 @@ pub(super) fn composer(app: &App, ui: &mut Ui) -> El {
             .h(42.0)
             .px(space::LG)
             .items_center()
-            .radius(8.0)
+            .radius(CARD_RADIUS)
             .border(1.0, c.border_base)
             .child(text("You're not connected").font(theme::text().body).color(c.text_faint));
         return area.child(offline);
@@ -715,7 +709,7 @@ pub(super) fn composer(app: &App, ui: &mut Ui) -> El {
         TabKind::Private(_) => format!("Message {}", tab.title),
     };
     let send_action = if writing_code { Action::SendCode } else { Action::SendChat };
-    let send = IconButton::from_el_with(|ink| widgets::icon(Icon::ArrowUp, 14.0, ink))
+    let send = IconButton::from_el_with(|ink| widgets::icon(&icons::ARROW_UP, 14.0, ink))
         .variant(IconButtonVariant::Submit)
         // With nothing to send it is a faded grey, not a faded blue.
         .skin_with(move |skin| {
@@ -765,7 +759,7 @@ pub(super) fn composer(app: &App, ui: &mut Ui) -> El {
             Some(binding) => format!("Attach files · Paste an image ({})", binding.label()),
             None => "Attach files".to_owned(),
         };
-        widgets::icon_button(Icon::Plus, "Attach files")
+        widgets::icon_button(&icons::PLUS, "Attach files")
             .help(format!("{tip} · {} per file", files::size_label(limit)))
             .side(28.0)
             .disabled(!app.files.can_post())
@@ -786,11 +780,10 @@ pub(super) fn composer(app: &App, ui: &mut Ui) -> El {
     let field_box = col()
         .key("composer-box")
         .w_full()
-        .radius(8.0)
+        .radius(CARD_RADIUS)
         .fill(c.layer_01)
         .border(1.0, border)
-        .pl(space::XS)
-        .pr(space::XS)
+        .px(space::XS)
         .children(staged)
         .child(row().w_full().items_end().children(attach).child(field))
         .children(focus);
