@@ -11,9 +11,9 @@ use super::root::{DialogKind, Ui};
 use super::widgets;
 use super::{App, Lost, default_channel_name};
 use crate::bindings::Action;
-use crate::icons::Icon;
+use crate::icons;
 use crate::sounds::Sound;
-use crate::theme::{self, RADIUS, kit, space};
+use crate::theme::{self, CARD_RADIUS, RADIUS, kit, space};
 
 pub(super) struct PokeForm {
     pub(super) target: ClientId,
@@ -367,7 +367,7 @@ pub(super) fn poke_cards(app: &App, ui: &mut Ui) {
         .key(format!("poke-avatar-{}", pokes.len()))
         .transition(Transition::scale(0.6).allow_small_scale())
         .motion(Spring::new(0.4, 0.45));
-    let dismiss = widgets::icon_button(Icon::Cross, "Dismiss")
+    let dismiss = widgets::icon_button(&icons::CLOSE, "Dismiss")
         .on_press(|app: &mut App| app.answer_pokes(CardAction::Dismiss))
         .build(k)
         .key("poke-dismiss");
@@ -423,11 +423,11 @@ pub(super) fn poke_cards(app: &App, ui: &mut Ui) {
         .key("poke-card")
         .w(CARD_W)
         .pin(None, Some(CARD_TOP), Some(space::XL), None)
-        .padding(14.0)
+        .padding(space::LG)
         .gap(space::SM)
-        .radius(10.0)
+        .radius(CARD_RADIUS)
         .fill(c.bg_base)
-        .border(1.0, c.border_strong)
+        .border(1.0, c.border_base)
         .role("alert")
         .label(heading_label(&title))
         .child(top)
@@ -450,17 +450,15 @@ fn poke_line(poke: &PokeAlert, named: bool) -> El {
         row()
             .gap(space::SM)
             .items_center()
-            .child(
-                text(poke.name.clone()).font(rune::TextStyle { size: 12.5, ..theme::text().body }).color(c.text_base),
-            )
+            .child(text(poke.name.clone()).font(theme::text().strong).color(c.text_base))
             .child(text(poke.time.clone()).font(theme::text().small).color(c.text_faint))
     });
     let said = (!poke.message.is_empty())
         .then(|| text(poke.message.clone()).font(theme::text().body).color(c.text_base).wrap());
     col()
         .w_full()
-        .px(10.0)
-        .py(7.0)
+        .px(space::MD)
+        .py(space::SM)
         .gap(space::XXS)
         .radius(RADIUS)
         .fill(c.layer_01)

@@ -85,7 +85,7 @@ pub(super) fn list(picker: Option<&Picker>) -> El {
         rows.push(widgets::section("Screens"));
         for (i, screen) in screens.iter().enumerate() {
             rows.push(pick(
-                source_row(&screen.name, "", Leading::Icon(Icon::Screen), None),
+                source_row(&screen.name, "", Leading::Icon(&icons::SCREEN), None),
                 screen.source,
                 format!("share-screen-{i}"),
             ));
@@ -96,7 +96,7 @@ pub(super) fn list(picker: Option<&Picker>) -> El {
         rows.push(widgets::hint("Open or restore an app window to share it."));
     }
     for (i, app) in apps.iter().enumerate() {
-        let leading = app.icon.as_ref().map_or(Leading::Icon(Icon::Window), Leading::Image);
+        let leading = app.icon.as_ref().map_or(Leading::Icon(&icons::WINDOW), Leading::Image);
         let key = format!("share-app-{i}");
         if let [window] = app.windows.as_slice() {
             let title = if window.name == app.name { "" } else { &window.name };
@@ -142,7 +142,7 @@ fn pick(row: El, source: Source, key: String) -> El {
 
 enum Leading<'a> {
     Image(&'a rune::Pixels),
-    Icon(Icon),
+    Icon(&'static Icon),
     /// A window under its app, indented past the app's icon.
     Indent,
 }
@@ -171,7 +171,7 @@ fn source_row(name: &str, detail: &str, leading: Leading<'_>, expanded: Option<b
         );
     }
     let chevron = expanded.map(|open| {
-        let icon = if open { Icon::ChevronDown } else { Icon::ChevronRight };
+        let icon = if open { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT };
         icons::icon(icon, 12.0, c.text_muted)
     });
     row()
@@ -182,7 +182,7 @@ fn source_row(name: &str, detail: &str, leading: Leading<'_>, expanded: Option<b
         .gap(space::MD)
         .items_center()
         .radius(RADIUS)
-        .hover_fill(c.layer_03)
+        .hover_fill(c.hover)
         .cursor(Cursor::Pointer)
         .child(icon)
         .child(words)

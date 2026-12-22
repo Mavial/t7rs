@@ -5,7 +5,7 @@ use htmd::element_handler::{HandlerResult, Handlers};
 use markup5ever_rcdom::{Node, NodeData};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use rune::{El, Tx, col, el, text};
-use rune_kit::{CopyButton, Markdown};
+use rune_kit::{CopyButton, Markdown, MarkdownStyle};
 use ureq::http::Uri;
 
 use super::App;
@@ -86,7 +86,7 @@ impl Body {
 pub(super) fn show(body: &Body, edited: Option<&str>) -> El {
     const GAP: f32 = 6.0;
     if !body.rich {
-        let said = text(body.text.clone()).font(theme::text().body).color(kit().c.text_base).wrap().selectable(true);
+        let said = text(body.text.clone()).font(theme::text().chat).color(kit().c.text_base).wrap().selectable(true);
         let said = match edited {
             Some(edited) => said.trailing_on_last_line(GAP, edited_note(edited)),
             None => said,
@@ -109,8 +109,8 @@ pub(super) fn show(body: &Body, edited: Option<&str>) -> El {
                 tracing::warn!("opening {url}: {error}");
             }
         });
-    // Paragraphs span the column, so "edited" goes under the last block, as it always did.
-    col().w_full().child(markdown.build(kit()).w_full()).children(edited.map(edited_note))
+    let style = MarkdownStyle::from_kit(kit()).body_font(theme::text().chat);
+    col().w_full().child(markdown.render(&style).w_full()).children(edited.map(edited_note))
 }
 
 pub(super) fn in_fenced_code(draft: &str, cursor: usize) -> bool {

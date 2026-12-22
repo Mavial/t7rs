@@ -66,6 +66,7 @@ machine with separate settings, set `T7_PROFILE=<name>`.
 | Close a PM tab | Its ×, a middle-click, or right-click → Close |
 | Mute mic / sound off | `Ctrl+Shift+M` / `Ctrl+Shift+D`, or the buttons next to your name, bottom-left. Sound off silences the other people, not notification sounds |
 | Away, nickname | Click your name bottom-left, or `Ctrl+Shift+A` for away. A new nickname is used the next time you connect |
+| Hide the sidebar | `Ctrl+Shift+B`, or the button at the left of the chat's header. Point at the window's left edge to look at it while it's hidden. Drag its edge to resize it |
 | Someone's volume | Right-click them: 0% (muted for you) to 200%. Remembered by nickname |
 | Share your screen | The screen button next to your name: pick a screen or window, and a quality (720p 30, 1080p 30 or 1080p 60). Click it again to stop. Windows only for now |
 | Watch screens | **Watch** under someone's still in the shelf over the chat, the red **LIVE** badge next to someone in your channel, or right-click them → Watch screen. Point at a still for a fresh one; **Hide** folds the shelf to one line in that channel. Up to 4 screens share one Screens window, side by side. Click one to make it large with the others in a strip below, and **Show all** to go back. Hover a screen for its name and × to stop watching it. Double-click or `F11` for full screen, `Esc` to leave it. Windows only for now |
@@ -83,10 +84,13 @@ cannot fire together. Chat has separate bindings for prose and open code blocks.
 Changing chat paste moves formatted text conversion and image attachments to
 the new shortcut. Your system's text paste shortcut still inserts plain text.
 
-A green ring around an avatar means that person is talking. On Windows the
-push-to-talk key works while another app, like a game, has focus. On a Mac, a
-middle or side mouse button set as the push-to-talk key does too. On Linux, a
-mouse button can't be the push-to-talk key yet.
+A green ring around an avatar means that person is talking. The halo around it
+grows and brightens the louder they are; with your system's Reduce Motion
+setting on, there is only the ring.
+
+On Windows the push-to-talk key works while another app, like a game, has
+focus. On a Mac, a middle or side mouse button set as the push-to-talk key does
+too. On Linux, a mouse button can't be the push-to-talk key yet.
 
 On Windows, click the globe next to a mute shortcut to make it work while
 another app has focus or T7 is minimized. Both globes start off. Use a

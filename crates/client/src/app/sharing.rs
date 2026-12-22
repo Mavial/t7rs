@@ -10,7 +10,7 @@ use super::root::Ui;
 use super::share_picker::{self, Picker};
 use super::widgets;
 use super::{App, Conn};
-use crate::icons::{self, Icon};
+use crate::icons;
 use crate::screen::{Quality, Share, Source};
 use crate::theme::{self, kit, space};
 use crate::watch::{self, Frames, Stream};
@@ -213,7 +213,7 @@ const PICKER: &str = "share-picker";
 pub(super) fn share_button(app: &App, ui: &mut Ui) -> El {
     let red = theme::red();
     if let Some(tip) = cannot_share(app) {
-        let button = widgets::icon_button(Icon::Screen, "Share your screen")
+        let button = widgets::icon_button(&icons::SCREEN, "Share your screen")
             .help(tip)
             .side(widgets::TOGGLE)
             .aria_disabled(true)
@@ -223,7 +223,7 @@ pub(super) fn share_button(app: &App, ui: &mut Ui) -> El {
     }
     if app.sharing.is_some() {
         let tip = "Stop sharing your screen";
-        let button = IconButton::from_el_with(move |_| icons::icon(Icon::ScreenStop, 16.0, red))
+        let button = IconButton::from_el_with(move |_| icons::icon(&icons::SCREEN_STOP, 16.0, red))
             .variant(IconButtonVariant::Ghost)
             .label(tip)
             .help(tip)
@@ -235,7 +235,7 @@ pub(super) fn share_button(app: &App, ui: &mut Ui) -> El {
         return widgets::red_wash(true, button);
     }
     let open = app.menu(PICKER).is_some();
-    let button = widgets::icon_button(Icon::Screen, "Share your screen")
+    let button = widgets::icon_button(&icons::SCREEN, "Share your screen")
         .side(widgets::TOGGLE)
         .expanded(open)
         .on_press(move |app: &mut App| if open { app.close_share_picker() } else { app.open_share_picker() })

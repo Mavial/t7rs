@@ -29,11 +29,11 @@ use super::shortcuts::{EDITOR, EDITOR_NAME};
 use super::widgets::{self, key};
 use crate::bindings::Action;
 use crate::file_transfer::{self, Cancel, Download, Operation, Outcome, Source, Task, Update};
-use crate::icons::Icon;
+use crate::icons;
 use crate::image_preview::{self, ImageSize};
 use crate::net::Net;
 use crate::rgba::Image;
-use crate::theme::{self, DIALOG_RADIUS, RADIUS, kit, space};
+use crate::theme::{self, CARD_RADIUS, RADIUS, kit, space};
 
 const MAX_STAGED: usize = 4;
 const MAX_TEXTURES: usize = 16;
@@ -989,6 +989,7 @@ const TILE_W: f32 = 320.0;
 const STAGED_TILE: f32 = 68.0;
 /// The narrowest and widest the channel's files panel gets.
 const DRAWER_W: (f32, f32) = (174.0, 246.0);
+const DRAWER_SHARE_OF_PANE: f32 = 0.34;
 
 /// How a file comes into a list or the chat: it rises a little as it fades in.
 fn arrive() -> Transition {
@@ -1004,9 +1005,9 @@ fn tray(key: &str) -> El {
         .px(space::LG)
         .py(space::SM)
         .gap(space::SM)
-        .radius(DIALOG_RADIUS)
-        .fill(kit().c.bg_base)
-        .border(1.0, kit().c.border_base)
+        .radius(CARD_RADIUS)
+        .fill(kit().c.layer_01)
+        .border(1.0, kit().c.border_muted)
         .transition(Transition::offset(0.0, -6.0).combined(Transition::opacity()))
 }
 
@@ -1022,7 +1023,11 @@ fn ghost(label: &str) -> rune_kit::Button {
 fn picture(pixels: &Pixels, max: (f32, f32)) -> El {
     let (w, h) = pixels.size();
     let (w, h) = (w.max(1) as f32, h.max(1) as f32);
-    el().aspect_fit(w / h).max_w(w.min(max.0)).max_h(h.min(max.1)).radius(RADIUS).pixels_fit(pixels, SurfaceFit::Fill)
+    el().aspect_fit(w / h)
+        .max_w(w.min(max.0))
+        .max_h(h.min(max.1))
+        .radius(CARD_RADIUS)
+        .pixels_fit(pixels, SurfaceFit::Fill)
 }
 
 /// `element` asks for `file`'s picture at `size` while it is on screen.
@@ -1053,7 +1058,7 @@ fn thumb(files: &Files, file: &ChannelFile, size: f32) -> El {
 }
 
 fn file_tile(tile: El, size: f32) -> El {
-    tile.fill(theme::accent_wash()).center().child(widgets::icon(Icon::File, size * 0.5, kit().c.text_accent))
+    tile.fill(theme::accent_wash()).center().child(widgets::icon(&icons::FILE, size * 0.5, kit().c.text_accent))
 }
 
 /// A file's name over a line about it, both cut short to fit.
@@ -1098,11 +1103,11 @@ fn file_row(files: &Files, file: &ChannelFile, dated: bool) -> El {
         .gap(space::LG)
         .items_center()
         .radius(RADIUS)
-        .hover_fill(kit().c.layer_01)
+        .hover_fill(kit().c.hover)
         .hover_group()
         .child(thumb(files, file, 32.0))
         .child(name_over(&a.name, meta))
-        .child(widgets::icon(Icon::ChevronRight, 12.0, kit().c.text_faint).group_opacity(0.35, 1.0))
+        .child(widgets::icon(&icons::CHEVRON_RIGHT, 12.0, kit().c.text_faint).group_opacity(0.35, 1.0))
         .transition(arrive());
     wants_picture(opens(row, file), file, ImageSize::Thumbnail)
 }
@@ -1124,7 +1129,7 @@ pub(super) fn header_tools(app: &App, _ui: &mut Ui) -> El {
         || "Attach files".to_owned(),
         |binding| format!("Attach files · Paste an image ({})", binding.label()),
     );
-    let attach = widgets::icon_button(Icon::Plus, "Attach files")
+    let attach = widgets::icon_button(&icons::PLUS, "Attach files")
         .help(format!("{attach_tip} · {} per file", size_label(limit)))
         .disabled(!files.can_post() || files.dialog)
         .on_press(|app: &mut App, tx: &mut Tx| app.files.pick(tx))
@@ -1184,7 +1189,7 @@ fn transfer_row(active: &Active, upload: bool) -> El {
         .w_full()
         .gap(space::MD)
         .items_center()
-        .child(widgets::icon(if upload { Icon::ArrowUp } else { Icon::ArrowDown }, 14.0, kit().c.text_accent))
+        .child(widgets::icon(if upload { &icons::ARROW_UP } else { &icons::ARROW_DOWN }, 14.0, kit().c.text_accent))
         .child(
             text(format!("{status} {}", active.name))
                 .font(theme::text().body)
@@ -1359,7 +1364,7 @@ pub(super) fn drawer(app: &App, ui: &mut Ui) -> Option<El> {
         .items_center()
         .child(text("Channel files").font(theme::text().strong).color(c.text_base).truncate().grow(1.0).min_w(0.0))
         .child(
-            widgets::icon_button(Icon::Cross, "Close files")
+            widgets::icon_button(&icons::CLOSE, "Close files")
                 .on_press(|app: &mut App| app.files.drawer_open = false)
                 .build(kit())
                 .key("files-drawer-close"),
@@ -1396,8 +1401,10 @@ pub(super) fn drawer(app: &App, ui: &mut Ui) -> Option<El> {
             .scroll_edge_fade(24.0)
             .children(files.recent.iter().map(|file| file_row(files, file, false)))
     };
-    // A third of the pane, as egui's side panel took.
-    let width = ui.cx.layout("main-pane").map_or(DRAWER_W.1, |[_, _, w, _]| (w * 0.34).clamp(DRAWER_W.0, DRAWER_W.1));
+    let width = ui
+        .cx
+        .layout("main-pane")
+        .map_or(DRAWER_W.1, |[_, _, w, _]| (w * DRAWER_SHARE_OF_PANE).clamp(DRAWER_W.0, DRAWER_W.1));
     let drawer = col()
         .key("files-drawer")
         .w(width)
@@ -1405,8 +1412,7 @@ pub(super) fn drawer(app: &App, ui: &mut Ui) -> Option<El> {
         .min_h(0.0)
         .padding(space::LG)
         .gap(space::SM)
-        .fill(c.layer_01)
-        .border_sides([0.0, 0.0, 0.0, 1.0], c.border_base)
+        .border_sides([0.0, 0.0, 0.0, 1.0], c.border_muted)
         .child(header)
         .children(channel.map(|ch| small(ch.name.clone(), c.text_muted).truncate().w_full()))
         .child(actions)
@@ -1471,11 +1477,11 @@ fn document_tile(file: &ChannelFile, detail: String) -> El {
         .px(space::MD)
         .gap(space::MD)
         .items_center()
-        .radius(RADIUS)
+        .radius(CARD_RADIUS)
         .fill(kit().c.layer_01)
         .hover_fill(kit().c.layer_02)
         .help(a.name.clone())
-        .child(widgets::icon(Icon::File, 20.0, kit().c.text_accent))
+        .child(widgets::icon(&icons::FILE, 20.0, kit().c.text_accent))
         .child(name_over(&a.name, detail));
     opens(tile, file)
 }
@@ -1494,7 +1500,7 @@ fn video_tile(files: &Files, file: &ChannelFile, poster: Option<&Pixels>) -> El 
         .center()
         .role("button")
         .label(format!("Play {}", a.name))
-        .child(widgets::icon(Icon::Play, 14.0, ink));
+        .child(widgets::icon(&icons::PLAY, 14.0, ink));
     if available {
         let video = file.clone();
         play = play
@@ -1532,8 +1538,8 @@ fn video_tile(files: &Files, file: &ChannelFile, poster: Option<&Pixels>) -> El 
     col()
         .w_full()
         .max_w(TILE_W)
-        .radius(DIALOG_RADIUS - 4.0)
-        .clip_rounded(DIALOG_RADIUS - 4.0)
+        .radius(CARD_RADIUS)
+        .clip_rounded(CARD_RADIUS)
         .fill(kit().c.layer_01)
         .child(screen.child(play))
         .child(footer)
@@ -1581,8 +1587,8 @@ pub(super) fn staged(app: &App, _ui: &mut Ui) -> Option<El> {
             .px(space::SM)
             .py(space::XS)
             .radius(RADIUS)
-            .fill(kit().c.layer_01)
-            .child(widgets::icon(Icon::File, 16.0, kit().c.text_accent))
+            .fill(kit().c.layer_02)
+            .child(widgets::icon(&icons::FILE, 16.0, kit().c.text_accent))
             .child(name_over(&file.name, size_label(file.size)))
             .child(
                 ghost("Remove")
@@ -1617,7 +1623,7 @@ fn staged_tile(i: usize, file: &Staged, pixels: &Pixels) -> El {
         .label(format!("Remove {}", file.name))
         .help("Remove image")
         .on_press(move |app: &mut App| app.files.unstage(i))
-        .child(widgets::icon(Icon::Cross, 11.0, theme::on_accent()));
+        .child(widgets::icon(&icons::CLOSE, 11.0, theme::on_accent()));
     col()
         .key(format!("staged-{i}"))
         .size(STAGED_TILE, STAGED_TILE)
@@ -1651,14 +1657,14 @@ pub(super) fn file_detail(app: &App, ui: &mut Ui) {
 
     let edit = rights.edit.then(|| {
         let target = file.clone();
-        widgets::icon_button(Icon::Pencil, "Edit file")
+        widgets::icon_button(&icons::EDIT, "Edit file")
             .on_press(move |app: &mut App| app.act_on_post(PostAction::Edit(Owned::File(target.clone()))))
             .build(kit())
             .key("file-detail-edit")
     });
     let delete = rights.delete.then(|| {
         let target = file.clone();
-        widgets::icon_button(Icon::Trash, "Delete file")
+        widgets::icon_button(&icons::TRASH, "Delete file")
             .variant(IconButtonVariant::GhostDanger)
             .on_press(move |app: &mut App| {
                 app.act_on_post(PostAction::Delete(Owned::File(target.clone())));
@@ -2035,8 +2041,6 @@ mod tests {
         assert!(rt.state.files.detail.is_none(), "and closes the file");
     }
 
-    /// The channel's files open in a panel beside the chat and its
-    /// composer, as egui's side panel did, not in a band above them.
     #[test]
     fn the_channel_files_sit_beside_the_chat() {
         let mut app = harness::attachment_thread();

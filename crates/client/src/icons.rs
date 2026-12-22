@@ -1,358 +1,84 @@
-//! Tiny vector icons (outline style) drawn as Rune shapes: no font or image
-//! assets, sharp at any scale. Coordinates use a 24×24 grid that the shape's
-//! view box stretches to the element's size.
+use rune::{Color, El};
 
-use std::f32::consts::PI;
+pub use rune::Icon;
+pub use rune_theme_opencode::icons::{
+    ARROW_RIGHT, ARROW_UP, CHECK, CHEVRON_DOWN, CHEVRON_RIGHT, CIRCLE_BAN_SIGN as BAN, CLOSE, COMMENT as CHAT, COPY,
+    DOWNLOAD as UPDATE, EDIT, EYE, FILE_DOCUMENT as FILE, GLOBE, INFO, LOCK, MINUS, OUTLINE_DOTS as DOTS,
+    OUTLINE_MAXIMIZE as FULL_SCREEN, PLUS, SLIDERS, TRASH, WAVEFORM,
+};
 
-use rune::{Color, El, LineCap, Shape, canvas};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Icon {
-    Speaker,
-    Mic,
-    MicOff,
-    MicLocked,
-    Headphones,
-    HeadphonesOff,
-    Moon,
-    ChevronRight,
-    Sliders,
-    Lock,
-    Shield,
-    Star,
-    Dots,
-    ChevronDown,
-    Eye,
-    Check,
-    Cross,
-    Dash,
-    Crown,
-    SpeakerPlus,
-    Screen,
-    Window,
-    Globe,
-    ScreenStop,
-    Update,
-    Plus,
-    Key,
-    Power,
-    Copy,
-    ArrowRight,
-    ArrowUp,
-    ArrowDown,
-    Pencil,
-    Trash,
-    Chat,
-    File,
-    Bell,
-    Kick,
-    Ban,
-    Warning,
-    /// Four corners pointing out: fill the screen.
-    FullScreen,
-    /// Four corners pointing in: back from full screen.
-    ExitFullScreen,
-    /// Four squares: every screen side by side.
-    Grid,
-    /// A solid triangle pointing right: play a video.
-    Play,
+pub fn icon(icon: &'static Icon, size: f32, color: Color) -> El {
+    rune::icon(icon, size).color(color)
 }
 
-/// The icon as an element `size` points square, drawn in `color`.
-pub fn icon(icon: Icon, size: f32, color: Color) -> El {
-    canvas(shape(icon, color, (size / 24.0 * 2.0).clamp(1.2, 2.2))).size(size, size)
+macro_rules! lines {
+    ($($(#[$doc:meta])* $name:ident, $id:literal, $path:literal;)*) => {
+        $($(#[$doc])* pub static $name: Icon = Icon {
+            name: concat!("t7-", $id),
+            view: 16.0,
+            body: concat!(
+                r#"<path d=""#,
+                $path,
+                r#"" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+            ),
+        };)*
+    };
 }
 
-/// The icon's strokes on the 24×24 grid, `width` points wide whatever the size.
-pub fn shape(icon: Icon, color: Color, width: f32) -> Shape {
-    let mut pen = Pen { shape: Shape::new().view_box(24.0, 24.0), width, color };
-    draw(&mut pen, icon);
-    pen.shape
+lines! {
+    MIC, "mic", "M8 1.5C9.38 1.5 10.5 2.62 10.5 4V7C10.5 8.38 9.38 9.5 8 9.5C6.62 9.5 5.5 8.38 5.5 7V4C5.5 2.62 6.62 1.5 8 1.5ZM2.5 7C2.5 10.04 4.96 12.5 8 12.5C11.04 12.5 13.5 10.04 13.5 7M8 12.5V14.5";
+    MIC_OFF, "mic-off", "M10.5 6.5V4C10.5 2.62 9.38 1.5 8 1.5C6.9 1.5 5.96 2.21 5.63 3.2M5.5 6V7C5.5 8.38 6.62 9.5 8 9.5C8.4 9.5 8.78 9.4 9.11 9.24M2.5 7C2.5 10.04 4.96 12.5 8 12.5C9.23 12.5 10.37 12.1 11.29 11.41M13.5 7C13.5 7.82 13.32 8.6 13 9.3M8 12.5V14.5M1.5 1.5L14.5 14.5";
+    MIC_LOCKED, "mic-locked", "M5.5 1.5C6.6 1.5 7.5 2.4 7.5 3.5V6.5C7.5 7.6 6.6 8.5 5.5 8.5C4.4 8.5 3.5 7.6 3.5 6.5V3.5C3.5 2.4 4.4 1.5 5.5 1.5ZM1.5 7C1.5 9.21 3.29 11 5.5 11C6 11 6.5 10.9 7 10.7M5.5 11V13.5M9.5 10.5H14.5V14.5H9.5V10.5ZM10.5 10.5V9C10.5 8.17 11.17 7.5 12 7.5C12.83 7.5 13.5 8.17 13.5 9V10.5";
+    HEADPHONES, "headphones", "M1.5 9.5V8C1.5 4.41 4.41 1.5 8 1.5C11.59 1.5 14.5 4.41 14.5 8V9.5M1.5 9.5H4.5V14.5H1.5V9.5ZM11.5 9.5H14.5V14.5H11.5V9.5Z";
+    HEADPHONES_OFF, "headphones-off", "M1.5 9.5V8C1.5 6.42 2.06 4.98 3 3.86M5.2 2.14C6.05 1.73 7 1.5 8 1.5C11.59 1.5 14.5 4.41 14.5 8V11M1.5 9.5H4.5V14.5H1.5V9.5ZM11.5 11.5V14.5H14.2M1.5 1.5L14.5 14.5";
+    SPEAKER, "speaker", "M8.5 2.5V13.5L4.5 10.5H1.5V5.5H4.5L8.5 2.5ZM11 5.5C11.63 6.17 12 7.04 12 8C12 8.96 11.63 9.83 11 10.5M13 3.5C13.94 4.72 14.5 6.29 14.5 8C14.5 9.71 13.94 11.28 13 12.5";
+    SPEAKER_PLUS, "speaker-plus", "M8.5 2.5V13.5L4.5 10.5H1.5V5.5H4.5L8.5 2.5ZM10.5 8H14.5M12.5 6V10";
+    SCREEN, "screen", "M1.5 2.5H14.5V11.5H1.5V2.5ZM8 11.5V14.5M4.5 14.5H11.5M8 9.5V4.5M6 6.5L8 4.5L10 6.5";
+    SCREEN_STOP, "screen-stop", "M1.5 2.5H14.5V11.5H1.5V2.5ZM8 11.5V14.5M4.5 14.5H11.5M6.5 5.5H9.5V8.5H6.5V5.5Z";
+    SIDEBAR, "sidebar", "M1.5 2.5H14.5V13.5H1.5V2.5ZM5.5 2.5V13.5";
+    WINDOW, "window", "M1.5 2.5H14.5V13.5H1.5V2.5ZM1.5 5.5H14.5";
+    GRID, "grid", "M2.5 2.5H6.5V6.5H2.5V2.5ZM9.5 2.5H13.5V6.5H9.5V2.5ZM2.5 9.5H6.5V13.5H2.5V9.5ZM9.5 9.5H13.5V13.5H9.5V9.5Z";
+    EXIT_FULL_SCREEN, "exit-full-screen", "M5.5 2.5V5.5H2.5M10.5 2.5V5.5H13.5M13.5 10.5H10.5V13.5M5.5 13.5V10.5H2.5";
+    ARROW_DOWN, "arrow-down", "M8 3.5V12.5M4.5 9L8 12.5L11.5 9";
+    MOON, "moon", "M13.5 9.6C12.8 9.87 12.03 10 11.25 10C8.35 10 6 7.65 6 4.75C6 3.97 6.13 3.2 6.4 2.5C4.1 3.18 2.5 5.3 2.5 7.8C2.5 10.95 5.05 13.5 8.2 13.5C10.7 13.5 12.82 11.9 13.5 9.6Z";
+    STAR, "star", "M8 2L9.7 6.25L14.28 6.56L10.76 9.5L11.88 13.94L8 11.5L4.12 13.94L5.24 9.5L1.72 6.56L6.3 6.25Z";
+    CROWN, "crown", "M1.5 12.5V4.5L5 8L8 3L11 8L14.5 4.5V12.5H1.5Z";
+    SHIELD, "shield", "M8 1.5L13.5 3.5V7.5C13.5 10.8 11.2 13.2 8 14.5C4.8 13.2 2.5 10.8 2.5 7.5V3.5L8 1.5Z";
+    KEY, "key", "M8.5 11C8.5 12.93 6.93 14.5 5 14.5C3.07 14.5 1.5 12.93 1.5 11C1.5 9.07 3.07 7.5 5 7.5C6.93 7.5 8.5 9.07 8.5 11ZM7.5 8.5L14.5 1.5M10.5 5.5L13 8M12.5 3.5L14.5 5.5";
+    POWER, "power", "M11.5 4.26C12.72 5.26 13.5 6.79 13.5 8.5C13.5 11.54 11.04 14 8 14C4.96 14 2.5 11.54 2.5 8.5C2.5 6.79 3.28 5.26 4.5 4.26M8 1.5V7.5";
+    KEYBOARD, "keyboard", "M1.5 3.5H14.5V12.5H1.5V3.5ZM4.5 6.5V6.51M7 6.5V6.51M9 6.5V6.51M11.5 6.5V6.51M5 9.5H11";
+    BELL, "bell", "M2.5 11.5L4 9.5V6C4 3.79 5.79 2 8 2C10.21 2 12 3.79 12 6V9.5L13.5 11.5H2.5ZM6.5 14H9.5";
+    KICK, "kick", "M9.5 2.5H2.5V13.5H9.5M6.5 8H14.5M11.5 5L14.5 8L11.5 11";
+    WARNING, "warning", "M8 2L14.5 13.5H1.5L8 2ZM8 6.5V9.5M8 11.5V11.51";
 }
 
-struct Pen {
-    shape: Shape,
-    width: f32,
-    color: Color,
-}
-
-impl Pen {
-    fn poly(&mut self, pts: &[(f32, f32)], closed: bool) {
-        let points: Vec<[f32; 2]> = pts.iter().map(|&(x, y)| [x, y]).collect();
-        let shape = std::mem::take(&mut self.shape);
-        self.shape = shape.stroke_with(points, closed, self.width, LineCap::Round, self.color);
-    }
-
-    fn arc_points(cx: f32, cy: f32, r: f32, from_deg: f32, to_deg: f32) -> Vec<(f32, f32)> {
-        let steps = ((to_deg - from_deg).abs() / 10.0).ceil().max(2.0) as usize;
-        (0..=steps)
-            .map(|i| {
-                let a = (from_deg + (to_deg - from_deg) * i as f32 / steps as f32) * PI / 180.0;
-                (cx + r * a.cos(), cy + r * a.sin())
-            })
-            .collect()
-    }
-
-    fn ellipse_points(cx: f32, cy: f32, rx: f32, ry: f32) -> Vec<(f32, f32)> {
-        (0..36)
-            .map(|i| {
-                let a = i as f32 * 10.0 * PI / 180.0;
-                (cx + rx * a.cos(), cy + ry * a.sin())
-            })
-            .collect()
-    }
-
-    fn arc(&mut self, cx: f32, cy: f32, r: f32, from_deg: f32, to_deg: f32) {
-        self.poly(&Self::arc_points(cx, cy, r, from_deg, to_deg), false);
-    }
-
-    /// A solid shape, for the rare icon that isn't drawn in lines.
-    fn solid(&mut self, pts: &[(f32, f32)]) {
-        let points: Vec<[f32; 2]> = pts.iter().map(|&(x, y)| [x, y]).collect();
-        let shape = std::mem::take(&mut self.shape);
-        self.shape = shape.fill(points, self.color);
-    }
-
-    fn line(&mut self, a: (f32, f32), b: (f32, f32)) {
-        self.poly(&[a, b], false);
-    }
-
-    /// Rounded rectangle outline.
-    fn rrect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) {
-        let mut pts = Vec::new();
-        pts.extend(Self::arc_points(x1 - r, y0 + r, r, -90.0, 0.0));
-        pts.extend(Self::arc_points(x1 - r, y1 - r, r, 0.0, 90.0));
-        pts.extend(Self::arc_points(x0 + r, y1 - r, r, 90.0, 180.0));
-        pts.extend(Self::arc_points(x0 + r, y0 + r, r, 180.0, 270.0));
-        self.poly(&pts, true);
-    }
-}
-
-fn draw(pen: &mut Pen, icon: Icon) {
-    match icon {
-        Icon::Speaker => {
-            pen.poly(&[(3.0, 9.0), (7.0, 9.0), (12.0, 5.0), (12.0, 19.0), (7.0, 15.0), (3.0, 15.0)], true);
-            pen.arc(12.0, 12.0, 4.5, -45.0, 45.0);
-            pen.arc(12.0, 12.0, 8.5, -45.0, 45.0);
-        }
-        Icon::Mic | Icon::MicOff => {
-            pen.rrect(9.0, 2.0, 15.0, 15.0, 3.0);
-            pen.arc(12.0, 11.0, 7.0, 0.0, 180.0);
-            pen.line((12.0, 18.0), (12.0, 22.0));
-            if icon == Icon::MicOff {
-                pen.line((3.0, 3.0), (21.0, 21.0));
-            }
-        }
-        Icon::Headphones | Icon::HeadphonesOff => {
-            pen.arc(12.0, 13.0, 9.0, 180.0, 360.0);
-            pen.line((3.0, 13.0), (3.0, 18.0));
-            pen.line((21.0, 13.0), (21.0, 18.0));
-            pen.rrect(3.0, 14.0, 8.0, 21.0, 2.0);
-            pen.rrect(16.0, 14.0, 21.0, 21.0, 2.0);
-            if icon == Icon::HeadphonesOff {
-                pen.line((2.0, 2.0), (22.0, 22.0));
-            }
-        }
-        Icon::Sliders => {
-            for (y, knob) in [(6.0, 15.0), (12.0, 8.0), (18.0, 17.0)] {
-                pen.line((3.0, y), (knob - 2.5, y));
-                pen.line((knob + 2.5, y), (21.0, y));
-                pen.poly(&Pen::arc_points(knob, y, 2.5, 0.0, 360.0), true);
-            }
-        }
-        Icon::MicLocked => {
-            pen.rrect(5.0, 2.0, 10.5, 12.0, 2.75);
-            pen.arc(7.75, 9.0, 5.0, 0.0, 180.0);
-            pen.line((7.75, 14.0), (7.75, 20.0));
-            pen.rrect(14.0, 14.5, 22.0, 21.5, 1.5);
-            pen.arc(18.0, 14.5, 2.6, 180.0, 360.0);
-        }
-        Icon::Lock => {
-            pen.rrect(5.0, 11.0, 19.0, 21.0, 2.0);
-            pen.arc(12.0, 11.0, 4.0, 180.0, 360.0);
-        }
-        Icon::Shield => pen.poly(
-            &[(12.0, 2.5), (20.0, 5.5), (20.0, 11.0), (17.5, 17.0), (12.0, 21.5), (6.5, 17.0), (4.0, 11.0), (4.0, 5.5)],
-            true,
-        ),
-        Icon::Star => {
-            let points: Vec<(f32, f32)> = (0..10)
-                .map(|i| {
-                    let r = if i % 2 == 0 { 10.0 } else { 4.2 };
-                    let a = (-90.0 + i as f32 * 36.0) * PI / 180.0;
-                    (12.0 + r * a.cos(), 12.8 + r * a.sin())
-                })
-                .collect();
-            pen.poly(&points, true);
-        }
-        Icon::Dots => {
-            for x in [5.0, 12.0, 19.0] {
-                pen.poly(&Pen::arc_points(x, 12.0, 1.5, 0.0, 360.0), true);
-            }
-        }
-        Icon::ChevronRight => pen.poly(&[(9.0, 6.0), (15.0, 12.0), (9.0, 18.0)], false),
-        Icon::ChevronDown => pen.poly(&[(6.0, 9.0), (12.0, 15.0), (18.0, 9.0)], false),
-        Icon::Eye => {
-            let mut lids = Pen::arc_points(12.0, 21.0, 12.0, 225.0, 315.0);
-            lids.extend(Pen::arc_points(12.0, 4.0, 12.0, 45.0, 135.0));
-            pen.poly(&lids, true);
-            pen.poly(&Pen::arc_points(12.0, 12.5, 2.8, 0.0, 360.0), true);
-        }
-        Icon::Check => pen.poly(&[(5.0, 12.5), (10.0, 17.5), (19.0, 7.0)], false),
-        Icon::Cross => {
-            pen.line((6.5, 6.5), (17.5, 17.5));
-            pen.line((17.5, 6.5), (6.5, 17.5));
-        }
-        Icon::Dash => pen.line((6.5, 12.0), (17.5, 12.0)),
-        Icon::SpeakerPlus => {
-            pen.poly(&[(2.0, 9.0), (6.0, 9.0), (11.0, 5.0), (11.0, 19.0), (6.0, 15.0), (2.0, 15.0)], true);
-            pen.line((14.5, 12.0), (21.5, 12.0));
-            pen.line((18.0, 8.5), (18.0, 15.5));
-        }
-        Icon::Window => {
-            pen.rrect(3.0, 4.0, 21.0, 20.0, 2.0);
-            pen.line((3.0, 9.0), (21.0, 9.0));
-        }
-        Icon::Globe => {
-            pen.poly(&Pen::arc_points(12.0, 12.0, 9.0, 0.0, 360.0), true);
-            pen.poly(&Pen::ellipse_points(12.0, 12.0, 4.0, 9.0), true);
-            pen.line((3.0, 12.0), (21.0, 12.0));
-        }
-        Icon::Screen | Icon::ScreenStop => {
-            pen.rrect(2.5, 4.0, 21.5, 17.0, 2.0);
-            pen.line((12.0, 17.0), (12.0, 20.5));
-            pen.line((8.0, 20.5), (16.0, 20.5));
-            if icon == Icon::Screen {
-                pen.line((12.0, 14.0), (12.0, 7.5));
-                pen.poly(&[(9.0, 10.0), (12.0, 7.0), (15.0, 10.0)], false);
-            } else {
-                pen.rrect(9.5, 8.0, 14.5, 13.0, 0.8);
-            }
-        }
-        Icon::Update => {
-            pen.line((12.0, 3.5), (12.0, 14.5));
-            pen.poly(&[(7.5, 10.0), (12.0, 14.5), (16.5, 10.0)], false);
-            pen.poly(&[(3.5, 15.0), (3.5, 20.0), (20.5, 20.0), (20.5, 15.0)], false);
-        }
-        Icon::Plus => {
-            pen.line((12.0, 5.0), (12.0, 19.0));
-            pen.line((5.0, 12.0), (19.0, 12.0));
-        }
-        Icon::Key => {
-            pen.poly(&Pen::arc_points(8.0, 16.0, 4.5, 0.0, 360.0), true);
-            pen.line((11.2, 12.8), (20.0, 4.0));
-            pen.line((16.5, 7.5), (19.0, 10.0));
-            pen.line((14.0, 10.0), (16.0, 12.0));
-        }
-        Icon::Power => {
-            pen.arc(12.0, 13.0, 8.0, -55.0, 235.0);
-            pen.line((12.0, 3.0), (12.0, 12.0));
-        }
-        Icon::Copy => {
-            pen.rrect(8.5, 8.5, 20.0, 20.0, 2.0);
-            pen.poly(&[(8.5, 15.5), (4.0, 15.5), (4.0, 4.0), (15.5, 4.0), (15.5, 8.5)], false);
-        }
-        Icon::ArrowRight => {
-            pen.line((4.0, 12.0), (19.0, 12.0));
-            pen.poly(&[(13.0, 6.0), (19.0, 12.0), (13.0, 18.0)], false);
-        }
-        Icon::ArrowUp => {
-            pen.line((12.0, 20.0), (12.0, 5.0));
-            pen.poly(&[(6.0, 11.0), (12.0, 5.0), (18.0, 11.0)], false);
-        }
-        Icon::ArrowDown => {
-            pen.line((12.0, 4.0), (12.0, 19.0));
-            pen.poly(&[(6.0, 13.0), (12.0, 19.0), (18.0, 13.0)], false);
-        }
-        Icon::Pencil => {
-            pen.poly(&[(4.0, 20.0), (5.0, 15.0), (16.0, 4.0), (20.0, 8.0), (9.0, 19.0)], true);
-            pen.line((13.5, 6.5), (17.5, 10.5));
-        }
-        Icon::Trash => {
-            pen.line((4.0, 6.5), (20.0, 6.5));
-            pen.poly(&[(9.5, 6.5), (9.5, 3.5), (14.5, 3.5), (14.5, 6.5)], false);
-            pen.poly(&[(6.0, 6.5), (7.0, 20.5), (17.0, 20.5), (18.0, 6.5)], false);
-        }
-        Icon::File => {
-            pen.poly(&[(5.0, 2.0), (14.0, 2.0), (19.0, 7.0), (19.0, 22.0), (5.0, 22.0)], true);
-            pen.poly(&[(14.0, 2.0), (14.0, 7.0), (19.0, 7.0)], false);
-        }
-        Icon::Chat => pen
-            .poly(&[(3.5, 5.0), (20.5, 5.0), (20.5, 16.0), (11.0, 16.0), (6.5, 20.0), (6.5, 16.0), (3.5, 16.0)], true),
-        Icon::Bell => {
-            let mut pts = vec![(5.0, 17.5), (6.5, 15.5)];
-            pts.extend(Pen::arc_points(12.0, 10.5, 5.5, 180.0, 360.0));
-            pts.extend([(17.5, 15.5), (19.0, 17.5)]);
-            pen.poly(&pts, true);
-            pen.line((10.0, 20.5), (14.0, 20.5));
-        }
-        Icon::Kick => {
-            pen.poly(&[(13.0, 4.0), (5.0, 4.0), (5.0, 20.0), (13.0, 20.0)], false);
-            pen.line((10.0, 12.0), (20.5, 12.0));
-            pen.poly(&[(16.5, 8.0), (20.5, 12.0), (16.5, 16.0)], false);
-        }
-        Icon::Ban => {
-            pen.poly(&Pen::arc_points(12.0, 12.0, 8.5, 0.0, 360.0), true);
-            pen.line((6.0, 18.0), (18.0, 6.0));
-        }
-        Icon::Warning => {
-            pen.poly(&[(12.0, 3.5), (21.5, 20.0), (2.5, 20.0)], true);
-            pen.line((12.0, 9.5), (12.0, 14.0));
-            pen.line((12.0, 16.8), (12.0, 17.2));
-        }
-        Icon::FullScreen | Icon::ExitFullScreen => {
-            let (near, far, arm) = (3.5, 20.5, 6.0);
-            for (x, y, dx, dy) in
-                [(near, near, 1.0, 1.0), (far, near, -1.0, 1.0), (near, far, 1.0, -1.0), (far, far, -1.0, -1.0)]
-            {
-                if icon == Icon::ExitFullScreen {
-                    let (ex, ey) = (x + dx * arm, y + dy * arm);
-                    pen.poly(&[(x, ey), (ex, ey), (ex, y)], false);
-                } else {
-                    pen.poly(&[(x, y + dy * arm), (x, y), (x + dx * arm, y)], false);
-                }
-            }
-        }
-        Icon::Play => pen.solid(&[(7.0, 4.0), (20.0, 12.0), (7.0, 20.0)]),
-        Icon::Grid => {
-            let (start, cell, gap) = (4.0, 7.0, 2.0);
-            for (col, row) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
-                let (x, y) = (start + col * (cell + gap), start + row * (cell + gap));
-                pen.poly(&[(x, y), (x + cell, y), (x + cell, y + cell), (x, y + cell)], true);
-            }
-        }
-        Icon::Crown => pen
-            .poly(&[(3.0, 18.5), (3.0, 7.5), (8.0, 12.0), (12.0, 5.0), (16.0, 12.0), (21.0, 7.5), (21.0, 18.5)], true),
-        Icon::Moon => {
-            // Crescent: big circle arc from (21,12) round to (12,3), back along a smaller arc.
-            let mut pts = Pen::arc_points(12.0, 12.0, 9.0, 0.0, 270.0);
-            pts.extend(Pen::arc_points(16.5, 7.5, 6.36, 225.0, 45.0));
-            pen.poly(&pts, true);
-        }
-    }
-}
+pub static PLAY: Icon =
+    Icon { name: "t7-play", view: 16.0, body: r#"<path d="M5 3L13 8L5 13V3Z" fill="currentColor"/>"# };
 
 #[cfg(test)]
 mod tests {
     use rune::tooling::headless::HeadlessStepperConfig;
-    use rune::{AppSpec, Cx, row};
+    use rune::{AppSpec, Cx, col, row};
 
     use super::*;
 
-    const SIZE: (f32, f32) = (64.0, 32.0);
+    const SIZE: (f32, f32) = (64.0, 48.0);
 
     struct Page;
 
-    /// The share icon at half opacity, as a greyed-out button shows it.
-    fn greyed_out(_: &Page, _: &mut Cx<Page>) -> El {
-        let icon = icon(Icon::Screen, 16.0, Color::WHITE);
-        row().w_full().h_full().fill(Color::BLACK).center().child(row().child(icon).layer_opacity(0.5))
+    fn faded(_: &Page, _: &mut Cx<Page>) -> El {
+        let icons = [&SCREEN, &MIC_OFF, &HEADPHONES_OFF, &CLOSE];
+        let ink = icons.map(|i| icon(i, 16.0, Color::WHITE.alpha(0.5)));
+        let button = icons.map(|i| row().child(icon(i, 16.0, Color::WHITE)).opacity(0.5));
+        let line = || row().w_full().grow(1.0).center();
+        let both = col().w_full().h_full().fill(Color::BLACK);
+        both.child(line().children(ink)).child(line().children(button))
     }
 
     #[test]
-    fn a_greyed_out_icon_is_no_brighter_where_its_lines_cross() {
+    fn a_faded_icon_is_no_brighter_where_its_lines_cross() {
         let config = HeadlessStepperConfig { size: Some(SIZE), scale: 2.0, ..Default::default() };
-        let app = rune::App::new(AppSpec::new("Icon", SIZE, || Page, greyed_out));
+        let app = rune::App::new(AppSpec::new("Icon", SIZE, || Page, faded));
         let mut stepper = match app.headless_stepper(config) {
             Ok(stepper) => stepper,
             // CI's Linux machine has no GPU, not even a software one.
@@ -361,7 +87,10 @@ mod tests {
         };
         stepper.step_frames(3).expect("frames");
         let frame = stepper.read_rgba_buffer().expect("the frame");
-        let brightest = frame.bytes.as_chunks::<4>().0.iter().map(|pixel| pixel[0]).max().expect("pixels");
-        assert!((120..=136).contains(&brightest), "half of white is about 128, but a pixel is {brightest}");
+        let (pixels, _) = frame.bytes.as_chunks::<4>();
+        for (half, what) in pixels.chunks(pixels.len() / 2).zip(["see-through ink", "a greyed-out button"]) {
+            let brightest = half.iter().map(|pixel| pixel[0]).max().expect("pixels");
+            assert!((120..=136).contains(&brightest), "{what}: half of white is about 128, not {brightest}");
+        }
     }
 }

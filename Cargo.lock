@@ -2366,6 +2366,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-theme-opencode"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=640520839402b30ab448e1682da2adc54e84e5c3#640520839402b30ab448e1682da2adc54e84e5c3"
+dependencies = [
+ "rune",
+ "rune-json",
+ "rune-kit-core",
+]
+
+[[package]]
 name = "rune-time"
 version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=640520839402b30ab448e1682da2adc54e84e5c3#640520839402b30ab448e1682da2adc54e84e5c3"
@@ -2956,6 +2966,7 @@ dependencies = [
  "rcgen",
  "rune",
  "rune-kit",
+ "rune-theme-opencode",
  "serde",
  "serde_json",
  "sha2",

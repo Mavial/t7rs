@@ -13,8 +13,8 @@ use super::chat::{Line, LineKind, Target};
 use super::root::{DialogKind, Ui};
 use super::shortcuts::{EDITOR, EDITOR_NAME};
 use super::widgets;
-use crate::icons::Icon;
-use crate::theme::{self, kit, space};
+use crate::icons;
+use crate::theme::{self, CARD_RADIUS, RADIUS, kit, space};
 
 /// A message the server keeps.
 #[derive(Clone, Debug)]
@@ -277,12 +277,12 @@ pub(super) fn toolbar(key: &str, rights: Rights, picked: Picked<'_>, target: Tar
         .pin(None, Some(-(TOOL / 2.0 + 2.0)), Some(space::MD), None)
         .padding(2.0)
         .gap(space::XXS)
-        .radius(7.0)
+        .radius(RADIUS + 2.0)
         .fill(c.layer_02)
-        .border(1.0, c.border_strong)
+        .border(1.0, c.border_base)
         .group_opacity(if lit { 1.0 } else { 0.0 }, 1.0)
-        .children(rights.edit.then(|| button(Icon::Pencil, "Edit", true)))
-        .children(rights.delete.then(|| button(Icon::Trash, "Delete", false)));
+        .children(rights.edit.then(|| button(&icons::EDIT, "Edit", true)))
+        .children(rights.delete.then(|| button(&icons::TRASH, "Delete", false)));
     kit().elevate(tools, &kit().elevation.floating)
 }
 
@@ -300,12 +300,12 @@ pub(super) fn post_menu(
 ) -> Menu {
     let noun = picked.noun();
     let edit = rights.edit.then(|| {
-        widgets::menu_item(&format!("Edit {noun}"), Icon::Pencil, false)
+        widgets::menu_item(&format!("Edit {noun}"), &icons::EDIT, false)
             .key("menu-message-edit")
             .on_select(move |app: &mut App| app.act_on(target, true))
     });
     let delete = rights.delete.then(|| {
-        widgets::menu_item(&format!("Delete {noun}…"), Icon::Trash, true)
+        widgets::menu_item(&format!("Delete {noun}…"), &icons::TRASH, true)
             .key("menu-message-delete")
             .on_select(move |app: &mut App| app.act_on(target, false))
     });
@@ -336,7 +336,7 @@ pub(super) fn editor(editing: &Editing, keys: &EditKeys) -> El {
                     .gap(space::MD)
                     .items_center()
                     .max_w(360.0)
-                    .child(widgets::icon(Icon::File, 16.0, c.icon_muted))
+                    .child(widgets::icon(&icons::FILE, 16.0, c.icon_muted))
                     .child(field.grow(1.0).min_w(0.0)),
             )
             .children(error)
@@ -360,7 +360,7 @@ pub(super) fn editor(editing: &Editing, keys: &EditKeys) -> El {
     let field_box = col()
         .key("post-editor-box")
         .w_full()
-        .radius(8.0)
+        .radius(CARD_RADIUS)
         .fill(c.layer_01)
         .border(1.0, if focused { c.bg_accent } else { c.border_strong })
         .px(space::XS)
@@ -428,7 +428,7 @@ pub(super) fn delete_dialog(app: &App, ui: &mut Ui) {
             let header = row()
                 .gap(space::MD)
                 .items_baseline()
-                .child(text(name.to_owned()).font(theme::text().strong).color(theme::avatar_color(name)))
+                .child(text(name.to_owned()).font(theme::text().strong).color(theme::name_color(name)))
                 .child(text(time.to_owned()).font(theme::text().tiny).color(c.text_faint));
             let said = col().grow(1.0).min_w(0.0).gap(space::XXS).child(header).child(body);
             ("Delete this message?", row().gap(10.0).items_start().child(widgets::avatar(name, 24.0)).child(said))
@@ -438,7 +438,7 @@ pub(super) fn delete_dialog(app: &App, ui: &mut Ui) {
             let row = row()
                 .gap(space::MD)
                 .items_center()
-                .child(widgets::icon(Icon::File, 18.0, c.icon_muted))
+                .child(widgets::icon(&icons::FILE, 18.0, c.icon_muted))
                 .child(text(a.name.clone()).font(theme::text().body).color(c.text_base).truncate().shrink().min_w(0.0))
                 .child(text(super::files::size_label(a.size)).font(theme::text().small).color(c.text_faint));
             ("Delete this file?", col().child(row))
@@ -448,10 +448,9 @@ pub(super) fn delete_dialog(app: &App, ui: &mut Ui) {
         .key("dialog-delete-post-preview")
         .w_full()
         .px(space::LG)
-        .py(10.0)
-        .radius(8.0)
-        .fill(c.layer_01)
-        .border(1.0, c.border_base);
+        .py(space::LG)
+        .radius(CARD_RADIUS)
+        .fill(c.layer_01);
     let delete = widgets::danger("Delete")
         .on_press(|app: &mut App| app.delete_post())
         .build(kit())

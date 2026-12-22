@@ -19,6 +19,7 @@ use rune::tooling::headless::{HeadlessStepper, HeadlessStepperConfig};
 use rune::{Chrome, Env, KeyEvent, Runtime};
 use t7_proto::perms::{ChannelPerms, Member, Override, Perm, Permissions, Perms, RoleId, Roles, Setting};
 use t7_proto::tls::Fingerprint;
+use t7_proto::voice::{FRAME_SAMPLES, MAX_OPUS_PAYLOAD};
 use t7_proto::{
     BanInfo, ChannelInfo, ChannelKind, Chat, ClientInfo, ClientStatus, Identity, PROTOCOL_VERSION, S2C, ServerInfo,
     Speech,
@@ -33,6 +34,7 @@ use super::sharing::Watching;
 use super::shelf::Card;
 use super::voice::SettingsPage;
 use super::*;
+use crate::audio::Playback;
 use crate::bindings::{Binding, Chord};
 use crate::keys::{Key, Mods};
 use crate::settings::{Recent, Severity};
@@ -277,6 +279,45 @@ pub(super) fn connected() -> App {
         ),
     ];
     app.tabs[1].lines[2].edit(Some("two minutes, grabbing a drink".into()), None);
+    app
+}
+
+pub(super) struct Talker {
+    who: ClientId,
+    encoder: opus1::OpusEncoder,
+    seq: u32,
+}
+
+impl Talker {
+    pub(super) fn new(who: ClientId) -> Self {
+        let encoder =
+            opus1::OpusEncoder::new(opus1::SampleRate::Hz48000, opus1::Channels::Mono, opus1::Application::Voip)
+                .expect("an encoder");
+        Self { who, encoder, seq: 0 }
+    }
+
+    pub(super) fn say(&mut self, playback: &Playback, level: f32) {
+        let tone: Vec<f32> =
+            (0..FRAME_SAMPLES).map(|i| (std::f32::consts::TAU * i as f32 / 120.0).sin() * level).collect();
+        let mut packet = [0; MAX_OPUS_PAYLOAD];
+        let len = self.encoder.encode(&tone, FRAME_SAMPLES, &mut packet).expect("encoded");
+        playback.push(self.who, self.seq, &packet[..len]);
+        self.seq += 1;
+    }
+}
+
+fn talking() -> App {
+    let app = connected();
+    let playback = Arc::downgrade(&app.voice.playback);
+    std::thread::spawn(move || {
+        let mut talkers = [(2, 0.5), (6, 0.5), (10, 0.03)].map(|(who, level)| (Talker::new(who), level));
+        while let Some(playback) = playback.upgrade() {
+            for (talker, level) in &mut talkers {
+                talker.say(&playback, *level);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
     app
 }
 
@@ -859,6 +900,7 @@ pub(super) const SCENES: &[Scene] = &[
         app
     }),
     scene("57-shelf-small", SMALL, three_sharing),
+    scene("80-talking", LARGE, talking),
     scene("58-shelf-one-watching", LARGE, || {
         let mut app = connected();
         app.shelf.cards = vec![Card { sharer: 2, still: None, asked: Some(Instant::now()) }];

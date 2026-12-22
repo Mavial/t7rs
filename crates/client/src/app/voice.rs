@@ -2,6 +2,7 @@
 //! settings dialog with its pages (the key bindings page is in
 //! `key_bindings.rs`).
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread::JoinHandle;
@@ -18,10 +19,11 @@ use super::chat::LineKind;
 use super::key_bindings::{Capture, bindings_page};
 use super::root::{DialogKind, Ui};
 use super::sharing::QUALITIES;
-use super::widgets::{self, heading, hint, muted, section};
+use super::widgets::{self, Talk, VoiceRing, group, heading, muted, section, setting};
 use super::{App, Conn};
 use crate::audio::{AudioSettings, TxMode, VoiceSink};
 use crate::bindings::Action;
+use crate::icons::{self, Icon};
 use crate::sounds::{Pack, Sound};
 use crate::theme::{self, CONTROL_H, RADIUS, kit, space};
 use crate::update::Status;
@@ -44,8 +46,9 @@ pub(super) struct Voice {
     seen: Option<Instant>,
     rtt: Option<Duration>,
     connected_at: Option<Instant>,
-    /// What the window last showed: transmitting, who speaks, blocked.
-    shown: (bool, Vec<ClientId>, bool),
+    pub(super) mine: VoiceRing,
+    pub(super) others: HashMap<ClientId, VoiceRing>,
+    shown_blocked: bool,
     /// The settings dialog's pickers, number boxes and level meter.
     pub(super) controls: Controls,
 }
@@ -63,7 +66,9 @@ impl Voice {
             seen: None,
             rtt: None,
             connected_at: None,
-            shown: Default::default(),
+            mine: VoiceRing::default(),
+            others: HashMap::new(),
+            shown_blocked: false,
             controls: Controls::default(),
         }
     }
@@ -72,6 +77,7 @@ impl Voice {
     pub(super) fn connected(&mut self) {
         self.connected_at = Some(Instant::now());
         self.seen = None;
+        self.others.clear();
     }
 
     pub(super) fn disconnected(&mut self) {
@@ -99,8 +105,31 @@ impl Voice {
         !self.reachable() && self.connected_at.is_some_and(|t| t.elapsed() > VOICE_TIMEOUT)
     }
 
+    fn follow_voices(&mut self) -> Talk {
+        let heard = self.playback.sent_levels_db();
+        for &id in heard.keys() {
+            self.others.entry(id).or_default();
+        }
+        let mine = self.shared.transmitting().then(|| self.shared.level_db());
+        let mut talk = self.mine.follow(mine);
+        for (id, ring) in &mut self.others {
+            if ring.follow(heard.get(id).copied()) == Talk::StartedOrStopped {
+                talk = Talk::StartedOrStopped;
+            }
+        }
+        talk
+    }
+
+    fn talking(&self) -> bool {
+        self.mine.talking() || self.others.values().any(VoiceRing::talking)
+    }
+
     fn open_devices(&mut self, wake: &crate::Wake) {
         let closing = self.closing.take();
+        if cfg!(test) {
+            self.devices = Some(Devices::open(closing, || ()));
+            return;
+        }
         let (shared, playback, sink, wake) =
             (self.shared.clone(), self.playback.clone(), self.sink.clone(), wake.clone());
         self.devices = Some(Devices::open(closing, move || audio::Engine::start(&shared, &playback, sink, &wake)));
@@ -230,6 +259,17 @@ impl SettingsPage {
         }
     }
 
+    fn icon(self) -> &'static Icon {
+        match self {
+            Self::Voice => &icons::MIC,
+            Self::Cleanup => &icons::WAVEFORM,
+            Self::Notifications => &icons::BELL,
+            Self::Sharing => &icons::SCREEN,
+            Self::KeyBindings => &icons::KEYBOARD,
+            Self::About => &icons::INFO,
+        }
+    }
+
     /// The page's name in element keys: `settings-page-{slug}`.
     fn slug(self) -> &'static str {
         match self {
@@ -266,8 +306,7 @@ fn open_sounds_folder() {
 
 const SENSITIVITY_MIN_DB: f32 = -70.0;
 const SENSITIVITY_MAX_DB: f32 = -5.0;
-/// How often the level meter follows the microphone while it shows.
-const METER_EVERY: Duration = Duration::from_millis(33);
+const FOLLOW_VOICE: Duration = Duration::from_millis(33);
 
 impl App {
     pub(super) fn open_voice_settings(&mut self) {
@@ -316,21 +355,18 @@ impl App {
             v.close_devices();
             v.playback.clear_effects();
         }
-        // Talking rings fade out without any input event, so poll while anyone talks.
-        let mut speaking = v.playback.speaking();
-        speaking.sort_unstable();
-        let transmitting = v.shared.transmitting();
-        let talking = transmitting || !speaking.is_empty();
+        let blocked = v.blocked();
+        let talk = v.follow_voices();
+        let block_changed = std::mem::replace(&mut v.shown_blocked, blocked) != blocked;
+        let changed = talk == Talk::StartedOrStopped || block_changed;
+        let talking = v.talking();
         let unreachable = connected && !v.reachable();
-        let shown = (transmitting, speaking, v.blocked());
-        let changed = shown != v.shown;
-        v.shown = shown;
         let error = v.shared.take_error();
         if finishing && !connected {
             self.wake_after(Duration::from_millis(200));
         }
         if talking {
-            self.wake_after(Duration::from_millis(100));
+            self.wake_after(FOLLOW_VOICE);
         }
         if unreachable {
             self.wake_after(Duration::from_secs(1));
@@ -366,7 +402,7 @@ impl App {
             let shared = &self.voice.shared;
             controls.meter.set(sensitivity_fraction(shared.level_db()));
             controls.meter_fill.set(if shared.transmitting() { theme::green() } else { kit().c.text_faint });
-            self.wake_after(METER_EVERY);
+            self.wake_after(FOLLOW_VOICE);
         }
         changed
     }
@@ -412,15 +448,12 @@ fn sensitivity_fraction(db: f32) -> f32 {
     ((db - SENSITIVITY_MIN_DB) / (SENSITIVITY_MAX_DB - SENSITIVITY_MIN_DB)).clamp(0.0, 1.0)
 }
 
-const SETTINGS_H: f32 = 530.0;
+const SETTINGS_H: f32 = 560.0;
 /// Room kept above and below the settings in a short window.
 const AROUND_SETTINGS: f32 = 24.0;
-const NAV_W: f32 = 180.0;
-const NAV_ROW_H: f32 = 30.0;
+const NAV_W: f32 = 192.0;
 const NAV_GAP: f32 = 2.0;
-const PAGE_PAD_X: f32 = 22.0;
-/// The label column of a settings row, so every control starts at the same x.
-const ROW_LABEL_W: f32 = 104.0;
+const CONTROL_W: f32 = 280.0;
 /// The number box after a slider.
 const VALUE_W: f32 = 66.0;
 
@@ -445,7 +478,7 @@ pub(super) fn settings_dialog(app: &App, ui: &mut Ui) {
         SettingsPage::KeyBindings => bindings_page(app, dialog, ui),
         SettingsPage::About => about_page(app),
     };
-    let mut header = col().w_full().pl(space::SM).pb(space::LG).child(heading(page.title()));
+    let mut header = col().w_full().pb(space::XL).child(heading(page.title()));
     if !page.subtitle().is_empty() {
         header = header.child(muted(page.subtitle()).mt(space::XS));
     }
@@ -457,11 +490,7 @@ pub(super) fn settings_dialog(app: &App, ui: &mut Ui) {
         .min_h(0.0)
         .scroll(ScrollSpec::default())
         .transition(Transition::offset(0.0, 6.0).combined(Transition::opacity()))
-        // The page's left inset sits inside the scroll area, so a row's
-        // highlight can reach past the text it lights up.
-        .child(body.pl(space::SM).pr(space::MD).pb(space::XS))
-        // A page taller than the dialog fades at the cut edge and keeps its
-        // scroll bar showing, as egui's did.
+        .child(body.pr(space::XXL).pb(space::XS))
         .scroll_edge_fade(24.0)
         .scroll_bar_styled(
             ScrollBarStyle::from_kit(kit()).thumb(c.text_faint).thumb_hover(c.text_muted).always_visible(),
@@ -474,13 +503,11 @@ pub(super) fn settings_dialog(app: &App, ui: &mut Ui) {
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
-        .pl(PAGE_PAD_X - space::SM)
-        .pr(PAGE_PAD_X - space::MD)
-        .pt(space::XXL)
-        .pb(space::XXL)
+        .pl(space::XXL)
+        .py(space::XXL)
         .child(header)
         .child(body)
-        .child(row().w_full().pt(space::LG).pr(space::MD).justify_end().child(done));
+        .child(row().w_full().pt(space::LG).pr(space::XXL).justify_end().child(done));
     let content = row()
         .key("settings-content")
         .w_full()
@@ -488,13 +515,14 @@ pub(super) fn settings_dialog(app: &App, ui: &mut Ui) {
         .shrink()
         .min_h(0.0)
         .child(nav(page, recording))
-        .child(el().w(1.0).fill(c.border_base))
+        .child(el().w(1.0).fill(c.border_muted))
         .child(page_column)
         // A middle or side mouse button can be the hold-to-talk key.
         .on_button(|app: &mut App, button: PointerButton, _| app.mouse_button(button));
     widgets::dialog(DialogKind::Settings, "Settings")
         .header(false)
         .body_padded(false)
+        .body_scrollable(false)
         .height(SETTINGS_H)
         .layer_margin(AROUND_SETTINGS)
         .child(content)
@@ -508,60 +536,61 @@ fn nav(page: SettingsPage, recording: bool) -> El {
     let picked = SettingsPage::ALL.iter().position(|&p| p == page).unwrap_or(0);
     let highlight = el()
         .key("settings-nav-highlight")
-        .pin(Some(0.0), Some(picked as f32 * (NAV_ROW_H + NAV_GAP)), Some(0.0), None)
-        .h(NAV_ROW_H)
+        .pin(Some(0.0), Some(picked as f32 * (CONTROL_H + NAV_GAP)), Some(0.0), None)
+        .h(CONTROL_H)
         .radius(RADIUS)
-        .fill(c.layer_03);
+        .fill(c.pressed);
     let rows = col().w_full().gap(NAV_GAP).children(SettingsPage::ALL.map(|p| {
         let here = p == page;
+        let (ink, icon) = if here { (c.text_base, c.icon_base) } else { (c.text_muted, c.icon_muted) };
         let row = row()
             .key(format!("settings-page-{}", p.slug()))
             .w_full()
-            .h(NAV_ROW_H)
-            .px(10.0)
+            .h(CONTROL_H)
+            .px(space::MD)
+            .gap(space::MD)
             .items_center()
             .radius(RADIUS)
             .role("tab")
             .label(p.title())
             .checked(here)
-            .child(text(p.title()).font(theme::text().body).color(if here { c.text_base } else { c.text_muted }));
+            .child(widgets::icon(p.icon(), 16.0, icon))
+            .child(text(p.title()).font(theme::text().body).color(ink));
         match (here, recording) {
             (true, _) => row,
             (false, true) => row.opacity(0.45),
             (false, false) => row
-                .hover(c.layer_02)
+                .hover(c.hover)
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .on_press(move |app: &mut App| app.show_settings_page(p)),
         }
     }));
     let version =
-        text(format!("T7 {}", crate::update::VERSION)).font(theme::text().small).color(c.text_faint).ml(10.0).mt(14.0);
-    col().w(NAV_W).px(space::MD).py(space::XL).child(el().w_full().child(highlight).child(rows)).child(version)
+        text(format!("T7 {}", crate::update::VERSION)).font(theme::text().small).color(c.text_faint).px(space::MD);
+    col()
+        .w(NAV_W)
+        .px(space::MD)
+        .pt(space::XL)
+        .pb(space::XXL)
+        .gap(space::LG)
+        .child(el().w_full().child(highlight).child(rows))
+        .child(version)
 }
 
-/// A settings row: the label in a fixed column, then the control.
-fn setting_row(name: &str, control: El) -> El {
-    row()
-        .w_full()
-        .min_h(CONTROL_H)
-        .gap(space::MD)
-        .items_center()
-        .child(text(name.to_owned()).font(theme::text().body).color(kit().c.text_muted).w(ROW_LABEL_W))
-        .child(control.grow(1.0).min_w(0.0))
+pub(super) fn page(groups: impl IntoIterator<Item = El>) -> El {
+    col().w_full().gap(space::XL).children(groups)
 }
 
-/// A faint line under a row's control, lined up with it.
-fn row_hint(s: &str) -> El {
-    col().w_full().pl(ROW_LABEL_W + space::MD).pt(space::XXS).pb(space::XS).child(hint(s).w_full())
+pub(super) fn named(name: &str, group: El) -> El {
+    col().w_full().gap(space::MD).child(section(name).mt(0.0)).child(group)
 }
 
 /// A sound setting's switch, with a line under it saying what it does.
 fn described_switch(key: &str, on: bool, name: &str, note: &str, flip: fn(&mut AudioSettings)) -> El {
-    widgets::switch_row(key, name, Some(note), on, true, move |app: &mut App| app.change_audio(flip)).pb(space::MD)
+    widgets::switch_row(key, name, Some(note), on, true, move |app: &mut App| app.change_audio(flip))
 }
 
-/// A picker filling its row, as a field.
 fn picker(key: &str, options: Vec<SelectOption>, current: &str, shown: Option<String>) -> Select {
     Select::options(key.to_owned(), options)
         .current(Some(current))
@@ -598,31 +627,26 @@ fn device_picker(
 fn voice_page(app: &App, dialog: &SettingsDialog, ui: &mut Ui) -> El {
     let a = &app.settings.audio;
     let controls = &app.voice.controls;
-    let mut page = col().w_full();
-    page = page.child(section("Devices").mt(0.0)).child(setting_row(
-        "Microphone",
-        device_picker(
-            "settings-microphone",
-            a.input_device.as_deref(),
-            &dialog.inputs,
-            controls.microphone,
-            |app| &mut app.voice.controls.microphone,
-            |a, device| a.input_device = device,
-            ui,
-        ),
-    ));
-    page = page.child(setting_row(
-        "Speakers",
-        device_picker(
-            "settings-speakers",
-            a.output_device.as_deref(),
-            &dialog.outputs,
-            controls.speakers,
-            |app| &mut app.voice.controls.speakers,
-            |a, device| a.output_device = device,
-            ui,
-        ),
-    ));
+    let microphone = device_picker(
+        "settings-microphone",
+        a.input_device.as_deref(),
+        &dialog.inputs,
+        controls.microphone,
+        |app| &mut app.voice.controls.microphone,
+        |a, device| a.input_device = device,
+        ui,
+    );
+    let speakers = device_picker(
+        "settings-speakers",
+        a.output_device.as_deref(),
+        &dialog.outputs,
+        controls.speakers,
+        |app| &mut app.voice.controls.speakers,
+        |a, device| a.output_device = device,
+        ui,
+    );
+    let devices =
+        group([setting("Microphone", None, microphone.w(CONTROL_W)), setting("Speakers", None, speakers.w(CONTROL_W))]);
 
     let modes = [(TxMode::VoiceActivation, "Voice activation"), (TxMode::PushToTalk, "Push to talk")];
     let labels = modes.map(|(_, name)| name);
@@ -633,24 +657,20 @@ fn voice_page(app: &App, dialog: &SettingsDialog, ui: &mut Ui) -> El {
         .label("Talk with")
         .on_pick(move |app: &mut App, i, _| app.change_audio(|a| a.mode = modes[i].0))
         .build(kit());
-    page = page.child(section("Talk with")).child(row().pt(space::XS).child(talk_with));
-    match app.my_speech() {
-        Speech::Allowed => {}
-        Speech::NotHere => {
-            page = page.child(hint("You can't speak in this channel, so nothing is sent.").mt(space::SM));
-        }
-        Speech::ServerMuted => {
-            page = page.child(hint("A moderator muted you on the server, so nothing is sent.").mt(space::SM));
-        }
-    }
-    page = page.child(el().h(space::SM));
-    page = match a.mode {
-        TxMode::VoiceActivation => {
-            page.child(setting_row("Sensitivity", sensitivity(a.threshold_db, controls))).child(row_hint(
+    let silent = match app.my_speech() {
+        Speech::Allowed => None,
+        Speech::NotHere => Some("You can't speak in this channel, so nothing is sent."),
+        Speech::ServerMuted => Some("A moderator muted you on the server, so nothing is sent."),
+    };
+    let opens = match a.mode {
+        TxMode::VoiceActivation => setting(
+            "Sensitivity",
+            Some(
                 "Talk normally. The green bar should pass the handle when you speak and stay left of it when \
                  you're quiet.",
-            ))
-        }
+            ),
+            sensitivity(a.threshold_db, controls).w(CONTROL_W),
+        ),
         TxMode::PushToTalk => {
             let key = a.ptt_key.map_or_else(|| "Unbound".into(), |k| ptt::label(k.vk));
             let button = widgets::secondary(&key)
@@ -658,46 +678,42 @@ fn voice_page(app: &App, dialog: &SettingsDialog, ui: &mut Ui) -> El {
                 .on_press(|app: &mut App| app.show_settings_page(SettingsPage::KeyBindings))
                 .build(kit())
                 .key("settings-push-to-talk-key")
-                .min_w(200.0);
-            let sending = app.voice.shared.transmitting();
-            let mut keys = row().gap(space::LG).items_center().child(button);
-            if sending {
+                .min_w(120.0);
+            let live = app.voice.shared.transmitting().then(|| {
                 let live = text("Transmitting").font(theme::text().small).color(theme::green());
-                keys = keys.child(live.key("settings-transmitting").transition(Transition::opacity()));
-            }
+                live.key("settings-transmitting").transition(Transition::opacity())
+            });
+            let keys = row().gap(space::LG).items_center().children(live).child(button);
             let works = if cfg!(windows) {
                 "Works while other apps, like games, are focused."
             } else {
                 "Works while T7 is focused."
             };
-            page.child(setting_row("Key", keys)).child(row_hint(works))
+            setting("Key", Some(works), keys)
         }
     };
+    let talking = group([setting("Talk with", silent, talk_with), opens]);
 
-    page.child(section("Volume"))
-        .child(setting_row(
-            "Microphone",
-            decibels(
-                "settings-microphone-volume",
-                a.input_gain_db,
-                -20.0..=20.0,
-                &controls.input_gain,
-                |app| &mut app.voice.controls.input_gain,
-                |a, db| a.input_gain_db = db,
-            ),
-        ))
-        .child(setting_row(
-            "Speakers",
-            percent(
-                "settings-speakers-volume",
-                a.output_volume,
-                2.0,
-                &controls.output_volume,
-                |app| &mut app.voice.controls.output_volume,
-                |a, v| a.output_volume = v,
-                false,
-            ),
-        ))
+    let microphone = decibels(
+        "settings-microphone-volume",
+        a.input_gain_db,
+        -20.0..=20.0,
+        &controls.input_gain,
+        |app| &mut app.voice.controls.input_gain,
+        |a, db| a.input_gain_db = db,
+    );
+    let speakers = percent(
+        "settings-speakers-volume",
+        a.output_volume,
+        2.0,
+        &controls.output_volume,
+        |app| &mut app.voice.controls.output_volume,
+        |a, v| a.output_volume = v,
+        false,
+    );
+    let volume =
+        group([setting("Microphone", None, microphone.w(CONTROL_W)), setting("Speakers", None, speakers.w(CONTROL_W))]);
+    page([named("Devices", devices), named("Talking", talking), named("Volume", volume)])
 }
 
 /// The kit, with a slider's own track and fill left out: the sensitivity
@@ -923,41 +939,41 @@ impl NumberFieldCodec for Percent {
 
 fn cleanup_page(a: &AudioSettings) -> El {
     let c = &a.cleanup;
-    col()
-        .w_full()
-        .child(described_switch(
+    page([group([
+        described_switch(
             "settings-noise-suppression",
             c.noise_suppression,
             "Noise suppression",
             "Removes fans, keyboards and background hum.",
             |a| a.cleanup.noise_suppression = !a.cleanup.noise_suppression,
-        ))
-        .child(described_switch(
+        ),
+        described_switch(
             "settings-echo-cancellation",
             c.echo_cancellation,
             "Echo cancellation",
             "Stops others hearing themselves through your speakers.",
             |a| a.cleanup.echo_cancellation = !a.cleanup.echo_cancellation,
-        ))
-        .child(described_switch(
+        ),
+        described_switch(
             "settings-automatic-volume",
             c.auto_gain,
             "Automatic volume",
             "Keeps you at a steady level when you lean back or shout.",
             |a| a.cleanup.auto_gain = !a.cleanup.auto_gain,
-        ))
+        ),
+    ])])
 }
 
 fn notifications_page(app: &App, dialog: &SettingsDialog, ui: &mut Ui) -> El {
     let a = &app.settings.audio;
     let off = !a.sounds;
-    let mut page = col().w_full().child(described_switch(
+    let sounds = described_switch(
         "settings-notification-sounds",
         a.sounds,
         "Notification sounds",
         "Chimes for connecting, people joining and leaving, pokes and private messages.",
         |a| a.sounds = !a.sounds,
-    ));
+    );
     let options = std::iter::once(SelectOption::new(BUILT_IN_ID, BUILT_IN_PACK))
         .chain(dialog.packs.iter().map(|(name, dir)| SelectOption::new(dir.display().to_string(), name.clone())))
         .collect();
@@ -983,7 +999,8 @@ fn notifications_page(app: &App, dialog: &SettingsDialog, ui: &mut Ui) -> El {
         .on_press(|app: &mut App| app.sound(Sound::Poke))
         .build(kit())
         .key("settings-test-sound");
-    page = page.child(setting_row("Sounds", row().gap(space::MD).items_center().child(pack.grow(1.0)).child(test)));
+    let pack = row().w(CONTROL_W).gap(space::MD).items_center().child(pack.grow(1.0).min_w(0.0)).child(test);
+    let mut rows = vec![setting("Sounds", None, pack)];
     if a.sound_pack.is_some() && a.sound_pack == sounds_dir() {
         let names: Vec<&str> = Sound::ALL.iter().map(|s| s.file_name()).collect();
         let open = widgets::secondary("Open custom folder…")
@@ -992,22 +1009,19 @@ fn notifications_page(app: &App, dialog: &SettingsDialog, ui: &mut Ui) -> El {
             .on_press(|_: &mut App| open_sounds_folder())
             .build(kit())
             .key("settings-open-sounds-folder");
-        page = page.child(setting_row("", row().child(open)));
+        rows.push(setting("Your own sounds", None, open));
     }
-    page.child(setting_row(
-        "Volume",
-        percent(
-            "settings-sounds-volume",
-            a.sounds_volume,
-            1.0,
-            &app.voice.controls.sounds_volume,
-            |app| &mut app.voice.controls.sounds_volume,
-            |a, v| a.sounds_volume = v,
-            off,
-        ),
-    ))
-    .child(row_hint("Separate from voices and from your microphone."))
-    .opacity(if off { 0.75 } else { 1.0 })
+    let volume = percent(
+        "settings-sounds-volume",
+        a.sounds_volume,
+        1.0,
+        &app.voice.controls.sounds_volume,
+        |app| &mut app.voice.controls.sounds_volume,
+        |a, v| a.sounds_volume = v,
+        off,
+    );
+    rows.push(setting("Volume", Some("Separate from voices and from your microphone."), volume.w(CONTROL_W)));
+    page([group([sounds]), group(rows).layer_opacity(if off { 0.6 } else { 1.0 })])
 }
 
 fn sharing_page(app: &App) -> El {
@@ -1019,17 +1033,17 @@ fn sharing_page(app: &App) -> El {
         .label("Quality")
         .on_pick(|app: &mut App, i, _| app.settings.screen_quality = QUALITIES[i].0)
         .build(kit());
-    col()
-        .w_full()
-        .child(setting_row("Quality", row().child(quality)))
-        .child(row_hint("Higher quality needs a faster upload. You can also change it each time you start sharing."))
+    let note = "Higher quality needs a faster upload. You can also change it each time you start sharing.";
+    page([group([setting("Quality", Some(note), quality)])])
 }
 
 fn about_page(app: &App) -> El {
     let whats_new = link("What's new", "settings-whats-new", |app: &mut App| app.open_whats_new());
-    let page = col().w_full().child(setting_row("Version", value_and(crate::update::VERSION, whats_new)));
-    if !app.updater.enabled() {
-        return page.child(row_hint("This build doesn't update itself."));
+    let enabled = app.updater.enabled();
+    let note = (!enabled).then_some("This build doesn't update itself.");
+    let version = setting("Version", note, value_and(text(crate::update::VERSION), whats_new));
+    if !enabled {
+        return page([group([version])]);
     }
     let status = app.updater.status();
     let state = match &status {
@@ -1045,7 +1059,7 @@ fn about_page(app: &App) -> El {
     };
     // The status rolls in place as a check runs and ends.
     let state = text(state.clone()).key(format!("settings-update-{state}")).transition(Transition::opacity());
-    page.child(setting_row("Updates", value_and_el(state, action)))
+    page([group([version, setting("Updates", None, value_and(state, action))])])
 }
 
 fn link(name: &str, key: &str, press: fn(&mut App)) -> El {
@@ -1053,12 +1067,8 @@ fn link(name: &str, key: &str, press: fn(&mut App)) -> El {
 }
 
 /// A row's value, then an action on it as a link.
-fn value_and(value: &str, action: El) -> El {
-    value_and_el(text(value.to_owned()), action)
-}
-
-fn value_and_el(value: El, action: El) -> El {
-    let value = value.font(theme::text().body).color(kit().c.text_base);
+fn value_and(value: El, action: El) -> El {
+    let value = value.font(theme::text().body).color(kit().c.text_muted);
     row().gap(space::LG).items_center().child(value).child(action)
 }
 

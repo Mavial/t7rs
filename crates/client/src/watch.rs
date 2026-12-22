@@ -15,7 +15,7 @@ use t7_proto::ClientId;
 
 use crate::app::{App, widgets};
 use crate::bindings::{Action as KeyAction, Bindings, Chord};
-use crate::icons::{self, Icon};
+use crate::icons;
 use crate::keys::Input;
 use crate::net::ScreenSink;
 use crate::screen::{AccessUnit, Decoder, Picture};
@@ -376,10 +376,10 @@ fn control(sharer: ClientId, button: Button, full_screen: bool) -> El {
         Button::ShowAll => ("Show all", "screens-show-all".to_owned()),
     };
     IconButton::from_el_with(move |ink| match button {
-        Button::Stop => icons::icon(Icon::Cross, 16.0, ink),
-        Button::Fullscreen if full_screen => icons::icon(Icon::ExitFullScreen, 16.0, ink),
-        Button::Fullscreen => icons::icon(Icon::FullScreen, 16.0, ink),
-        Button::ShowAll => icons::icon(Icon::Grid, 16.0, ink),
+        Button::Stop => icons::icon(&icons::CLOSE, 16.0, ink),
+        Button::Fullscreen if full_screen => icons::icon(&icons::EXIT_FULL_SCREEN, 16.0, ink),
+        Button::Fullscreen => icons::icon(&icons::FULL_SCREEN, 16.0, ink),
+        Button::ShowAll => icons::icon(&icons::GRID, 16.0, ink),
     })
     .variant(IconButtonVariant::Ghost)
     .label(label)

@@ -9,9 +9,9 @@ use t7_proto::{ChannelId, ClientId};
 
 use super::root::Ui;
 use super::{App, widgets};
-use crate::icons::Icon;
+use crate::icons;
 use crate::preview::{self, Still};
-use crate::theme::{self, kit, space};
+use crate::theme::{self, CARD_RADIUS, RADIUS, kit, space};
 
 const ASK_AGAIN: Duration = Duration::from_secs(2);
 /// A card's still, in points.
@@ -191,7 +191,6 @@ pub(super) fn shelf(app: &App, _ui: &mut Ui) -> El {
     let folded = app.shelf.folded.contains(&channel);
     let channel_name = view.channels.get(&channel).map_or("", |c| c.name.as_str());
     let line = summary(&shown, channel_name, folded);
-    let shelf = shelf.border_sides([0.0, 0.0, 1.0, 0.0], kit().c.border_base);
     match &shown[..] {
         _ if folded => shelf.py(space::SM).child(one_line(&line, true)),
         [lone] => shelf.py(space::LG).child(lone_card(lone)),
@@ -222,7 +221,7 @@ fn one_line(line: &str, folded: bool) -> El {
 }
 
 fn fold_button(folded: bool) -> El {
-    let (label, icon) = if folded { ("Show", Icon::ChevronRight) } else { ("Hide", Icon::ChevronDown) };
+    let (label, icon) = if folded { ("Show", &icons::CHEVRON_RIGHT) } else { ("Hide", &icons::CHEVRON_DOWN) };
     Button::new(label)
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Small)
@@ -243,7 +242,7 @@ fn card(c: &Shown) -> El {
         .w(CARD_W)
         .padding(CARD_PAD)
         .gap(space::SM)
-        .radius(8.0)
+        .radius(CARD_RADIUS)
         .fill(k.c.layer_01)
         .border(1.0, border)
         .transition(Transition::scale(0.96).combined(Transition::opacity()))
@@ -321,14 +320,12 @@ fn watch_button(sharer: ClientId, watched: bool, label: &str) -> El {
 fn still(still: Option<&rune::Pixels>, watched: bool) -> El {
     let c = &kit().c;
     let [width, height] = STILL;
-    let frame = el().size(width, height).radius(3.0).clip_rounded(3.0);
-    let frame = match still {
-        Some(still) => frame.fill(Color::BLACK).pixels_fit(still, SurfaceFit::Fill),
-        None => frame.fill(c.bg_base).border(1.0, c.border_base).center().child(widgets::icon(
-            Icon::Screen,
-            22.0,
-            c.border_strong,
-        )),
+    let frame = el().size(width, height).radius(RADIUS).clip_rounded(RADIUS);
+    let frame = if let Some(still) = still {
+        frame.fill(Color::BLACK).pixels_fit(still, SurfaceFit::Fill)
+    } else {
+        let screen = widgets::icon(&icons::SCREEN, 24.0, c.icon_faint);
+        frame.fill(c.bg_deep).border(1.0, c.border_muted).center().child(screen)
     };
     frame.children(watched.then(|| {
         el().absolute(space::SM, space::SM).radius(3.0).fill(Color::BLACK.alpha(0.9)).child(widgets::live_badge(true))
@@ -397,10 +394,13 @@ mod tests {
         use super::super::harness;
         use t7_proto::C2S;
         let mut rt = harness::open("54-shelf-three");
+        for card in &mut rt.state.shelf.cards {
+            card.asked = Some(Instant::now());
+        }
         harness::sent(&rt);
         harness::hover(&mut rt, "shelf-card-3");
         assert_eq!(harness::sent(&rt), [], "a fresh still isn't old");
-        harness::hover(&mut rt, "shelf");
+        harness::hover(&mut rt, "shelf-fold");
         for card in &mut rt.state.shelf.cards {
             card.asked = card.asked.and_then(|at| at.checked_sub(ASK_AGAIN));
         }

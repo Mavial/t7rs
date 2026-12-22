@@ -18,7 +18,7 @@ use super::server_settings::perm_label;
 use super::widgets;
 use super::{App, default_channel_name, manages};
 use crate::bindings::Action;
-use crate::icons::{self, Icon};
+use crate::icons;
 use crate::theme::{self, kit, space};
 
 /// The channel-related dialog on screen, if any (one at a time).
@@ -716,8 +716,7 @@ fn permissions_tab(view: &ServerView, channel: ChannelId, form: &ChannelForm, me
         permission_row(perm, setting, gives, setting != was.get(perm), editable, role)
     });
     // Each role's settings are a new list: picking another role fades it in.
-    let list =
-        col().w_full().children(rows).key(format!("channel-permissions-{}", role.0)).transition(Transition::opacity());
+    let list = widgets::group(rows).key(format!("channel-permissions-{}", role.0)).transition(Transition::opacity());
     col().w_full().gap(space::SM).child(widgets::field("Role", picker)).child(widgets::hint(note)).child(list)
 }
 
@@ -739,9 +738,9 @@ fn permission_row(
         .label(perm_label(perm))
         .icon_only(true)
         .segment_size(30.0, 24.0)
-        .icon_with(0, |ink| icons::icon(Icon::Cross, 14.0, ink))
-        .icon_with(1, |ink| icons::icon(Icon::Dash, 14.0, ink))
-        .icon_with(2, |ink| icons::icon(Icon::Check, 14.0, ink))
+        .icon_with(0, |ink| icons::icon(&icons::CLOSE, 14.0, ink))
+        .icon_with(1, |ink| icons::icon(&icons::MINUS, 14.0, ink))
+        .icon_with(2, |ink| icons::icon(&icons::CHECK, 14.0, ink))
         .help(0, "Deny")
         .help(1, "Inherit")
         .help(2, "Allow")
@@ -762,17 +761,14 @@ fn permission_row(
     });
     let gives = gives.map(|word| {
         text(word.to_owned())
-            .font(rune::TextStyle { size: 11.5, ..theme::text().small })
+            .font(theme::text().small)
             .color(c.text_faint)
             .key(format!("perm-{}-gives", perm.key()))
             .transition(Transition::opacity())
     });
     row()
-        .w_full()
-        .min_h(34.0)
         .gap(space::MD)
         .items_center()
-        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_muted)
         .child(text(perm_label(perm)).font(theme::text().body).color(ink))
         .children(dot)
         .child(el().grow(1.0))
@@ -787,9 +783,7 @@ fn moderator_list(kind: ChannelKind, list: &[(Identity, Option<String>)]) -> Opt
         return None;
     }
     let c = &kit().c;
-    let empty = list
-        .is_empty()
-        .then(|| widgets::hint("Nobody yet. Right-click someone in this channel to make them a moderator."));
+    let empty = widgets::hint("Nobody yet. Right-click someone in this channel to make them a moderator.");
     let rows = list.iter().map(|(identity, nickname)| {
         let who = match nickname {
             Some(name) => row()
@@ -811,8 +805,6 @@ fn moderator_list(kind: ChannelKind, list: &[(Identity, Option<String>)]) -> Opt
             .build(kit());
         // A moderator taken off folds away once the server agrees.
         row()
-            .w_full()
-            .min_h(32.0)
             .gap(space::MD)
             .items_center()
             .child(who)
@@ -821,12 +813,38 @@ fn moderator_list(kind: ChannelKind, list: &[(Identity, Option<String>)]) -> Opt
             .key(format!("moderator-{identity}"))
             .transition(Transition::opacity().combined(Transition::offset(0.0, -4.0)))
     });
-    Some(col().w_full().gap(space::XS).child(widgets::section("Moderators")).children(empty).children(rows))
+    let list = if list.is_empty() { empty } else { widgets::group(rows) };
+    Some(col().w_full().gap(space::SM).child(widgets::section("Moderators")).child(list))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_a_short_window_the_permissions_scroll_above_the_buttons() {
+        use super::super::harness::{DT, center, click_segment, connected, rect, runtime, settle};
+        const STAFF: ChannelId = 7;
+        let mut app = connected();
+        app.open_edit_channel(STAFF);
+        let mut rt = runtime(app, crate::shell::MIN_SIZE);
+        settle(&mut rt);
+        click_segment(&mut rt, "channel-form-tab", 1, 2);
+        settle(&mut rt);
+        let last = Perms::CHANNEL.iter().last().expect("a permission");
+        let last_key = format!("perm-{}", last.key());
+        let buttons = rect(&rt, &format!("{}-submit", DialogKind::Channel.key()))[1];
+        assert!(center(&rt, &last_key).1 > buttons, "the last permission starts out of sight");
+        let (x, y) = center(&rt, &format!("perm-{}", Perm::View.key()));
+        rt.wheel(x, y, -2000.0);
+        rt.frame(DT);
+        settle(&mut rt);
+        assert!(center(&rt, &last_key).1 < buttons);
+        click_segment(&mut rt, &last_key, 0, 3);
+        settle(&mut rt);
+        let form = form_mut(&mut rt.state).expect("the form");
+        assert_eq!(override_of(&form.overrides, form.permissions_role).get(last), Setting::Deny);
+    }
 
     #[test]
     fn saving_permissions_sends_only_the_roles_that_changed() {
