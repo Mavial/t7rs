@@ -813,8 +813,7 @@ mod tests {
         let pane = rect(&rt, "main-pane");
         let by_button = |rt: &mut Runtime<App>| harness::click(rt, TOGGLE_KEY);
         let by_shortcut = |rt: &mut Runtime<App>| {
-            let command = if cfg!(target_os = "macos") { rune::Mods::CMD } else { rune::Mods::CTRL };
-            harness::press(rt, rune::Key::Text("b".into()), rune::Mods { shift: true, ..command });
+            harness::press(rt, rune::Key::Text("b".into()), rune::Mods { shift: true, ..rune::Mods::CMD });
         };
         for toggle in [&by_button as &dyn Fn(&mut Runtime<App>), &by_shortcut] {
             toggle(&mut rt);
