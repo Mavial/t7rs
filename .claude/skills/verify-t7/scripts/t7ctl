@@ -1,0 +1,603 @@
+#!/usr/bin/env python3
+"""Runs a throwaway T7 server with real T7 clients and drives their windows.
+
+usage: t7ctl RUN COMMAND ...        RUN names this verification, e.g. chat-edit
+
+lifecycle
+  up [CLIENT ...] [--no-join]       build, start a server and these clients (default: vera)
+  client CLIENT [--no-join]         start one more client, or a closed one again
+  quit CLIENT                       close a client as its window's close button does
+  server stop|start|restart         the server alone; its data stays
+  voicebot ARGS ...                 crates/client/examples/voicebot.rs against this server
+  doctor                            read-only: is this run worth driving?
+  down                              stop what this run started, drop its state, keep evidence/
+
+driving                             (SEL: a key, a key path, text=…, or label=…; see below)
+  look CLIENT [--in SEL]            what the window shows, one element a line
+  tap CLIENT SEL [--right|--double] [--in SEL]
+  hover CLIENT SEL                  move the pointer there, for what shows on hover
+  fill CLIENT SEL TEXT              replace a field's text
+  type CLIENT TEXT                  type where the caret is
+  key CLIENT NAME [--cmd] [--shift] [--alt]      --cmd is Cmd on a Mac, Ctrl elsewhere
+  drag CLIENT SEL TO_SEL
+  pick CLIENT SEL PATH [--in SEL]   press a button that opens a file dialog, and choose PATH in it
+  wait CLIENT SEL [--gone] [--in SEL] [--timeout S]
+  snap CLIENT NAME                  evidence/NN-CLIENT-NAME.png and .txt
+  rpc CLIENT METHOD [JSON]          any other rune-inspect method
+
+A plain SEL is an element key such as channel-2. text= and label= take the exact
+string, or else a part of it. A SEL that matches nothing, or more than one
+element, is an error. Exit code 0 means it happened, 1 that it didn't.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import random
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[4]
+RUNS = REPO / "target" / "verify-t7"
+MAC = platform.system() == "Darwin"
+
+
+class Failed(Exception):
+    pass
+
+
+def out(text):
+    print(text, flush=True)
+
+
+# --- the run ----------------------------------------------------------------
+
+
+class Run:
+    def __init__(self, name):
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
+            raise Failed(f"a run is named with letters, digits, - and _: {name!r}")
+        self.name = name
+        self.dir = RUNS / name
+        self.state = self.dir / "state"
+        self.evidence = self.dir / "evidence"
+        self.file = self.state / "run.json"
+
+    def load(self):
+        if not self.file.exists():
+            raise Failed(f"no run called {self.name}: start it with `t7ctl {self.name} up`")
+        self.data = json.loads(self.file.read_text())
+        return self
+
+    def save(self):
+        self.file.write_text(json.dumps(self.data, indent=1))
+
+    @property
+    def address(self):
+        return f"127.0.0.1:{self.data['port']}"
+
+    def client_dir(self, client):
+        if client not in self.data["clients"]:
+            known = ", ".join(self.data["clients"]) or "none"
+            raise Failed(f"no client called {client} in this run (has: {known})")
+        return self.state / "clients" / client
+
+
+def started(pid):
+    """When the process started, which tells it from a later one with its number."""
+    done = subprocess.run(["ps", "-o", "lstart=,stat=", "-p", str(pid)], capture_output=True, text=True)
+    line = done.stdout.strip()
+    return None if not line or line.split()[-1].startswith("Z") else " ".join(line.split()[:-1])
+
+
+def spawn(command, log, **kwargs):
+    with open(log, "ab") as sink:
+        child = subprocess.Popen(
+            [str(c) for c in command], stdin=subprocess.DEVNULL, stdout=sink, stderr=sink,
+            start_new_session=True, **kwargs,
+        )
+    return {"pid": child.pid, "started": started(child.pid)}
+
+
+def alive(process):
+    return bool(process) and process["started"] is not None and started(process["pid"]) == process["started"]
+
+
+def stop(process, how=signal.SIGINT):
+    """Stops a process this run started, and only that one."""
+    for sig in (how, signal.SIGKILL):
+        if not alive(process):
+            return
+        os.kill(process["pid"], sig)
+        until(lambda: not alive(process), 5)
+
+
+def until(check, seconds):
+    deadline = time.monotonic() + seconds
+    while True:
+        found = check()
+        if found or time.monotonic() > deadline:
+            return found
+        time.sleep(0.1)
+
+
+# --- building ---------------------------------------------------------------
+
+
+def cargo(*args):
+    env = {k: v for k, v in os.environ.items() if k not in ("T7_DEFAULT_SERVER", "T7_RELEASE")}
+    works = lambda: subprocess.run(["cargo", "--version"], env=env, cwd=REPO, capture_output=True).returncode == 0
+    try:
+        usable = works()
+    except FileNotFoundError:
+        usable = False
+    if not usable:
+        channel = re.search(r'channel = "(.+?)"', (REPO / "rust-toolchain.toml").read_text())[1]
+        for toolchain in Path.home().glob(f".rustup/toolchains/{channel}-*/bin"):
+            env["PATH"] = f"{toolchain}:{env['PATH']}"
+    done = subprocess.run(["cargo", *args], env=env, cwd=REPO, capture_output=True, text=True)
+    if done.returncode:
+        raise Failed(f"cargo {' '.join(args)} failed:\n{done.stderr[-4000:]}")
+
+
+def source():
+    """What the checkout holds now: the commit, and a hash of what differs from it."""
+    git = lambda *args: subprocess.run(["git", *args], cwd=REPO, capture_output=True, check=True).stdout
+    paths = ["crates", "assets", "Cargo.toml", "Cargo.lock", "CHANGELOG.md"]
+    changed = hashlib.sha256(git("diff", "HEAD", "--", *paths))
+    for name in git("ls-files", "-o", "--exclude-standard", "--", *paths).decode().splitlines():
+        changed.update(name.encode() + (REPO / name).read_bytes())
+    return {"commit": git("rev-parse", "--short", "HEAD").decode().strip(), "changes": changed.hexdigest()[:12]}
+
+
+def copy_binary(built, to):
+    """The run keeps its own copy: another build in this checkout replaces the original."""
+    to.unlink(missing_ok=True)
+    clone = ["cp", "-c"] if MAC else ["cp", "--reflink=auto"]
+    subprocess.run([*clone, str(built), str(to)], check=True)
+
+
+# --- starting ---------------------------------------------------------------
+
+
+def free_port():
+    # Below the ports systems hand out, so nothing else takes it first.
+    for port in random.sample(range(20_000, 30_000), 100):
+        with socket.socket() as tcp, socket.socket(type=socket.SOCK_DGRAM) as udp:
+            try:
+                tcp.bind(("127.0.0.1", port))
+                udp.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                continue
+    raise Failed("no free port between 20000 and 30000")
+
+
+def start_server(run):
+    if alive(run.data.get("server")):
+        raise Failed("the server is already running")
+    log = run.state / "server.log"
+    before = log.read_text().count("listening on") if log.exists() else 0
+    command = [run.state / "bin/t7-server", "-c", run.state / "server/t7-server.toml", "-b", run.address]
+    run.data["server"] = spawn(command, log)
+    run.save()
+    if not until(lambda: log.read_text().count("listening on") > before, 10):
+        raise Failed(f"the server never listened:\n{log.read_text()[-2000:]}")
+
+
+def built_in_audio():
+    """The Mac's own microphone and speakers. Opening a Bluetooth headset's
+    microphone would drop the person's music to call quality."""
+    if not MAC:
+        return {}
+    listed = subprocess.run(["system_profiler", "SPAudioDataType", "-json"], capture_output=True, text=True).stdout
+    found = {}
+    for group in json.loads(listed or "{}").get("SPAudioDataType", []):
+        for device in group.get("_items", []):
+            if device.get("coreaudio_device_transport") == "coreaudio_device_type_builtin":
+                for key, setting in (("coreaudio_device_input", "input_device"),
+                                     ("coreaudio_device_output", "output_device")):
+                    if key in device:
+                        found[setting] = device["_name"]
+    return found
+
+
+def seed_settings(home):
+    """Settings that keep the run silent: nothing plays, and even an unmuted
+    microphone sends nothing, as push to talk has no key to hold."""
+    folder = home / ("Library/Application Support/T7" if MAC else ".config/T7")
+    folder.mkdir(parents=True)
+    version = re.search(r'^version = "(.+?)"', (REPO / "Cargo.toml").read_text(), re.M)[1]
+    devices = "".join(f"{k} = {json.dumps(v)}\n" for k, v in built_in_audio().items())
+    settings = folder / "settings.toml"
+    settings.write_text(
+        f'notes_seen = "{version}"\n[status]\nmuted = true\ndeafened = true\naway = false\n'
+        f'[audio]\nsounds = false\noutput_volume = 0.0\nmode = "PushToTalk"\n{devices}'
+    )
+    settings.chmod(0o600)
+
+
+def start_client(run, client, join):
+    if not re.fullmatch(r"[a-z][a-z0-9]*", client):
+        raise Failed(f"a client is named with lowercase letters and digits: {client!r}")
+    if alive(run.data["clients"].get(client)):
+        raise Failed(f"{client} is already running")
+    folder = run.state / "clients" / client
+    home = folder / "home"
+    if not home.exists():
+        seed_settings(home)
+    sock = folder / "inspect.sock"
+    sock.unlink(missing_ok=True)
+    env = {
+        **os.environ, "HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"), "USER": client,
+        "RUNE_INSPECT_SOCKET": str(sock), "RUNE_INSPECT_BACKGROUND": "1",
+    }
+    env.pop("T7_PROFILE", None)
+    env.pop("USERNAME", None)
+    env.setdefault("RUST_LOG", "info")
+    command = [run.state / "bin/t7-client", *([run.address, "--nick", client] if join else [])]
+    run.data["clients"][client] = spawn(command, folder / "client.log", env=env)
+    run.save()
+
+    def answers():
+        try:
+            return rpc(run, client, "hello")["frame"] > 0
+        except (Failed, OSError):
+            return False
+
+    if not until(answers, 30):
+        raise Failed(f"{client}'s window never answered:\n{(folder / 'client.log').read_text()[-2000:]}")
+    if join:
+        wait_for(run, client, f"help=Connected to {run.address}", 15)
+
+
+# --- talking to a window ----------------------------------------------------
+
+
+def rpc(run, client, method, params=None, timeout=60):
+    folder = run.client_dir(client)
+    request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}})
+    here = os.getcwd()
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(timeout)
+        try:
+            os.chdir(folder)  # a socket's path has room for about 100 bytes
+            sock.connect("inspect.sock")
+        except OSError as e:
+            state = "running" if alive(run.data["clients"][client]) else "not running"
+            raise Failed(f"{client} doesn't answer ({state}): {e}") from e
+        finally:
+            os.chdir(here)
+        sock.sendall(request.encode() + b"\n")
+        reply = b""
+        while not reply.endswith(b"\n"):
+            got = sock.recv(1 << 20)
+            if not got:
+                raise Failed(f"{client} hung up during {method}")
+            reply += got
+    reply = json.loads(reply)
+    if "error" in reply:
+        raise Failed(f"{method}: {reply['error']['message']}")
+    return reply["result"]
+
+
+def draw(run, client):
+    """Brings a covered window up to date. The system stops drawing a window
+    others cover, and Rune draws it offscreen only while a call waits for a frame."""
+    now = rpc(run, client, "hello")
+    if any(w.get("occluded") for w in now["windows"]):
+        rpc(run, client, "wait", {"frame": now["frame"] + 1, "timeout": 5})
+
+
+def elements(run, client):
+    """Every element on its way in or here to stay, top to bottom."""
+    draw(run, client)
+    listed = rpc(run, client, "tree")["tree"]["elements"]
+    leaving = tuple(e["path"] + "/" for e in listed if e.get("exiting"))
+    return [e for e in listed if not e.get("exiting") and not e["path"].startswith(leaving or ("\0",))]
+
+
+def matches(listed, sel, within=None):
+    if within:
+        roots = [e["path"] for e in matches(listed, within)]
+        listed = [e for e in listed if any((e["path"] + "/").startswith(r + "/") for r in roots)]
+    field, _, want = sel.partition("=")
+    if want and field in ("text", "label", "help"):
+        exact = [e for e in listed if e.get(field) == want]
+        return exact or [e for e in listed if want in (e.get(field) or "")]
+    return [e for e in listed if e.get("key") == sel or ("/" in sel and e["path"].endswith(sel))]
+
+
+def the_one(run, client, sel, within=None):
+    found = matches(elements(run, client), sel, within)
+    if len(found) == 1:
+        return found[0]
+    where = f" in {within}" if within else ""
+    if not found:
+        raise Failed(f"{client} shows no {sel}{where}; `look {client}` lists what it shows")
+    listed = "\n".join(f"  {e['path']}" for e in found[:10])
+    raise Failed(f"{client} shows {len(found)} of {sel}{where}; narrow it with --in, or use a path:\n{listed}")
+
+
+def wait_for(run, client, sel, seconds, gone=False, within=None):
+    if not until(lambda: bool(matches(elements(run, client), sel, within)) != gone, seconds):
+        raise Failed(f"{client} {'still shows' if gone else 'never showed'} {sel} after {seconds:g} s")
+
+
+def send(run, client, *events):
+    rpc(run, client, "input", {"events": list(events), "paced": True, "awaitFrame": True})
+
+
+def aim(run, client, sel, within=None):
+    """The path to press, once it stands still: rows glide to their place, and a
+    press on one that's moving lands beside it."""
+    element, still = the_one(run, client, sel, within), 0
+    for _ in range(40):
+        time.sleep(0.03)
+        before, element = element, the_one(run, client, sel, within)
+        still = still + 1 if element["rect"] == before["rect"] else 0
+        if still == 3:
+            break
+    if element.get("disabled") or element.get("inert"):
+        raise Failed(f"{sel} is disabled in {client}'s window")
+    return element["path"]
+
+
+def fill(run, client, sel, value):
+    path = aim(run, client, sel)
+    send(run, client, {"type": "tap", "key": path}, {"t": 0.1, "type": "key", "name": "a", "cmd": True},
+         {"t": 0.12, "type": "key", "name": "Backspace"}, {"t": 0.14, "type": "type", "text": value, "every": 0.002})
+    field = [e for e in elements(run, client) if e["path"].startswith(path) and e.get("focused")]
+    if not field:
+        raise Failed(f"{sel} didn't take the caret")
+    held = field[0].get("text")
+    if held is not None and held != value and set(held) != {"•"}:
+        raise Failed(f"{sel} holds {held!r}, not {value!r}")
+
+
+def outline(run, client, within=None):
+    """What the window shows: each text, button and field under its nearest key.
+    An open dialog hides the window behind it, which takes no input."""
+    listed = elements(run, client)
+    if any(e["role"] == "dialog" for e in listed):
+        listed = [e for e in listed if not e.get("inert")]
+    keys = {e["path"]: e["key"] for e in listed if e.get("key")}
+    roots = [e["path"] for e in matches(listed, within)] if within else None
+    if within and not roots:
+        raise Failed(f"{client} shows no {within}")
+    lines = []
+    for e in listed:
+        if roots and not any((e["path"] + "/").startswith(r + "/") for r in roots):
+            continue
+        said = e.get("text") or e.get("label")
+        named = e.get("key") and (e["role"] not in ("group", "text", "image") or e.get("help"))
+        if not (said or named):
+            continue
+        path = e["path"]
+        while path and path not in keys:
+            path = path.rpartition("/")[0]
+        marks = [m for m in ("disabled", "focused", "expanded", "inert") if e.get(m)]
+        parts = [keys.get(path, "-"), e["role"], json.dumps(said, ensure_ascii=False) if said else ""]
+        if e.get("help") and e["help"] != said:
+            parts.append(f"help={json.dumps(e['help'], ensure_ascii=False)}")
+        lines.append("  ".join(p for p in parts + [f"[{', '.join(marks)}]" if marks else ""] if p))
+    return "\n".join(lines)
+
+
+def snap(run, client, name):
+    try:
+        rpc(run, client, "wait", {"idle": True, "timeout": 2})
+    except Failed:
+        pass  # A window that keeps moving is captured as it is.
+    count = 1 + max((int(m[1]) for p in run.evidence.glob("*.png") if (m := re.match(r"(\d+)-", p.name))), default=0)
+    stem = run.evidence / f"{count:02}-{client}-{name}"
+    rpc(run, client, "snap", {"path": f"{stem}.png"})
+    Path(f"{stem}.txt").write_text(outline(run, client) + "\n")
+    return f"{stem}.png\n{stem}.txt"
+
+
+# --- commands ---------------------------------------------------------------
+
+
+def up(run, args):
+    if platform.system() == "Windows":
+        raise Failed("t7ctl needs Unix sockets and signals; on Windows rune-inspect uses a named pipe")
+    if run.state.exists():
+        raise Failed(f"{run.name} is already up: drive it, or `t7ctl {run.name} down` first")
+    began = source()
+    cargo("build", "--locked", "-p", "t7-server", "--bin", "t7-server")
+    cargo("build", "--locked", "-p", "t7-client", "--bin", "t7-client", "--features", "rune/devtools")
+    for folder in ("bin", "server", "clients"):
+        (run.state / folder).mkdir(parents=True)
+    run.evidence.mkdir(exist_ok=True)
+    for binary in ("t7-server", "t7-client"):
+        copy_binary(REPO / "target/debug" / binary, run.state / "bin" / binary)
+    run.data = {"port": free_port(), "source": began, "server": None, "clients": {}, "bots": []}
+    run.save()
+    start_server(run)
+    for client in args.clients or ["vera"]:
+        start_client(run, client, not args.no_join)
+    token = re.search(r"claim token: (\w+)", (run.state / "server.log").read_text())[1]
+    out(f"server     {run.address}  (built from {began['commit']}, changes {began['changes']})")
+    out(f"claim      {token}")
+    out(f"clients    {', '.join(run.data['clients'])}")
+    out(f"state      {run.state}  (server/, clients/NAME/home, logs)")
+    out(f"evidence   {run.evidence}")
+
+
+def doctor(run, _):
+    run.load()
+    checks = []
+    server = run.data["server"]
+    checks.append(("server runs", alive(server), f"pid {server['pid']}"))
+    owner = subprocess.run(["lsof", "-nP", f"-iTCP:{run.data['port']}", "-sTCP:LISTEN", "-t"],
+                           capture_output=True, text=True).stdout.split()
+    checks.append(("its port is ours", owner == [str(server["pid"])], f"{run.address} held by pid {owner or 'nobody'}"))
+    now, then = source(), run.data["source"]
+    checks.append(("built from this checkout", now == then,
+                   f"{then['commit']}/{then['changes']}, checkout {now['commit']}/{now['changes']}"))
+    pinned = re.search(r'anomalyco/rune", rev = "(\w+)"', (REPO / "crates/client/Cargo.toml").read_text())[1]
+    for client, process in run.data["clients"].items():
+        checks.append((f"{client} runs", alive(process), f"pid {process['pid']}"))
+        try:
+            hello = rpc(run, client, "hello", timeout=10)
+            fine = hello["runeRev"] == pinned and bool(hello["frame"])
+            checks.append((f"{client} answers", fine, f"rune {hello['runeRev'][:7]}, frame {hello['frame']}"))
+            here = matches(elements(run, client), "presence")
+            checks.append((f"{client}'s connection", True, here[0].get("help", "") if here else "not on a server"))
+        except (Failed, OSError) as e:
+            checks.append((f"{client} answers", False, str(e)))
+    for name, fine, note in checks:
+        out(f"{'ok  ' if fine else 'FAIL'}  {name}: {note}")
+    if not all(fine for _, fine, _ in checks):
+        raise Failed("this run isn't fit to drive")
+
+
+def down(run, _):
+    if not run.state.exists():
+        out(f"{run.name} is not up")
+        return
+    if run.file.exists():
+        run.load()
+        for bot in run.data["bots"]:
+            stop(bot)
+        for client, process in run.data["clients"].items():
+            close(run, client, process)
+        stop(run.data["server"])
+        logs = {"server.log": run.state / "server.log"}
+        logs |= {f"{c}.log": run.state / "clients" / c / "client.log" for c in run.data["clients"]}
+        for name, log in logs.items():
+            if log.exists():
+                shutil.copy(log, run.evidence / name)
+    shutil.rmtree(run.state)
+    kept = sorted(p.name for p in run.evidence.iterdir()) if run.evidence.exists() else []
+    out(f"stopped. {len(kept)} files kept in {run.evidence}")
+
+
+def close(run, client, process):
+    if alive(process):
+        try:
+            rpc(run, client, "quit", {"confirm": True}, timeout=5)
+        except (Failed, OSError):
+            pass
+        until(lambda: not alive(process), 5)
+    stop(process, signal.SIGTERM)
+
+
+def server(run, args):
+    if args.what != "start":
+        stop(run.data["server"])
+    if args.what != "stop":
+        start_server(run)
+    out(f"server {'stopped' if args.what == 'stop' else 'listening on ' + run.address}")
+
+
+def voicebot(run, args):
+    cargo("build", "--locked", "-p", "t7-client", "--example", "voicebot")
+    log = run.evidence / f"voicebot-{len(run.data['bots']) + 1}-{args.args[0]}.log"
+    run.data["bots"].append(spawn([REPO / "target/debug/examples/voicebot", run.address, *args.args], log))
+    run.save()
+    out(f"started; it writes to {log}")
+
+
+def drive(run, args):
+    c = args.client
+    match args.command:
+        case "look":
+            out(outline(run, c, args.within))
+        case "tap":
+            path = aim(run, c, args.sel, args.within)
+            kind = "secondary-click" if args.right else "double-click" if args.double else "tap"
+            send(run, c, {"type": "move", "key": path}, {"t": 0.05, "type": kind, "key": path})
+        case "hover":
+            send(run, c, {"type": "move", "key": the_one(run, c, args.sel, args.within)["path"]})
+        case "fill":
+            fill(run, c, args.sel, args.text)
+        case "type":
+            send(run, c, {"type": "type", "text": args.text, "every": 0.002})
+        case "key":
+            mods = {m: True for m in ("cmd", "shift", "alt") if getattr(args, m)}
+            send(run, c, {"type": "key", "name": args.name, **mods})
+        case "drag":
+            start, end = aim(run, c, args.sel), the_one(run, c, args.to)["path"]
+            send(run, c, {"type": "drag", "key": start, "to": end, "dur": 0.6})
+        case "pick":
+            chosen = {"t": 0.3, "type": "file-dialog", "path": str(Path(args.path).absolute())}
+            send(run, c, {"type": "tap", "key": aim(run, c, args.sel, args.within)}, chosen)
+        case "wait":
+            wait_for(run, c, args.sel, args.timeout, args.gone, args.within)
+        case "snap":
+            out(snap(run, c, args.name))
+        case "rpc":
+            out(json.dumps(rpc(run, c, args.method, json.loads(args.json)), indent=1, ensure_ascii=False))
+
+
+def parser():
+    p = argparse.ArgumentParser(prog="t7ctl", usage=__doc__, add_help=False)
+    p.add_argument("run")
+    commands = p.add_subparsers(dest="command", required=True)
+
+    def command(name, does, *positional, **flags):
+        c = commands.add_parser(name)
+        for arg in positional:
+            c.add_argument(arg)
+        for flag, options in flags.items():
+            c.add_argument("--" + flag.replace("_", "-"), **options)
+        c.set_defaults(does=does)
+        return c
+
+    yes = {"action": "store_true"}
+    inside = {"dest": "within", "metavar": "SEL"}
+    command("up", up, no_join=yes).add_argument("clients", nargs="*")
+    command("client", lambda r, a: start_client(r, a.client, not a.no_join), "client", no_join=yes)
+    command("quit", lambda r, a: close(r, a.client, r.data["clients"].get(a.client)), "client")
+    command("server", server).add_argument("what", choices=["stop", "start", "restart"])
+    command("voicebot", voicebot).add_argument("args", nargs=argparse.REMAINDER)
+    command("doctor", doctor)
+    command("down", down)
+    command("look", drive, "client", **{"in": inside})
+    command("tap", drive, "client", "sel", right=yes, double=yes, **{"in": inside})
+    command("hover", drive, "client", "sel", **{"in": inside})
+    command("fill", drive, "client", "sel", "text")
+    command("type", drive, "client", "text")
+    command("key", drive, "client", "name", cmd=yes, shift=yes, alt=yes)
+    command("drag", drive, "client", "sel", "to")
+    command("pick", drive, "client", "sel", "path", **{"in": inside})
+    command("wait", drive, "client", "sel", gone=yes, timeout={"type": float, "default": 10.0}, **{"in": inside})
+    command("snap", drive, "client", "name")
+    command("rpc", drive, "client", "method").add_argument("json", nargs="?", default="{}")
+    return p
+
+
+def main():
+    if len(sys.argv) < 3 or sys.argv[1] in ("-h", "--help"):
+        out(__doc__)
+        return 0 if len(sys.argv) > 1 else 1
+    args = parser().parse_args()
+    result = "ok"
+    run = None
+    try:
+        run = Run(args.run)
+        if args.command not in ("up", "down", "doctor"):
+            run.load()
+        args.does(run, args)
+    except Failed as e:
+        result = f"FAILED: {e}"
+        print(f"t7ctl: {e}", file=sys.stderr)
+    if run and run.evidence.exists() and args.command not in ("look", "doctor"):
+        with open(run.evidence / "steps.log", "a") as log:
+            said = " ".join(json.dumps(a, ensure_ascii=False) if " " in a or not a else a for a in sys.argv[2:])
+            log.write(f"{time.strftime('%H:%M:%S')}  {said}  -> {result.splitlines()[0]}\n")
+    return 0 if result == "ok" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
