@@ -3,26 +3,39 @@
 //! the box you type in.
 
 use chrono::{NaiveDate, NaiveDateTime, TimeDelta};
-use egui::text::{LayoutJob, TextFormat};
-use egui::{Align2, CornerRadius, FontId, Margin, Rect, RichText, Sense, Stroke, vec2};
-use t7_proto::files::ChannelFile;
+use rune::{
+    ClipboardContent, El, Key, KeyEvent, Mods, PointerPress, ScrollSpec, TextStyle, Transition, Tx, col, el, row, text,
+};
+use rune_kit::{ControlSize, IconButton, IconButtonVariant, TextArea, context_menu};
+use t7_proto::files::{ChannelFile, FileId};
 use t7_proto::model::ServerView;
 use t7_proto::{C2S, ChannelKind, ClientId, Edited, Identity, MessageId, TextTarget};
 
-use super::files::Files;
-use super::key_bindings::{COMPOSER, EDITOR, EDITOR_NAME, SEND_BUTTON};
-use super::markdown::Body;
-use super::posts::{Band, EditKeys, Editing, Outcome, Picked, Post, PostAction, Rights, changeable, editor};
-use super::sidebar::HEADER_H;
-use super::widgets::{paint_avatar, truncated};
+use super::files::{self, Files};
+use super::markdown::{self, Body};
+use super::posts::{self, EditKeys, Picked, Post, Rights};
+use super::root::Ui;
+use super::shortcuts::{COMPOSER, SEND_BUTTON};
+use super::widgets;
 use super::{App, Conn};
-use crate::bindings::Action;
-use crate::icons::{self, Icon};
-use crate::theme::{self, Btn};
+use crate::bindings::{Action, Binding};
+use crate::icons::Icon;
+use crate::theme::{self, HEADER_H, RADIUS, kit, space};
 
 pub(super) const MAX_LINES: usize = 1000;
 const GROUP_GAP: TimeDelta = TimeDelta::minutes(5);
+/// Where a message's text starts, right of its sender's picture.
 const TEXT_X: f32 = 44.0;
+/// The chat's margin on either side.
+const PAD_X: f32 = 20.0;
+/// A sender's name, and the open tab's in the header.
+const NAME: TextStyle = TextStyle::new(14.0, 500.0).lh(19.0);
+/// Tab labels and the header's aside.
+const ASIDE: TextStyle = TextStyle::new(12.5, 400.0).lh(16.0);
+/// Joins, leaves and errors in the chat.
+const NOTE: TextStyle = TextStyle::new(12.5, 400.0).lh(17.0);
+/// A message sealed for someone else.
+const UNREADABLE: TextStyle = TextStyle::new(13.0, 400.0).lh(18.0);
 
 pub(super) enum LineKind {
     System,
@@ -201,96 +214,30 @@ fn day_label(day: NaiveDate, today: NaiveDate) -> String {
     }
 }
 
-fn tab_width(ui: &egui::Ui, tab: &Tab, active: bool) -> f32 {
-    let label = ui.painter().layout_no_wrap(tab.label(), FontId::proportional(12.5), theme::TEXT);
-    let pill = (tab.unread > 0).then(|| unread_pill(ui, tab.unread).size().x + 10.0);
-    let close = active && matches!(tab.kind, TabKind::Private(_));
-    20.0 + label.size().x + pill.map_or(0.0, |w| w.max(15.0) + 6.0) + if close { 17.0 } else { 0.0 }
-}
-
-fn unread_pill(ui: &egui::Ui, unread: u32) -> std::sync::Arc<egui::Galley> {
-    let text = if unread > 99 { "99+".to_owned() } else { unread.to_string() };
-    ui.painter().layout_no_wrap(text, FontId::proportional(10.5), theme::ON_ACCENT)
-}
-
-struct TabButton {
-    resp: egui::Response,
-    close_clicked: bool,
-}
-
-fn tab_button(ui: &mut egui::Ui, tab: &Tab, active: bool) -> TabButton {
-    let width = tab_width(ui, tab, active);
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click());
-    let hovered = resp.hovered();
-    let p = ui.painter();
-    if active {
-        p.rect_filled(rect, CornerRadius::same(theme::RADIUS), theme::SURFACE_ACTIVE);
-    } else if hovered {
-        p.rect_filled(rect, CornerRadius::same(theme::RADIUS), theme::SURFACE_HOVER);
-    }
-    let color = if active || hovered { theme::TEXT } else { theme::TEXT_DIM };
-    let label = p.layout_no_wrap(tab.label(), FontId::proportional(12.5), color);
-    let mut x = rect.left() + 10.0;
-    let label_w = label.size().x;
-    p.galley(egui::pos2(x, rect.center().y - label.size().y / 2.0), label, color);
-    x += label_w;
-    if tab.unread > 0 {
-        let count = unread_pill(ui, tab.unread);
-        let pill_w = (count.size().x + 10.0).max(15.0);
-        let pill = Rect::from_min_size(egui::pos2(x + 6.0, rect.center().y - 7.5), vec2(pill_w, 15.0));
-        p.rect_filled(pill, CornerRadius::same(8), theme::ACCENT);
-        p.galley(pill.center() - count.size() / 2.0, count, theme::ON_ACCENT);
-        x = pill.right();
-    }
-    let mut closed = false;
-    if active && matches!(tab.kind, TabKind::Private(_)) {
-        let close = Rect::from_center_size(egui::pos2(x + 11.0, rect.center().y), vec2(16.0, 16.0));
-        let close_resp = ui.interact(close, resp.id.with("close"), Sense::click());
-        let color = if close_resp.hovered() { theme::TEXT } else { theme::TEXT_FAINT };
-        icons::paint(ui.painter(), close.shrink(2.5), Icon::Cross, color);
-        closed = close_resp.on_hover_text("Close").clicked();
-    }
-    TabButton { resp: resp.on_hover_cursor(egui::CursorIcon::PointingHand), close_clicked: closed }
-}
-
-fn send_button(ui: &mut egui::Ui, tip: &str) -> egui::Response {
-    let (_, rect) = ui.allocate_space(vec2(32.0, 32.0));
-    let response = ui.interact(rect, egui::Id::unique(SEND_BUTTON), Sense::click());
-    let fill = if !response.enabled() {
-        theme::SURFACE_ACTIVE
-    } else if response.is_pointer_button_down_on() {
-        theme::ACCENT_PRESSED
-    } else if response.hovered() || response.has_focus() {
-        theme::ACCENT_HOVER
-    } else {
-        theme::ACCENT
-    };
-    ui.painter().circle_filled(rect.center(), 14.0, fill);
-    let ink = if response.enabled() { theme::ON_ACCENT } else { theme::TEXT_FAINT };
-    icons::paint(ui.painter(), rect.shrink(7.0), Icon::ArrowUp, ink);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), "Send"));
-    response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip)
-}
-
 impl App {
     pub(super) fn open_private(&mut self, id: ClientId) {
         let idx = self.private_tab(id);
-        self.active_tab = idx;
-        self.tabs[idx].unread = 0;
-        self.focus_input = true;
+        self.open_tab(idx);
+    }
+
+    /// Shows tab `i`, with the keys in its message box.
+    fn open_tab(&mut self, i: usize) {
+        self.active_tab = i;
+        self.tabs[i].unread = 0;
+        self.input.focused = true;
     }
 
     pub(super) fn send_chat(&mut self) {
-        if !matches!(self.conn, Conn::Connected { .. }) || self.input.chars().count() > t7_proto::MAX_TEXT_LEN {
+        if !matches!(self.conn, Conn::Connected { .. }) || self.input.text.chars().count() > t7_proto::MAX_TEXT_LEN {
             return;
         }
         if self.tabs[self.active_tab].kind == TabKind::Channel && self.files.has_staged() {
-            if self.files.queue_uploads(&self.input, &self.net) {
+            if self.files.queue_uploads(&self.input.text, &self.net) {
                 self.input.clear();
             }
             return;
         }
-        if self.input.trim().is_empty() {
+        if self.input.text.trim().is_empty() {
             return;
         }
         let target = match self.tabs[self.active_tab].kind {
@@ -298,14 +245,16 @@ impl App {
             TabKind::Channel => TextTarget::Channel,
             TabKind::Private(to) => {
                 let tab = self.active_tab;
-                match self.tabs[tab].peer.and_then(|peer| self.seal(peer, &self.input)) {
+                match self.tabs[tab].peer.and_then(|peer| self.seal(peer, &self.input.text)) {
                     Some(sealed) => self.net.send(C2S::SendSealed { to, sealed }),
                     None => return self.push(tab, LineKind::Error, super::history::CANT_SEAL),
                 }
                 return self.input.clear();
             }
         };
-        self.net.send(C2S::SendText { target, text: std::mem::take(&mut self.input) });
+        let text = self.input.text.clone();
+        self.input.clear();
+        self.net.send(C2S::SendText { target, text });
     }
 
     pub(super) fn push(&mut self, tab: usize, kind: LineKind, text: impl Into<String>) {
@@ -349,394 +298,6 @@ impl App {
             self.tabs[1].title = self.channel_name(ch);
         }
     }
-
-    pub(super) fn main_pane(&mut self, ui: &mut egui::Ui) {
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::BG)).show(ui, |ui| {
-            if self.shown_view().is_none() {
-                egui::Frame::new().inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| self.empty_state(ui));
-                return;
-            }
-            self.pane_header(ui);
-            self.files.transfer_rows(ui);
-            if self.files.library_open
-                && let Some(view) = &self.view
-            {
-                self.files.library(ui, view, &self.net);
-                return;
-            }
-            self.shelf(ui);
-            self.tabs[self.active_tab].unread = 0;
-            if self.tabs[self.active_tab].kind == TabKind::Channel
-                && self.files.drawer_open
-                && let Some(view) = &self.view
-                && let Some(channel) = self.files.drawer(ui, view, &self.net)
-            {
-                self.join_channel(channel);
-            }
-            self.composer(ui);
-            self.chat_log(ui);
-        });
-    }
-
-    fn pane_header(&mut self, ui: &mut egui::Ui) {
-        let (mut open, mut close) = (None, None);
-        let frame = egui::Frame::new().inner_margin(Margin { left: 20, right: 12, top: 0, bottom: 0 });
-        egui::Panel::top("pane-header").frame(frame).exact_size(HEADER_H).show(ui, |ui| {
-            if self.files.library_open {
-                ui.horizontal_centered(|ui| {
-                    ui.label(RichText::new("All files").size(17.0).strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(Btn::secondary("Back to chat").small()).clicked() {
-                            self.files.library_open = false;
-                        }
-                    });
-                });
-                return;
-            }
-            let gap = 2.0;
-            let tabs_w: f32 =
-                self.tabs.iter().enumerate().map(|(i, t)| tab_width(ui, t, i == self.active_tab) + gap).sum();
-            let full = ui.available_width();
-            let file_controls = self.files.limit.is_some();
-            let channel_tab = self.tabs[self.active_tab].kind == TabKind::Channel;
-            let tools_room = if !file_controls {
-                0.0
-            } else if channel_tab {
-                128.0
-            } else {
-                75.0
-            };
-            let tabs_room = tabs_w.min((full - tools_room - 125.0).max(0.0));
-            ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                let (title, _) = ui.allocate_exact_size(vec2(full - tabs_room - tools_room, 28.0), Sense::hover());
-                self.paint_title(ui, title.with_max_x(title.right() - 16.0));
-                let mut tabs = |ui: &mut egui::Ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for (i, tab) in self.tabs.iter().enumerate() {
-                        let TabButton { resp, close_clicked } = tab_button(ui, tab, i == self.active_tab);
-                        if resp.clicked() {
-                            open = Some(i);
-                        }
-                        if matches!(tab.kind, TabKind::Private(_)) {
-                            if close_clicked || resp.middle_clicked() {
-                                close = Some(i);
-                            }
-                            resp.context_menu(|ui| {
-                                if ui.button("Close").clicked() {
-                                    close = Some(i);
-                                    ui.close();
-                                }
-                            });
-                        }
-                    }
-                };
-                if tabs_room < tabs_w {
-                    let scroll = egui::ScrollArea::horizontal().max_width(tabs_room);
-                    scroll.scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
-                        ui.horizontal(&mut tabs);
-                    });
-                } else {
-                    tabs(ui);
-                }
-                if file_controls {
-                    ui.add_space(7.0);
-                    if channel_tab && ui.add(Btn::secondary("Files").small()).clicked() {
-                        self.files.drawer_open = !self.files.drawer_open;
-                    }
-                    ui.add_space(5.0);
-                    if ui.add(Btn::ghost("All files").small()).clicked() {
-                        self.files.open_library(&self.net);
-                    }
-                }
-            });
-        });
-        if let Some(i) = open {
-            self.active_tab = i;
-            self.focus_input = true;
-        }
-        if let Some(i) = close {
-            self.close_tab(i);
-        }
-    }
-
-    fn paint_title(&self, ui: &egui::Ui, rect: Rect) {
-        let Some(view) = self.shown_view() else { return };
-        let p = ui.painter();
-        let y = rect.center().y;
-        let (name, aside) = match self.tabs[self.active_tab].kind {
-            TabKind::Private(id) => {
-                let title = &self.tabs[self.active_tab].title;
-                paint_avatar(p, egui::pos2(rect.left() + 11.0, y), 11.0, title);
-                (title.clone(), whereabouts(view, id))
-            }
-            TabKind::Server | TabKind::Channel => {
-                let ch = view.my_channel().and_then(|id| view.channels.get(&id));
-                let lobby = ch.is_some_and(|c| c.kind == ChannelKind::Lobby);
-                let icon = if lobby { Icon::SpeakerPlus } else { Icon::Speaker };
-                let icon_rect = Rect::from_center_size(egui::pos2(rect.left() + 8.0, y), vec2(16.0, 16.0));
-                icons::paint(p, icon_rect, icon, theme::ACCENT_TEXT);
-                (self.tabs[1].title.clone(), ch.map_or_else(String::new, |c| c.topic.clone()))
-            }
-        };
-        let x = rect.left() + 26.0;
-        let name = truncated(ui, &name, FontId::proportional(14.0), theme::TEXT, rect.right() - x);
-        let name_w = name.size().x;
-        p.galley(egui::pos2(x, y - name.size().y / 2.0), name, theme::TEXT);
-        let aside_x = x + name_w + 10.0;
-        if !aside.is_empty() && rect.right() - aside_x > 40.0 {
-            let aside = truncated(ui, &aside, FontId::proportional(12.5), theme::TEXT_FAINT, rect.right() - aside_x);
-            p.galley(egui::pos2(aside_x, y - aside.size().y / 2.0), aside, theme::TEXT_FAINT);
-        }
-    }
-
-    fn composer(&mut self, ui: &mut egui::Ui) {
-        let tab = &self.tabs[self.active_tab];
-        let upload_limit = self.files.limit.filter(|_| tab.kind == TabKind::Channel);
-        let files = upload_limit.is_some();
-        let draft_cap = (ui.available_height() * 0.38).clamp(68.0, 240.0);
-        let id = egui::Id::unique(COMPOSER);
-        let cursor = egui::TextEdit::load_state(ui.ctx(), id)
-            .and_then(|s| s.cursor.char_range())
-            .map_or(usize::MAX, |r| r.primary.index.into());
-        let writing_code = super::markdown::in_fenced_code(&self.input, cursor);
-        let send = self.pressed.remove(&Action::SendChat) | self.pressed.remove(&Action::SendCode);
-        let outdent = self.pressed.remove(&Action::CodeOutdent);
-        let send_action = if writing_code { Action::SendCode } else { Action::SendChat };
-        let send_tip = self.settings.bindings.hint(ui.ctx(), send_action, "Send");
-        let attach_tip = self.settings.bindings.get(Action::ChatPaste, None).map_or_else(
-            || "Attach files".to_owned(),
-            |binding| format!("Attach files · Paste an image ({})", binding.label(ui.ctx())),
-        );
-        let send_becomes_newline =
-            self.settings.bindings.chord(Action::SendChat) == self.settings.bindings.chord(Action::CodeNewline);
-        let hint = match tab.kind {
-            TabKind::Server => "Message everyone on the server".to_owned(),
-            TabKind::Channel => format!("Message #{}", tab.title),
-            TabKind::Private(_) => format!("Message {}", tab.title),
-        };
-        let connected = matches!(self.conn, Conn::Connected { .. });
-        let frame = egui::Frame::new().inner_margin(Margin { left: 20, right: 20, top: 4, bottom: 16 });
-        egui::Panel::bottom("composer").frame(frame).show_separator_line(false).show(ui, |ui| {
-            if !connected {
-                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
-                let p = ui.painter();
-                p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside);
-                let text_pos = egui::pos2(rect.left() + 12.0, rect.center().y);
-                p.text(
-                    text_pos,
-                    Align2::LEFT_CENTER,
-                    "You're not connected",
-                    FontId::proportional(14.0),
-                    theme::TEXT_FAINT,
-                );
-                return;
-            }
-            let field = egui::Frame::new()
-                .fill(theme::SURFACE)
-                .corner_radius(CornerRadius::same(8))
-                .stroke(Stroke::new(1.0, if writing_code { theme::BORDER_STRONG } else { theme::BORDER }))
-                .inner_margin(Margin { left: 12, right: 10, top: 3, bottom: 3 });
-            field.show(ui, |ui| {
-                let focused = ui.memory(|m| m.has_focus(id));
-                if files && focused && self.files.can_post() {
-                    let images = ui.input_mut(|i| {
-                        i.events.extract_if(.., |event| matches!(event, egui::Event::PasteImage(_))).collect::<Vec<_>>()
-                    });
-                    for event in images {
-                        if let egui::Event::PasteImage(image) = event {
-                            self.files.paste(ui.ctx(), image);
-                        }
-                    }
-                }
-                if files && self.files.has_staged() {
-                    ui.add_space(6.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("draft-attachments")
-                        .max_height(142.0)
-                        .show(ui, |ui| self.files.staged_tiles(ui));
-                    ui.add_space(12.0);
-                }
-                ui.horizontal(|ui| {
-                    if let Some(limit) = upload_limit
-                        && ui
-                            .add_enabled(self.files.can_post(), Btn::ghost("+").small())
-                            .on_hover_text(format!("{attach_tip} · {} per file", super::files::size_label(limit)))
-                            .clicked()
-                    {
-                        self.files.pick(ui.ctx());
-                    }
-                    if ui.memory(|m| m.has_focus(id))
-                        && self.input.is_empty()
-                        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp))
-                    {
-                        self.edit_last_message();
-                    }
-                    let width = (ui.available_width() - 32.0 - ui.spacing().item_spacing.x).max(1.0);
-                    let mut layouter = super::markdown::draft_galley;
-                    let height = (layouter(ui, &self.input, width).size().y + 12.0).clamp(34.0, draft_cap);
-                    let edit = egui::TextEdit::multiline(&mut self.input)
-                        .id(id)
-                        .desired_rows(1)
-                        .return_key(None)
-                        .hint_text(RichText::new(hint).color(theme::TEXT_FAINT))
-                        .frame(egui::Frame::NONE.inner_margin(Margin::symmetric(0, 6)))
-                        .desired_width(width)
-                        .min_size(vec2(0.0, 34.0))
-                        .align(Align2::LEFT_CENTER)
-                        .font(FontId::proportional(14.0))
-                        .layouter(&mut layouter);
-                    let mut output = egui::ScrollArea::vertical()
-                        .id_salt("chat-draft")
-                        .max_width(width)
-                        .max_height(height)
-                        .min_scrolled_height(height)
-                        .show(ui, |ui| edit.show(ui))
-                        .inner;
-                    if outdent && let Some(range) = output.cursor_range {
-                        use egui::TextBuffer;
-                        let mut caret = self.input.delete_selected(&range);
-                        self.input.decrease_indentation(&mut caret);
-                        output.state.cursor.set_char_range(Some(egui::text::CCursorRange::one(caret)));
-                        output.state.clone().store(ui.ctx(), id);
-                    }
-                    let fence_opened_this_frame = !writing_code
-                        && output.response.changed()
-                        && output.cursor_range.is_some_and(|range| {
-                            super::markdown::in_fenced_code(&self.input, range.primary.index.into())
-                        });
-                    if send {
-                        if send_becomes_newline
-                            && fence_opened_this_frame
-                            && let Some(range) = output.cursor_range
-                        {
-                            use egui::TextBuffer;
-                            let mut caret = self.input.delete_selected(&range);
-                            self.input.insert_text_at(&mut caret, "\n", usize::MAX);
-                            output.state.cursor.set_char_range(Some(egui::text::CCursorRange::one(caret)));
-                            output.state.store(ui.ctx(), id);
-                        } else {
-                            self.send_chat();
-                        }
-                        self.focus_input = true;
-                    }
-                    if std::mem::take(&mut self.focus_input) {
-                        output.response.request_focus();
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let ready = (!self.input.trim().is_empty() || files && self.files.has_staged())
-                            && !(files && self.files.preparing_image())
-                            && self.input.chars().count() <= t7_proto::MAX_TEXT_LEN;
-                        if ui.add_enabled(ready, |ui: &mut egui::Ui| send_button(ui, &send_tip)).clicked() {
-                            self.send_chat();
-                            self.focus_input = true;
-                        }
-                    });
-                });
-                let count = self.input.chars().count();
-                if count > t7_proto::MAX_TEXT_LEN {
-                    ui.colored_label(theme::RED, format!("{count} / {} characters", t7_proto::MAX_TEXT_LEN));
-                }
-            });
-        });
-    }
-
-    fn chat_log(&mut self, ui: &mut egui::Ui) {
-        let tab = &self.tabs[self.active_tab];
-        let spoken = tab.lines.iter().any(|l| !matches!(l.kind, LineKind::System));
-        if !spoken && tab.kind != TabKind::Server {
-            let (title, note) = match tab.kind {
-                TabKind::Private(_) => (
-                    format!("No messages with {} yet.", tab.title),
-                    "Messages here are sealed before they leave your computer.".to_owned(),
-                ),
-                _ => (
-                    format!("No messages in #{} yet.", tab.title),
-                    "Messages here are seen by everyone in the channel.".to_owned(),
-                ),
-            };
-            return empty_chat(ui, &title, &note);
-        }
-        let today = chrono::Local::now().date_naive();
-        // Jumps to a message happen at once: an animated one leaves a chat
-        // held at its newest message springing back there.
-        let scroll =
-            egui::ScrollArea::vertical().id_salt(tab.kind).auto_shrink(false).stick_to_bottom(true).animated(false);
-        let mut action = None;
-        let mut load_earlier = false;
-        let mut outcome = None;
-        let bindings = &self.settings.bindings;
-        let key = |action| bindings.get(action, None).map(|binding| binding.label(ui.ctx()));
-        let keys = EditKeys { save: key(Action::SendChat), cancel: key(Action::DismissDialog) };
-        // A file's details edit it there instead.
-        let detail = self.files.detail_id();
-        let editing = self.editing.as_mut().filter(|e| detail.is_none_or(|id| !e.target.is_file(id)));
-        scroll.show(ui, |ui| {
-            egui::Frame::new().inner_margin(Margin { left: 20, right: 20, top: 8, bottom: 8 }).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                load_earlier = earlier(ui, tab.backlog);
-                let mut chat = Said {
-                    files: &mut self.files,
-                    cache: &mut self.markdown_cache,
-                    net: &self.net,
-                    view: self.view.as_ref(),
-                    action: &mut action,
-                    anchor: tab.anchor,
-                    editing,
-                    keys: &keys,
-                    outcome: &mut outcome,
-                };
-                for entry in entries(&tab.lines) {
-                    match entry {
-                        Entry::Day(day) => day_separator(ui, &day_label(day, today)),
-                        Entry::Said { name, lines } => chat.show(ui, name, lines),
-                        Entry::Note(line) => note(ui, line),
-                    }
-                }
-            });
-        });
-        self.tabs[self.active_tab].anchor = None;
-        if load_earlier {
-            self.load_history(self.active_tab, true);
-        }
-        if let Some(action) = action {
-            self.act_on_post(action);
-        }
-        let in_chat = ui.ctx().memory(|m| {
-            m.top_modal_layer().is_none()
-                && m.focused().is_some_and(|id| id == egui::Id::unique(EDITOR) || id == egui::Id::unique(EDITOR_NAME))
-        });
-        if in_chat && self.pressed.remove(&Action::DismissDialog) {
-            outcome = Some(Outcome::Cancel);
-        }
-        if in_chat && self.pressed.remove(&Action::SaveEdit) {
-            outcome = Some(Outcome::Save);
-        }
-        match outcome {
-            Some(Outcome::Save) => self.save_edit(),
-            Some(Outcome::Cancel) => self.editing = None,
-            None => return,
-        }
-        if self.editing.is_none() {
-            self.focus_input = true;
-        }
-    }
-}
-
-/// A way to older messages above the chat, if the server has any.
-fn earlier(ui: &mut egui::Ui, backlog: Backlog) -> bool {
-    if backlog == Backlog::Complete {
-        return false;
-    }
-    let mut clicked = false;
-    ui.vertical_centered(|ui| {
-        ui.add_space(4.0);
-        let loading = backlog == Backlog::Loading;
-        let label = if loading { "Loading earlier messages…" } else { "Load earlier messages" };
-        clicked = ui.add_enabled(!loading, Btn::secondary(label).small()).clicked();
-        ui.add_space(8.0);
-    });
-    clicked
 }
 
 /// Drops the oldest lines past [`MAX_LINES`]; whether a kept message was among them.
@@ -760,164 +321,503 @@ fn whereabouts(view: &ServerView, id: ClientId) -> String {
     parts.join(" · ")
 }
 
-fn day_separator(ui: &mut egui::Ui, label: &str) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
-    let p = ui.painter();
-    let text = p.text(rect.center(), Align2::CENTER_CENTER, label, FontId::proportional(11.0), theme::TEXT_FAINT);
-    let stroke = Stroke::new(1.0, theme::BORDER);
-    p.hline(rect.left()..=text.left() - 10.0, rect.center().y, stroke);
-    p.hline(text.right() + 10.0..=rect.right(), rect.center().y, stroke);
+/// The tabs over the chat, or the library's title.
+pub(super) fn pane_header(app: &App, ui: &mut Ui) -> El {
+    let header = row().key("pane-header").grow(1.0).min_w(0.0).h(HEADER_H).pl(PAD_X).gap(space::LG).items_center();
+    if app.files.library_open {
+        return header.child(widgets::heading("All files"));
+    }
+    header.child(title(app, ui)).child(tabs(app, ui))
 }
 
-/// What a run of one person's lines needs to draw them.
-struct Said<'a> {
-    files: &'a mut Files,
-    cache: &'a mut egui_commonmark::CommonMarkCache,
-    net: &'a crate::net::Net,
-    view: Option<&'a ServerView>,
-    action: &'a mut Option<PostAction>,
-    anchor: Option<MessageId>,
-    /// The post being edited in the chat, if any.
-    editing: Option<&'a mut Editing>,
-    keys: &'a EditKeys,
-    outcome: &'a mut Option<Outcome>,
-}
-
-impl Said<'_> {
-    fn show(&mut self, ui: &mut egui::Ui, name: &str, lines: &[Line]) {
-        let column = ui.max_rect().x_range();
-        let x = egui::Rangef::new(column.min - 8.0, column.max + 8.0);
-        let under_header = ui.painter().add(egui::Shape::Noop);
-        let header_top = said_header(ui, name, lines);
-        egui::Frame::new().inner_margin(Margin { left: TEXT_X as i8, ..Margin::ZERO }).show(ui, |ui| {
-            for (i, line) in lines.iter().enumerate() {
-                let top = ui.cursor().top();
-                let editing = self.editing.as_deref_mut().filter(|e| e.target.shown_by(line));
-                if let Some(editing) = editing {
-                    if let Some(outcome) = editor(ui, editing, self.keys) {
-                        *self.outcome = Some(outcome);
-                    }
-                    if let LineKind::File(file) = &line.kind {
-                        ui.add_space(10.0);
-                        self.files.chat_attachment(ui, self.net, file);
-                    }
-                } else {
-                    match self.view.and_then(|view| line.changeable(view, self.files)) {
-                        Some((rights, picked)) => {
-                            let slot = if i == 0 { under_header } else { ui.painter().add(egui::Shape::Noop) };
-                            let band = Band { x, top: (i == 0).then_some(header_top - 4.0), slot };
-                            changeable(ui, band, rights, picked, self.action, |ui| {
-                                show_line(ui, line, self.files, self.cache, self.net);
-                            });
-                        }
-                        None => show_line(ui, line, self.files, self.cache, self.net),
-                    }
-                }
-                if self.anchor.is_some() && line.message_id() == self.anchor {
-                    let shown = Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
-                    ui.scroll_to_rect(shown, Some(egui::Align::Min));
-                }
-                ui.add_space(2.0);
-            }
-        });
-        ui.add_space(6.0);
+/// Where the open tab is: the channel and its topic, or the person and where they are.
+fn title(app: &App, ui: &Ui) -> El {
+    let c = &kit().c;
+    let place = row().key("pane-title").grow(1.0).min_w(0.0).gap(space::MD).items_center().clip_x();
+    let Some(view) = app.shown_view() else { return place };
+    let tab = &app.tabs[app.active_tab];
+    let (lead, name, aside) = match tab.kind {
+        TabKind::Private(id) => (widgets::avatar(&tab.title, 22.0), tab.title.clone(), whereabouts(view, id)),
+        TabKind::Server | TabKind::Channel => {
+            let channel = view.my_channel().and_then(|id| view.channels.get(&id));
+            let lobby = channel.is_some_and(|ch| ch.kind == ChannelKind::Lobby);
+            let icon = if lobby { Icon::SpeakerPlus } else { Icon::Speaker };
+            let topic = channel.map_or_else(String::new, |ch| ch.topic.clone());
+            (widgets::icon(icon, 16.0, c.text_accent), app.tabs[1].title.clone(), topic)
+        }
+    };
+    // The aside gives way first and leaves once too little of it would show; the name
+    // truncates only after that. Room is read from the last frame's layout.
+    let room = match (ui.cx.layout("pane-title"), ui.cx.layout("pane-title-name")) {
+        (Some([_, _, title, _]), Some([_, _, name, _])) => title - name - 16.0 - 2.0 * space::MD,
+        _ => f32::INFINITY,
+    };
+    let name = text(name).font(NAME).color(c.text_base).truncate().shrink_by(0.01).min_w(0.0);
+    let place = place.child(lead).child(name.key("pane-title-name"));
+    match aside {
+        aside if aside.is_empty() => place,
+        // Hidden for room, it still shows on hover.
+        aside if room < 48.0 => place.help(aside),
+        aside => place.child(text(aside).font(ASIDE).color(c.text_faint).truncate().shrink().min_w(0.0).ml(space::XXS)),
     }
 }
 
-fn show_line(
-    ui: &mut egui::Ui,
-    line: &Line,
-    files: &mut Files,
-    cache: &mut egui_commonmark::CommonMarkCache,
-    net: &crate::net::Net,
-) {
+/// The chat tabs: the server, your channel, and each private chat.
+fn tabs(app: &App, ui: &mut Ui) -> El {
+    let strip = row().key("chat-tabs").gap(space::XXS).items_center().pr(space::LG);
+    // Each tab enters and leaves inside a box keyed by whom it's for, so
+    // closing one never animates its neighbour, whose `tab-{i}` shifts down.
+    let tabs = app.tabs.iter().enumerate().map(|(i, tab)| {
+        let whom = match tab.kind {
+            TabKind::Server => "server".to_owned(),
+            TabKind::Channel => "channel".to_owned(),
+            TabKind::Private(id) => format!("private-{id}"),
+        };
+        row()
+            .key(format!("chat-tab-{whom}"))
+            .transition(Transition::scale(0.9).combined(Transition::opacity()))
+            .child(tab_button(app, ui, i, tab))
+    });
+    row().key("chat-tabs-scroll").shrink().min_w(0.0).scroll_x().child(strip.children(tabs))
+}
+
+fn tab_button(app: &App, ui: &mut Ui, i: usize, tab: &Tab) -> El {
+    let c = &kit().c;
+    let active = i == app.active_tab;
+    let private = matches!(tab.kind, TabKind::Private(_));
+    let label = text(tab.label()).font(ASIDE).color(if active { c.text_base } else { c.text_muted });
+    let unread = (tab.unread > 0 && !active).then(|| unread_pill(tab.unread));
+    let close = (private && active).then(|| {
+        widgets::icon_button(Icon::Cross, "Close")
+            .side(18.0)
+            .on_press(move |app: &mut App| app.close_tab(i))
+            .build(kit())
+            .key(format!("tab-{i}-close"))
+    });
+    let fill = if active { c.layer_03 } else { c.layer_03.alpha(0.0) };
+    let button = row()
+        .key(format!("tab-{i}"))
+        .h(28.0)
+        .pl(10.0)
+        .pr(if close.is_some() { space::XS } else { 10.0 })
+        .gap(space::SM)
+        .items_center()
+        .radius(RADIUS)
+        .fill(fill)
+        .hover_fill(if active { c.layer_03 } else { c.layer_02 })
+        .role("tab")
+        .label(tab.label())
+        .on_press(move |app: &mut App| app.open_tab(i))
+        .child(label)
+        .children(unread)
+        .children(close);
+    if !private {
+        return button;
+    }
+    let button = button.on_middle_press(move |app: &mut App| app.close_tab(i)).on_secondary_press(
+        move |app: &mut App, press: PointerPress, _tx: &mut Tx| app.open_menu(format!("menu-tab-{i}"), Some(press)),
+    );
+    let key = format!("menu-tab-{i}");
+    let at = app.menu(&key).map(|menu| menu.at);
+    context_menu(key, button, at.flatten())
+        .item(widgets::menu_item("Close", Icon::Cross, false).key(format!("menu-tab-{i}-close")).on_select(
+            move |app: &mut App| {
+                app.close_menu();
+                app.close_tab(i);
+            },
+        ))
+        .on_close(|app: &mut App| app.close_menu())
+        .build(kit(), ui.layer)
+}
+
+/// How many messages wait in a tab, as a small accent pill.
+fn unread_pill(count: u32) -> El {
+    let label = if count > 99 { "99+".to_owned() } else { count.to_string() };
+    row()
+        .h(15.0)
+        .min_w(15.0)
+        .px(4.0)
+        .radius(7.5)
+        .fill(kit().c.bg_accent)
+        .center()
+        .child(text(label).font(TextStyle::new(10.5, 600.0).lh(12.0)).color(theme::on_accent()))
+}
+
+/// The messages of the open tab.
+pub(super) fn chat_log(app: &App, ui: &mut Ui) -> El {
+    let tab = &app.tabs[app.active_tab];
+    let log = col().key("chat-log").grow(1.0).min_h(0.0).w_full();
+    let spoken = tab.lines.iter().any(|line| matches!(line.kind, LineKind::Msg { .. } | LineKind::File(_)));
+    if tab.kind != TabKind::Server && !spoken && tab.backlog == Backlog::Complete {
+        return log.child(empty_chat(tab));
+    }
+    let today = chrono::Local::now().date_naive();
+    let bindings = &app.settings.bindings;
+    let key = |action| bindings.get(action, None).map(Binding::label);
+    let keys = EditKeys { save: key(Action::SendChat), cancel: key(Action::DismissDialog) };
+    let mut rows = col()
+        .key(format!("chat-{}", tab_key(tab.kind)))
+        .w_full()
+        .px(PAD_X)
+        .pt(space::MD)
+        .pb(space::LG)
+        .mount_whole()
+        .children(earlier(tab.backlog));
+    for entry in entries(&tab.lines) {
+        rows = rows.child(match entry {
+            Entry::Day(day) => day_separator(day_label(day, today)),
+            Entry::Said { name, lines } => said(app, ui, name, lines, &keys),
+            Entry::Note(line) => note(line),
+        });
+    }
+    // Older messages came in above: keep the one that was first in view.
+    if let Some(anchor) = tab.anchor.filter(|_| tab.backlog != Backlog::Loading) {
+        let anchor_key = widgets::key::message(anchor);
+        rows = rows.child(el().key(format!("chat-anchor-{anchor}")).on_mount(move |app: &mut App, tx: &mut Tx| {
+            tx.scroll_into_view(anchor_key.clone());
+            for tab in &mut app.tabs {
+                tab.anchor = None;
+            }
+        }));
+    }
+    log.child(col().key("chat-scroll").grow(1.0).min_h(0.0).w_full().scroll(ScrollSpec::stick_bottom()).child(rows))
+}
+
+fn tab_key(kind: TabKind) -> String {
+    match kind {
+        TabKind::Server => "server".to_owned(),
+        TabKind::Channel => "channel".to_owned(),
+        TabKind::Private(id) => format!("private-{id}"),
+    }
+}
+
+/// A tab nobody has written in yet.
+fn empty_chat(tab: &Tab) -> El {
+    let c = &kit().c;
+    let (title, note) = match tab.kind {
+        TabKind::Private(_) => (
+            format!("No messages with {} yet.", tab.title),
+            "Messages here are sealed before they leave your computer.",
+        ),
+        _ => (format!("No messages in #{} yet.", tab.title), "Messages here are seen by everyone in the channel."),
+    };
+    col()
+        .key(format!("chat-empty-{}", tab_key(tab.kind)))
+        .grow(1.0)
+        .w_full()
+        .center()
+        .gap(space::SM)
+        .padding(space::XXL)
+        .child(widgets::icon(Icon::Chat, 28.0, c.icon_faint).mb(space::XS))
+        .child(text(title).font(NAME).color(c.text_muted))
+        .child(text(note.to_owned()).font(ASIDE).color(c.text_faint))
+        .transition(Transition::offset(0.0, 6.0).combined(Transition::opacity()))
+}
+
+/// A way to older messages above the chat, if the server has any.
+fn earlier(backlog: Backlog) -> Option<El> {
+    if backlog == Backlog::Complete {
+        return None;
+    }
+    let loading = backlog == Backlog::Loading;
+    let label = if loading { "Loading earlier messages…" } else { "Load earlier messages" };
+    let button = widgets::secondary(label)
+        .control_size(ControlSize::Small)
+        .disabled(loading)
+        .on_press(|app: &mut App| app.load_history(app.active_tab, true))
+        .build(kit())
+        .key("chat-earlier");
+    Some(row().w_full().justify_center().pt(space::XS).pb(space::MD).child(button))
+}
+
+fn day_separator(label: String) -> El {
+    let c = &kit().c;
+    let rule = || el().grow(1.0).h(1.0).fill(c.border_base);
+    row()
+        .key(format!("day-{label}"))
+        .w_full()
+        .h(30.0)
+        .gap(10.0)
+        .items_center()
+        .child(rule())
+        .child(text(label).font(theme::text().tiny).color(c.text_faint))
+        .child(rule())
+}
+
+/// A system line or an error, with its time.
+fn note(line: &Line) -> El {
+    let color = if matches!(line.kind, LineKind::Error) { theme::red() } else { kit().c.text_faint };
+    row()
+        .w_full()
+        .pl(TEXT_X)
+        .py(space::XXS)
+        .child(
+            text(format!("{} · {}", line.body.text, line.time))
+                .font(NOTE)
+                .color(color)
+                .wrap()
+                .selectable(true)
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .transition(arrival())
+}
+
+/// How a message, a note or a run of them comes into the chat.
+fn arrival() -> Transition {
+    Transition::asymmetric(Transition::offset(0.0, 8.0).combined(Transition::opacity()), Transition::opacity())
+}
+
+/// One person's run of messages: their picture and name, then each message.
+fn said(app: &App, ui: &mut Ui, name: &str, lines: &[Line], keys: &EditKeys) -> El {
+    let group = col().w_full().pt(space::XS).pb(space::XS);
+    let first = lines.first().map(line_key);
+    let group = group.key(format!("said-{}", first.unwrap_or_default()));
+    let rows = lines.iter().enumerate().map(|(i, line)| {
+        let header = (i == 0).then(|| said_header(name, &line.time));
+        message_row(app, ui, line, header, keys)
+    });
+    group.children(rows).transition(arrival())
+}
+
+/// The sender's picture, name and the time of their first message.
+fn said_header(name: &str, time: &str) -> (El, El) {
+    let avatar = widgets::avatar(name, 32.0);
+    let header = row()
+        .gap(space::MD)
+        .items_baseline()
+        .child(text(name.to_owned()).font(NAME).color(theme::avatar_color(name)))
+        .child(text(time.to_owned()).font(theme::text().tiny).color(kit().c.text_faint));
+    (avatar, header)
+}
+
+/// The key a line shows under: its message's, its file's, or its place.
+fn line_key(line: &Line) -> String {
+    match &line.kind {
+        LineKind::Msg { post, .. } => widgets::key::message(post.id),
+        LineKind::File(file) => widgets::key::file(file),
+        LineKind::System | LineKind::Error => format!("line-{}", line.at.and_utc().timestamp_micros()),
+    }
+}
+
+/// One message (or file) in a run, with its header when it starts the run,
+/// and what you may do to it on hover and on a right click.
+fn message_row(app: &App, ui: &mut Ui, line: &Line, header: Option<(El, El)>, keys: &EditKeys) -> El {
+    let c = &kit().c;
+    let key = line_key(line);
+    let (avatar, header) = header.unzip();
+    let lead = row().w(TEXT_X).child(avatar.unwrap_or_else(el));
+    // A file's details dialog edits it there, not in the chat.
+    let in_detail = app.files.editing_detail(app.editing.as_ref());
+    let editing = app.editing.as_ref().filter(|e| !in_detail && e.target.shown_by(line));
+    let content = match editing {
+        Some(editing) => {
+            let attachment = match &line.kind {
+                LineKind::File(file) => Some(files::attachment(app, ui, file).mt(10.0)),
+                _ => None,
+            };
+            col().w_full().child(posts::editor(editing, keys)).children(attachment)
+        }
+        None => line_content(app, ui, line),
+    };
+    let body = col().grow(1.0).min_w(0.0).gap(space::XXS).children(header).child(content);
+    // The band a hovered message lights reaches a little past the text on either side.
+    let face = row().key(key.clone()).grow(1.0).mx(-space::MD).px(space::MD).py(1.0).radius(RADIUS).items_start();
+    let changeable =
+        if editing.is_some() { None } else { app.view.as_ref().and_then(|view| line.changeable(view, &app.files)) };
+    let Some((rights, picked)) = changeable else {
+        return face.child(lead).child(body);
+    };
+    let target = Target::of(picked);
+    let menu_key = format!("menu-{key}");
+    let at = app.menu(&menu_key).map(|menu| menu.at);
+    let lit = at.is_some();
+    let face = face
+        .fill(if lit { c.layer_01 } else { c.layer_01.alpha(0.0) })
+        .hover_fill(c.layer_01)
+        .hover_group()
+        .child(lead)
+        .child(body)
+        .child(posts::toolbar(&key, rights, picked, target, lit))
+        .on_secondary_press({
+            let menu_key = menu_key.clone();
+            move |app: &mut App, press: PointerPress, _tx: &mut Tx| app.open_menu(menu_key.clone(), Some(press))
+        });
+    posts::post_menu(menu_key, face, at.flatten(), rights, picked, target).build(kit(), ui.layer)
+}
+
+/// What a line says: its text, an unreadable message, or a file.
+fn line_content(app: &App, ui: &mut Ui, line: &Line) -> El {
     let edited = line.edited.as_deref();
     match &line.kind {
         LineKind::File(file) => {
-            if !files.reads(file.channel) {
-                return;
+            if !app.files.reads(file.channel) {
+                return col();
             }
-            if line.body.text.is_empty() {
-                files.chat_attachment(ui, net, file);
-                if let Some(edited) = edited {
-                    ui.add_space(2.0);
-                    ui.label(RichText::new(edited).size(11.0).color(theme::TEXT_FAINT));
-                }
-            } else {
-                line.body.show(ui, cache, edited);
-                ui.add_space(4.0);
-                files.chat_attachment(ui, net, file);
-            }
+            let caption = (!line.body.text.is_empty()).then(|| markdown::show(&line.body, edited));
+            let note = edited.filter(|_| line.body.text.is_empty()).map(edited_note);
+            col().w_full().gap(space::XS).children(caption).child(files::attachment(app, ui, file)).children(note)
         }
-        LineKind::Msg { post, .. } if post.text.is_none() => unreadable(ui, &line.body.text),
+        LineKind::Msg { post, .. } if post.text.is_none() => unreadable(&line.body.text),
         _ => {
-            line.body.show(ui, cache, edited);
-            if let Some(url) = &line.body.link {
-                files.linked_image(ui, url);
-            }
+            let preview = line.body.link.as_ref().map(|url| files::linked_image(app, ui, url));
+            col().w_full().gap(space::XS).child(markdown::show(&line.body, edited)).children(preview)
         }
     }
+}
+
+/// "edited", small and faint, after a message.
+pub(super) fn edited_note(edited: &str) -> El {
+    text(edited.to_owned()).font(theme::text().tiny).color(kit().c.text_faint)
 }
 
 /// A message sealed for an identity other than this one.
-fn unreadable(ui: &mut egui::Ui, text: &str) {
-    let font = FontId::proportional(13.0);
-    let galley = ui.painter().layout(text.to_owned(), font, theme::TEXT_FAINT, ui.available_width() - 20.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), galley.size().y), Sense::hover());
-    let first_row = galley.rows.first().map_or(rect.height(), |row| row.rect().height());
-    let icon = Rect::from_center_size(egui::pos2(rect.left() + 6.0, rect.top() + first_row / 2.0), vec2(12.0, 12.0));
-    icons::paint(ui.painter(), icon, Icon::Lock, theme::TEXT_FAINT);
-    ui.painter().galley(egui::pos2(rect.left() + 20.0, rect.top()), galley, theme::TEXT_FAINT);
+fn unreadable(said: &str) -> El {
+    let c = &kit().c;
+    row()
+        .w_full()
+        .gap(space::SM)
+        .items_start()
+        .child(widgets::icon(Icon::Lock, 12.0, c.icon_faint).mt(3.0))
+        .child(text(said.to_owned()).font(UNREADABLE).color(c.text_faint).wrap().grow(1.0).min_w(0.0))
 }
 
-/// Draws the sender's name and picture; returns the top of the name.
-fn said_header(ui: &mut egui::Ui, name: &str, lines: &[Line]) -> f32 {
-    let width = ui.available_width();
-    let color = theme::avatar_color(name);
-    let p = ui.painter();
-    let header = p.layout_no_wrap(name.to_owned(), FontId::proportional(14.0), color);
-    let time = p.layout_no_wrap(lines[0].time.clone(), FontId::proportional(11.0), theme::TEXT_FAINT);
-    ui.add_space(6.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(width, header.size().y + 2.0), Sense::hover());
-    {
-        let p = ui.painter();
-        let top = rect.top();
-        paint_avatar(p, egui::pos2(rect.left() + 16.0, top + 16.0), 16.0, name);
-        let x = rect.left() + TEXT_X;
-        let header_h = header.size().y;
-        let time_pos = egui::pos2(x + header.size().x + 8.0, top + header_h - time.size().y - 1.0);
-        p.galley(egui::pos2(x, top), header, color);
-        p.galley(time_pos, time, theme::TEXT_FAINT);
+/// Where messages are written.
+pub(super) fn composer(app: &App, ui: &mut Ui) -> El {
+    let c = &kit().c;
+    let area = col().key("composer-area").w_full().pl(PAD_X).pr(PAD_X).pt(space::XS).pb(space::XL).gap(space::SM);
+    if !matches!(app.conn, Conn::Connected { .. }) {
+        let offline = row()
+            .key("composer-offline")
+            .w_full()
+            .h(42.0)
+            .px(space::LG)
+            .items_center()
+            .radius(8.0)
+            .border(1.0, c.border_base)
+            .child(text("You're not connected").font(theme::text().body).color(c.text_faint));
+        return area.child(offline);
     }
-    rect.top()
-}
-
-fn note(ui: &mut egui::Ui, line: &Line) {
-    let color = if matches!(line.kind, LineKind::Error) { theme::RED } else { theme::TEXT_FAINT };
-    let mut job = LayoutJob::default();
-    let fmt = TextFormat { font_id: FontId::proportional(12.5), color, ..Default::default() };
-    job.append(&line.body.text, 0.0, fmt.clone());
-    job.append(" · ", 0.0, fmt.clone());
-    job.append(&line.time, 0.0, fmt);
-    job.wrap.max_width = ui.available_width() - TEXT_X;
-    let galley = ui.painter().layout_job(job);
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), galley.size().y + 6.0), Sense::hover());
-    ui.painter().galley(egui::pos2(rect.left() + TEXT_X, rect.top() + 3.0), galley, color);
-}
-
-fn empty_chat(ui: &mut egui::Ui, title: &str, note: &str) {
-    ui.vertical_centered(|ui| {
-        ui.add_space((ui.available_height() * 0.38).max(20.0));
-        let (rect, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
-        icons::paint(ui.painter(), rect, Icon::Chat, theme::TEXT_FAINT);
-        ui.add_space(4.0);
-        ui.label(RichText::new(title).size(13.5).color(theme::TEXT_DIM));
-        ui.label(RichText::new(note).size(12.0).color(theme::TEXT_FAINT));
+    let tab = &app.tabs[app.active_tab];
+    let bindings = &app.settings.bindings;
+    let upload_limit = app.files.limit.filter(|_| tab.kind == TabKind::Channel);
+    let attaches = upload_limit.is_some();
+    let caret = app.input.text.get(..app.input.focus).map_or(usize::MAX, |before| before.chars().count());
+    let writing_code = markdown::in_fenced_code(&app.input.text, caret);
+    let count = app.input.text.chars().count();
+    let ready = (!app.input.text.trim().is_empty() || attaches && app.files.has_staged())
+        && !(attaches && app.files.preparing_image())
+        && count <= t7_proto::MAX_TEXT_LEN;
+    let hint = match tab.kind {
+        TabKind::Server => "Message everyone on the server".to_owned(),
+        TabKind::Channel => format!("Message #{}", tab.title),
+        TabKind::Private(_) => format!("Message {}", tab.title),
+    };
+    let send_action = if writing_code { Action::SendCode } else { Action::SendChat };
+    let send = IconButton::from_el_with(|ink| widgets::icon(Icon::ArrowUp, 14.0, ink))
+        .variant(IconButtonVariant::Submit)
+        // With nothing to send it is a faded grey, not a faded blue.
+        .skin_with(move |skin| {
+            if ready {
+                skin
+            } else {
+                skin.fill(c.layer_03).sheen(None).shadows(Vec::new()).icon(c.text_faint).disabled_opacity(0.5)
+            }
+        })
+        .label("Send")
+        .help(bindings.hint(send_action, "Send"))
+        .side(28.0)
+        .disabled(!ready)
+        .on_press(|app: &mut App| {
+            app.send_chat();
+            app.input.focused = true;
+        })
+        .build(kit())
+        .radius(14.0)
+        .key(SEND_BUTTON);
+    // The box, text and its 8-point padding, stops growing at 38% of the pane, 240 at most.
+    let cap = ui.cx.layout("main-pane").map_or(240.0, |[_, _, _, h]| (h * 0.38).clamp(68.0, 240.0)) - 16.0;
+    let field = TextArea::new(&app.input)
+        .plain()
+        .width(None)
+        .auto_grow(1, 64)
+        .max_height(cap)
+        .indent_with_tab(false)
+        .label(hint.clone())
+        .placeholder(hint)
+        .on_edit(|app: &mut App| &mut app.input)
+        .on_key_preview(|app: &mut App, event: &KeyEvent, _tx: &mut Tx| {
+            let up = event.key == Key::Up && event.mods == Mods::default();
+            up && app.input.text.is_empty() && app.edit_last_message()
+        })
+        .on_input_paste(|app: &mut App, content: &ClipboardContent, _tx: &mut Tx| app.platform_paste(content, false))
+        .trailing(send)
+        .build(kit())
+        // One line sits level with the send button; taller drafts fill the box and the
+        // button stays at the bottom (rune-kit keys it `self_end`).
+        .items_center()
+        .grow(1.0)
+        .min_w(0.0)
+        .key(COMPOSER);
+    let attach = upload_limit.map(|limit| {
+        let tip = match bindings.get(Action::ChatPaste, None) {
+            Some(binding) => format!("Attach files · Paste an image ({})", binding.label()),
+            None => "Attach files".to_owned(),
+        };
+        widgets::icon_button(Icon::Plus, "Attach files")
+            .help(format!("{tip} · {} per file", files::size_label(limit)))
+            .side(28.0)
+            .disabled(!app.files.can_post())
+            .on_press(|app: &mut App, tx: &mut Tx| app.files.pick(tx))
+            .build(kit())
+            .key("chat-attach")
+            .self_end()
+            .mb(space::SM)
     });
+    let staged = attaches.then(|| files::staged(app, ui)).flatten();
+    let focus = app.focus_input.then(|| {
+        el().key("composer-focus").on_mount(|app: &mut App, _tx: &mut Tx| {
+            app.focus_input = false;
+            app.input.focused = true;
+        })
+    });
+    let border = if writing_code { c.border_strong } else { c.border_base };
+    let field_box = col()
+        .key("composer-box")
+        .w_full()
+        .radius(8.0)
+        .fill(c.layer_01)
+        .border(1.0, border)
+        .pl(space::XS)
+        .pr(space::XS)
+        .children(staged)
+        .child(row().w_full().items_end().children(attach).child(field))
+        .children(focus);
+    let over = (count > t7_proto::MAX_TEXT_LEN).then(|| {
+        text(format!("{count} / {} characters", t7_proto::MAX_TEXT_LEN)).font(theme::text().small).color(theme::red())
+    });
+    area.child(field_box).children(over)
+}
+
+/// A post a toolbar or menu acts on, found again when it is pressed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Target {
+    Message(MessageId),
+    File(FileId),
+}
+
+impl Target {
+    fn of(picked: Picked<'_>) -> Self {
+        match picked {
+            Picked::Message(post) => Self::Message(post.id),
+            Picked::File(file) => Self::File(file.attachment.key.id),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::harness;
     use super::*;
 
     fn at(day: u32, hour: u32, minute: u32) -> NaiveDateTime {
@@ -999,5 +899,101 @@ mod tests {
         assert_eq!(day_label(today, today), "Today");
         assert_eq!(day_label(today.pred_opt().unwrap(), today), "Yesterday");
         assert_eq!(day_label(NaiveDate::from_ymd_opt(2026, 11, 20).unwrap(), today), "Friday, 20 November");
+    }
+
+    /// Where the element keyed `key` sits: x, y, width and height.
+    fn rect(rt: &harness::Rt, key: &str) -> [f32; 4] {
+        let shown = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting);
+        shown.unwrap_or_else(|| panic!("no element keyed {key} on screen")).rect
+    }
+
+    #[test]
+    fn composer_centers_single_line_text_with_send_button() {
+        for scale in [1.0, 1.5] {
+            for draft in ["", "hello"] {
+                let mut app = harness::connected();
+                app.files.limit = Some(1_000_000);
+                app.input = rune::TextEdit::new(draft.to_owned());
+                app.input.focused = true;
+                let mut rt = crate::shell::app(app).headless_runtime(harness::LARGE, rune::Env::new(true, scale));
+                rt.frame(0.0);
+                harness::settle(&mut rt);
+                // The line the draft, or the hint while it's empty, is written on.
+                let elements = rt.elements();
+                let line = elements.iter().find(|e| e.path.contains(COMPOSER) && e.role == "textbox" && e.focused);
+                let [_, y, _, h] = line.expect("the composer's text line").rect;
+                let [_, send_y, _, send_h] = rect(&rt, SEND_BUTTON);
+                let offset = (y + h / 2.0) - (send_y + send_h / 2.0);
+                assert!(offset.abs() <= 1.0, "{draft:?} at {scale}x: vertical offset {offset}");
+            }
+        }
+    }
+
+    #[test]
+    fn composer_grows_to_fit_wrapped_and_fenced_drafts() {
+        for size in [harness::SMALL, harness::LARGE] {
+            let mut rt = harness::runtime(harness::connected(), size);
+            let mut height = |draft: &str| {
+                let draft = draft.to_owned();
+                rt.update(move |app: &mut App, _tx: &mut Tx| app.input = rune::TextEdit::new(draft));
+                harness::settle(&mut rt);
+                rect(&rt, COMPOSER)[3]
+            };
+            let empty = height("");
+            let medium = height("```python\nfor i in range(10):\n    print(i)\n    print(i + 1)\n");
+            let wrapped = height(&"a longer line of text ".repeat(16));
+            let tall = height(&format!("```python\n{}", "    print(i)\n".repeat(60)));
+            let taller = height(&format!("```python\n{}", "    print(i)\n".repeat(100)));
+            assert!(medium > empty + 20.0 && wrapped > empty + 10.0, "{size:?}: {empty} {medium} {wrapped}");
+            assert!(
+                tall > medium && tall <= 242.0 && (tall - taller).abs() < 1.0,
+                "{size:?}: {medium} {tall} {taller}"
+            );
+            assert!((height("") - empty).abs() < 1.0);
+        }
+    }
+
+    #[test]
+    fn a_closing_tab_shrinks_away_unless_motion_is_reduced() {
+        for reduced in [false, true] {
+            let mut rt = harness::runtime(harness::connected(), harness::LARGE);
+            rt.set_system_reduced_motion(reduced);
+            harness::settle(&mut rt);
+            harness::click(&mut rt, "tab-2");
+            harness::settle(&mut rt);
+            harness::click(&mut rt, "tab-2-close");
+            assert_eq!(rt.state.tabs.len(), 2, "the private chat closed");
+            let leaving = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("tab-2") && e.exiting);
+            let scale = leaving.expect("the tab leaves, not vanishes").scale;
+            assert_eq!(scale < 0.999, !reduced, "reduced motion {reduced}: scale {scale}");
+        }
+    }
+
+    #[test]
+    fn typing_reaches_the_message_box_and_the_editor_without_a_click() {
+        use rune::{Key, Mods};
+        let mut app = harness::connected();
+        // As joining a server asks.
+        app.focus_input = true;
+        let mut rt = harness::runtime(app, harness::LARGE);
+        harness::settle(&mut rt);
+        harness::type_text(&mut rt, "hi");
+        assert_eq!(rt.state.input.text, "hi", "the message box has the keys on joining");
+        harness::click(&mut rt, "tab-0");
+        harness::type_text(&mut rt, " all");
+        assert_eq!(rt.state.input.text, "hi all", "and after choosing a tab");
+        harness::press(&mut rt, Key::Enter, Mods::NONE);
+        assert_eq!(rt.state.input.text, "", "sent");
+        harness::type_text(&mut rt, "again");
+        assert_eq!(rt.state.input.text, "again", "and after sending");
+
+        harness::click(&mut rt, "tab-1");
+        harness::press(&mut rt, Key::Backspace, Mods::CMD);
+        harness::settle(&mut rt);
+        harness::press(&mut rt, Key::Up, Mods::NONE);
+        harness::settle(&mut rt);
+        harness::type_text(&mut rt, "!");
+        let text = rt.state.editing.as_ref().map(|e| e.text.text.as_str());
+        assert_eq!(text, Some("two minutes, grabbing a drink!"), "the editor has the keys once it opens");
     }
 }

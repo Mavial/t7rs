@@ -14,12 +14,24 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - name: Install Linux build dependencies
+      # ALSA for audio at build time. Rune loads xkbcommon and Wayland when
+      # it runs, so the keyboard tests need those libraries but no headers.
+      - name: Install Linux dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev
+          sudo apt-get install -y pkg-config libasound2-dev libxkbcommon0 libxkbcommon-x11-0 libwayland-client0
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - uses: taiki-e/install-action@nextest
       - run: cargo nextest run --workspace --locked
       - run: cargo test --workspace --doc --locked
+
+  # The background shortcuts and screen capture only compile on Windows.
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo clippy -p t7-client --all-targets --locked -- -D warnings

@@ -1,31 +1,45 @@
+//! Files: attaching and uploading them, the transfers under way, the
+//! channel's files above its chat, every file in the All files library,
+//! file posts in the chat, and one file's details.
+//!
+//! Images load when their place comes on screen (`on_visible`), one file
+//! preview and two linked images at a time; what left the screen waits.
+
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use egui::{Align, ColorImage, Frame, Layout, Margin, RichText, TextureHandle, vec2};
+use rune::{
+    Color, El, FileDialogFilesResult, FileDialogOptions, FileDialogResult, Pixels, ScrollSpec, SurfaceFit, Transition,
+    Tx, col, el, row, text,
+};
+use rune_kit::{IconButtonVariant, Link, Progress, Select, SelectOption, Spinner, TextArea, TextInput};
 use t7_proto::files::{self, ChannelFile, Command, Cursor, Event, FileId, GB, MAX_LIMIT, valid_name};
 use t7_proto::model::ServerView;
 use t7_proto::{C2S, ChannelId};
 use ureq::http::Uri;
 
 use super::App;
-use super::chat::{Line, LineKind};
-use super::key_bindings::{EDITOR, EDITOR_NAME, modal_closed};
+use super::chat::{Line, LineKind, TabKind};
 use super::posts::{Editing, Owned, PostAction, Rights};
-use super::widgets::{dialog_footer, dialog_header, field_label, text_input};
+use super::root::{DialogKind, Ui};
+use super::shortcuts::{EDITOR, EDITOR_NAME};
+use super::widgets::{self, key};
 use crate::bindings::Action;
 use crate::file_transfer::{self, Cancel, Download, Operation, Outcome, Source, Task, Update};
-use crate::icons::{self, Icon};
-use crate::image_preview::ImageSize;
+use crate::icons::Icon;
+use crate::image_preview::{self, ImageSize};
 use crate::net::Net;
-use crate::theme::{self, Btn};
-use crate::{file_dialog, image_preview};
+use crate::rgba::Image;
+use crate::theme::{self, DIALOG_RADIUS, RADIUS, kit, space};
 
 const MAX_STAGED: usize = 4;
 const MAX_TEXTURES: usize = 16;
 const MAX_PREVIEW_ENTRIES: usize = 2048;
+/// Image places on screen that still want their picture; more are forgotten oldest first.
+const MAX_WANTED: usize = 64;
 const SEARCH_DELAY: Duration = Duration::from_millis(240);
 const MAX_REMOTE_REQUESTS: usize = 2;
 static REMOTE_REQUESTS: AtomicUsize = AtomicUsize::new(0);
@@ -50,18 +64,36 @@ pub(super) struct Files {
     downloading: Option<Active>,
     playing: Option<tempfile::TempPath>,
     previewing: Option<(u64, PreviewKey, Cancel)>,
-    detail: Option<ChannelFile>,
+    pub(super) detail: Option<ChannelFile>,
     jump: Option<ChannelFile>,
     scroll_to: Option<FileId>,
     dialog: bool,
     workers: Workers,
     previews: HashMap<PreviewKey, (u64, Preview)>,
     preview_touch: u64,
+    /// Images whose place is on screen, oldest first: the next to load.
+    wanted: Vec<Want>,
+}
+
+/// An image a place on screen shows once it loads.
+#[derive(Clone)]
+enum Want {
+    File(ChannelFile, ImageSize),
+    Link(Uri),
+}
+
+impl Want {
+    fn key(&self) -> PreviewKey {
+        match self {
+            Self::File(file, size) => PreviewKey::File(file.channel, file.attachment.key.id, *size),
+            Self::Link(url) => PreviewKey::Link(url.clone()),
+        }
+    }
 }
 
 #[derive(Default)]
 struct Library {
-    query: String,
+    query: rune::TextEdit,
     scope: Option<ChannelId>,
     rows: Vec<ChannelFile>,
     next: Option<Cursor>,
@@ -73,7 +105,7 @@ struct Library {
 impl Library {
     fn posted(&mut self, file: &ChannelFile, channel_name: &str) {
         if self.scope.is_some_and(|id| id != file.channel)
-            || !file.attachment.matches_query(channel_name, &self.query.trim().to_lowercase())
+            || !file.attachment.matches_query(channel_name, &self.query.text.trim().to_lowercase())
         {
             return;
         }
@@ -92,7 +124,7 @@ struct Staged {
     name: String,
     size: u64,
     source: DraftSource,
-    thumbnail: Option<TextureHandle>,
+    thumbnail: Option<Pixels>,
 }
 
 enum DraftSource {
@@ -119,7 +151,7 @@ enum PreviewKey {
 
 enum Preview {
     Loading,
-    Ready(TextureHandle),
+    Ready(Pixels),
     Failed,
     NotImage,
     Evicted,
@@ -138,24 +170,14 @@ impl Default for Workers {
 }
 
 enum WorkerResult {
-    Pick(ChannelId, Result<Vec<Result<Staged, String>>, String>),
     Paste(u64, Result<Vec<u8>, String>),
-    Save(ChannelFile, Result<Option<PathBuf>, String>),
-    Image(PreviewKey, Result<Option<ColorImage>, String>),
+    Image(PreviewKey, Result<Option<Image>, String>),
 }
 
 impl Files {
     fn next_id(&mut self) -> u64 {
         self.serial += 1;
         self.serial
-    }
-
-    #[cfg(test)]
-    pub(super) fn seed_thumbnail(&mut self, file: &ChannelFile, texture: TextureHandle) {
-        self.track_image(
-            PreviewKey::File(file.channel, file.attachment.key.id, ImageSize::Thumbnail),
-            Preview::Ready(texture),
-        );
     }
 
     /// The file whose details are open.
@@ -169,13 +191,23 @@ impl Files {
     }
 
     #[cfg(test)]
-    pub(super) fn open_detail(&mut self, file: ChannelFile) {
-        self.detail = Some(file);
+    pub(super) fn seed_thumbnail(&mut self, file: &ChannelFile, picture: Pixels) {
+        self.track_image(
+            PreviewKey::File(file.channel, file.attachment.key.id, ImageSize::Thumbnail),
+            Preview::Ready(picture),
+        );
     }
 
     #[cfg(test)]
-    pub(super) fn linked_preview_ready(&self, url: &Uri) -> bool {
-        matches!(self.previews.get(&PreviewKey::Link(url.clone())), Some((_, Preview::Ready(_))))
+    pub(super) fn seed_recent(&mut self, files: &[ChannelFile]) {
+        for file in files {
+            self.remember_recent(file);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn open_detail(&mut self, file: ChannelFile) {
+        self.detail = Some(file);
     }
 
     pub fn can_post(&self) -> bool {
@@ -225,7 +257,7 @@ impl Files {
         list.pending = Some((request, append));
         list.search_at = None;
         list.error = None;
-        net.send(C2S::Files(Command::List { request, channel: list.scope, before, query: list.query.clone() }));
+        net.send(C2S::Files(Command::List { request, channel: list.scope, before, query: list.query.text.clone() }));
     }
 
     pub fn open_library(&mut self, net: &Net) {
@@ -335,6 +367,7 @@ impl Files {
             Event::Deleted { id, .. } => {
                 self.recent.retain(|f| f.attachment.key.id != id);
                 self.library.rows.retain(|f| f.attachment.key.id != id);
+                self.wanted.retain(|want| !matches!(want, Want::File(f, _) if f.attachment.key.id == id));
                 for kept in [&mut self.detail, &mut self.jump] {
                     if kept.as_ref().is_some_and(|f| f.attachment.key.id == id) {
                         *kept = None;
@@ -364,27 +397,37 @@ impl Files {
         }
     }
 
-    fn worker(&self, ctx: &egui::Context, run: impl FnOnce() -> WorkerResult + Send + 'static) {
+    fn worker(&self, wake: &crate::Wake, run: impl FnOnce() -> WorkerResult + Send + 'static) {
         let tx = self.workers.tx.clone();
-        let ctx = ctx.clone();
+        let wake = wake.clone();
         std::thread::spawn(move || {
             let _ = tx.send(run());
-            ctx.request_repaint();
+            wake();
         });
     }
 
-    pub fn pick(&mut self, ctx: &egui::Context) {
+    /// Asks the system's file dialog for files to attach.
+    pub fn pick(&mut self, tx: &mut Tx) {
         let Some(channel) = self.channel.filter(|_| self.can_post() && !self.dialog) else { return };
         self.dialog = true;
-        self.worker(ctx, move || {
-            WorkerResult::Pick(
-                channel,
-                file_dialog::pick(MAX_STAGED).map(|paths| paths.into_iter().map(stage_file).collect()),
-            )
+        let options = FileDialogOptions { title: "Attach files".into(), ..FileDialogOptions::default() };
+        tx.open_files(options, move |app: &mut App, picked: FileDialogFilesResult, _| {
+            app.files.picked(channel, picked);
         });
     }
 
-    pub fn paste(&mut self, ctx: &egui::Context, image: Arc<ColorImage>) {
+    fn picked(&mut self, channel: ChannelId, picked: FileDialogFilesResult) {
+        self.dialog = false;
+        if self.channel != Some(channel) || !self.can_post() {
+            return;
+        }
+        match picked {
+            Ok(paths) => paths.into_iter().flatten().take(MAX_STAGED + 1).for_each(|path| self.stage(stage_file(path))),
+            Err(error) => self.error(error.to_string()),
+        }
+    }
+
+    pub fn paste(&mut self, wake: &crate::Wake, image: Image) {
         if self.channel.is_none() || !self.can_post() {
             return;
         }
@@ -401,17 +444,150 @@ impl Files {
             name: "Clipboard image.png".into(),
             size: 0,
             source: DraftSource::Preparing(id),
-            thumbnail: Some(ctx.load_texture("Clipboard thumbnail", thumb, egui::TextureOptions::LINEAR)),
+            thumbnail: Some(thumb.to_pixels()),
         });
-        self.worker(ctx, move || WorkerResult::Paste(id, image_preview::clipboard_png(&image)));
+        self.worker(wake, move || WorkerResult::Paste(id, image_preview::clipboard_png(&image)));
     }
 
-    fn saving(&mut self, ctx: &egui::Context, file: ChannelFile) {
+    /// Asks the system's save dialog where `file` goes, then downloads it there.
+    fn save(&mut self, tx: &mut Tx, file: ChannelFile) {
+        if self.dialog || self.downloading.is_some() {
+            return;
+        }
         self.dialog = true;
-        self.worker(ctx, move || {
-            let path = file_dialog::save(&file.attachment.name);
-            WorkerResult::Save(file, path)
+        let options = FileDialogOptions {
+            title: "Save file".into(),
+            file_name: Some(file.attachment.name.clone()),
+            ..FileDialogOptions::default()
+        };
+        tx.save_file(options, move |app: &mut App, path: FileDialogResult, _| {
+            app.files.save_to(file, path, &app.net);
         });
+    }
+
+    fn save_to(&mut self, file: ChannelFile, path: FileDialogResult, net: &Net) {
+        self.dialog = false;
+        match path {
+            Ok(Some(path)) if self.reads(file.channel) && self.downloading.is_none() => {
+                let ChannelFile { channel, attachment: a } = file;
+                let op = Operation::Download { file: a.key.id, size: a.size, target: Download::Save(path) };
+                self.downloading = Some(self.start(net, channel, a.name, a.size, op));
+            }
+            Ok(Some(_)) => self.error("This file is unavailable".into()),
+            Ok(None) => {}
+            Err(error) => self.error(error.to_string()),
+        }
+    }
+
+    /// Plays a video in the system's player, once it has downloaded.
+    fn play(&mut self, file: &ChannelFile, net: &Net) {
+        let a = &file.attachment;
+        let Some(suffix) = video_suffix(&a.name).filter(|_| self.downloading.is_none() && !self.dialog) else {
+            return;
+        };
+        let op = Operation::Download { file: a.key.id, size: a.size, target: Download::Video(suffix) };
+        self.downloading = Some(self.start(net, file.channel, a.name.clone(), a.size, op));
+    }
+
+    /// Stops an upload (and the ones queued after it) or a download.
+    fn cancel(&mut self, upload: bool) {
+        let slot = if upload { &mut self.uploading } else { &mut self.downloading };
+        if let Some(active) = slot.as_mut().filter(|a| !a.finalizing && !a.stopping) {
+            active.stopping = active.cancel.request();
+            if upload && active.stopping {
+                self.queued.clear();
+            }
+        }
+    }
+
+    fn unstage(&mut self, index: usize) {
+        if index < self.staged.len() {
+            self.staged.remove(index);
+        }
+    }
+
+    fn search_changed(&mut self) {
+        let list = &mut self.library;
+        list.rows.clear();
+        list.pending = None;
+        list.next = None;
+        list.search_at = Some(Instant::now() + SEARCH_DELAY);
+    }
+
+    fn scope_library(&mut self, scope: Option<ChannelId>, net: &Net) {
+        if self.library.scope != scope {
+            self.library.scope = scope;
+            self.library.rows.clear();
+            self.library.next = None;
+            self.request_library(net, false);
+        }
+    }
+
+    fn preview(&self, key: &PreviewKey) -> Option<&Preview> {
+        self.previews.get(key).map(|(_, state)| state)
+    }
+
+    fn file_preview(&self, file: &ChannelFile, size: ImageSize) -> Option<&Preview> {
+        self.preview(&PreviewKey::File(file.channel, file.attachment.key.id, size))
+    }
+
+    /// An image's place came on screen, or left it. What is on screen loads
+    /// on the next pump; what left waits, and an evicted picture is let go.
+    fn seen(&mut self, want: Want, visible: bool) {
+        let key = want.key();
+        self.see_image(&key, visible);
+        self.wanted.retain(|w| w.key() != key);
+        if visible {
+            if self.wanted.len() >= MAX_WANTED {
+                self.wanted.remove(0);
+            }
+            self.wanted.push(want);
+        }
+    }
+
+    /// Starts loading what the screen wants and nobody loads yet: one file
+    /// preview through the server, and linked images up to the shared limit.
+    fn load_wanted(&mut self, net: &Net, wake: &crate::Wake) {
+        let fresh = |previews: &HashMap<PreviewKey, _>, want: &Want| !previews.contains_key(&want.key());
+        let file = self.previewing.is_none().then(|| {
+            self.wanted.iter().find_map(|want| match want {
+                Want::File(file, size) if self.reads(file.channel) && fresh(&self.previews, want) => {
+                    preview_target(file, *size)
+                        .map(|target| (want.key(), file.attachment.key.id, file.attachment.size, target))
+                }
+                _ => None,
+            })
+        });
+        if let Some((key, file, size, target)) = file.flatten() {
+            let id = self.next_id();
+            let (cancel, token) = file_transfer::cancellation();
+            self.previewing = Some((id, key.clone(), cancel));
+            self.track_image(key, Preview::Loading);
+            net.transfer(Task { id, operation: Operation::Download { file, size, target }, cancel: token });
+        }
+        let links: Vec<Uri> = self
+            .wanted
+            .iter()
+            .filter_map(|want| match want {
+                Want::Link(url) if fresh(&self.previews, want) => Some(url.clone()),
+                _ => None,
+            })
+            .collect();
+        for url in links {
+            let slot = REMOTE_REQUESTS.try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < MAX_REMOTE_REQUESTS).then_some(count + 1)
+            });
+            if slot.is_err() {
+                break;
+            }
+            let key = PreviewKey::Link(url.clone());
+            self.track_image(key.clone(), Preview::Loading);
+            self.worker(wake, move || {
+                let result = image_preview::fetch(&url);
+                REMOTE_REQUESTS.fetch_sub(1, Ordering::AcqRel);
+                WorkerResult::Image(key, result)
+            });
+        }
     }
 
     fn stage(&mut self, file: Result<Staged, String>) {
@@ -464,7 +640,7 @@ impl Files {
         Active { id, name, channel, total, cancel, bytes: 0, finalizing: false, stopping: false }
     }
 
-    pub fn transfer_update(&mut self, id: u64, update: Update, ctx: &egui::Context, net: &Net) {
+    pub fn transfer_update(&mut self, id: u64, update: Update, net: &Net) {
         if self.previewing.as_ref().is_some_and(|(wanted, ..)| *wanted == id) {
             if let Update::Finished(result) = update {
                 let (_, key, _) = self.previewing.take().expect("checked");
@@ -474,13 +650,16 @@ impl Files {
                         || self.detail.as_ref().is_some_and(|f| f.channel == channel && f.attachment.key.id == id))
                 {
                     self.finish_image(
-                        ctx,
                         key,
                         result.and_then(|outcome| match outcome {
                             Outcome::Preview(image) => Ok(image),
                             _ => Err(String::new()),
                         }),
                     );
+                } else {
+                    // Nobody shows it any more: don't ask for it again.
+                    self.previews.remove(&key);
+                    self.wanted.retain(|want| want.key() != key);
                 }
             }
             return;
@@ -525,18 +704,13 @@ impl Files {
         }
     }
 
-    fn poll_workers(&mut self, ctx: &egui::Context, net: &Net) {
+    /// Applies what the worker threads finished: true when anything did, and when to look
+    /// again for a pending library search.
+    fn poll_workers(&mut self, net: &Net) -> (bool, Option<Duration>) {
+        let mut changed = false;
         while let Ok(result) = self.workers.rx.try_recv() {
+            changed = true;
             match result {
-                WorkerResult::Pick(channel, result) => {
-                    self.dialog = false;
-                    if self.channel == Some(channel) && self.can_post() {
-                        match result {
-                            Ok(files) => files.into_iter().for_each(|file| self.stage(file)),
-                            Err(error) => self.error(error),
-                        }
-                    }
-                }
                 WorkerResult::Paste(id, result) => {
                     let Some(index) = self
                         .staged
@@ -561,33 +735,23 @@ impl Files {
                         }
                     }
                 }
-                WorkerResult::Save(file, result) => {
-                    self.dialog = false;
-                    match result {
-                        Ok(Some(path)) if self.reads(file.channel) && self.downloading.is_none() => {
-                            let ChannelFile { channel, attachment: a } = file;
-                            let op = Operation::Download { file: a.key.id, size: a.size, target: Download::Save(path) };
-                            self.downloading = Some(self.start(net, channel, a.name, a.size, op));
-                        }
-                        Ok(Some(_)) => self.error("This file is unavailable".into()),
-                        Ok(None) => {}
-                        Err(error) => self.error(error),
-                    }
-                }
                 WorkerResult::Image(key, Ok(None)) => self.track_image(key, Preview::NotImage),
-                WorkerResult::Image(key, Ok(Some(image))) => self.finish_image(ctx, key, Ok(image)),
+                WorkerResult::Image(key, Ok(Some(image))) => self.finish_image(key, Ok(image)),
                 WorkerResult::Image(key, Err(_)) => self.track_image(key, Preview::Failed),
             }
         }
+        let mut next = None;
         if self.library_open
             && let Some(at) = self.library.search_at
         {
             if let Some(delay) = at.checked_duration_since(Instant::now()) {
-                ctx.request_repaint_after(delay);
+                next = Some(delay);
             } else {
                 self.request_library(net, false);
+                changed = true;
             }
         }
+        (changed, next)
     }
 
     fn track_image(&mut self, key: PreviewKey, state: Preview) {
@@ -617,9 +781,9 @@ impl Files {
         self.previews.insert(key, (self.preview_touch, state));
     }
 
-    fn finish_image(&mut self, ctx: &egui::Context, key: PreviewKey, result: Result<ColorImage, String>) {
+    fn finish_image(&mut self, key: PreviewKey, result: Result<Image, String>) {
         let state = match result {
-            Ok(image) => Preview::Ready(ctx.load_texture("file-preview", image, egui::TextureOptions::LINEAR)),
+            Ok(image) => Preview::Ready(image.to_pixels()),
             Err(_) => Preview::Failed,
         };
         self.track_image(key, state);
@@ -636,328 +800,6 @@ impl Files {
             *age = self.preview_touch;
         }
         Some(image)
-    }
-
-    fn preview_file(&mut self, ui: &egui::Ui, net: &Net, file: &ChannelFile, size: ImageSize) -> Option<&Preview> {
-        if file.attachment.size > image_preview::MAX_ENCODED {
-            return None;
-        }
-        let target = if image_preview::is_image_name(&file.attachment.name) {
-            Download::Preview(size)
-        } else {
-            #[cfg(windows)]
-            {
-                if size == ImageSize::Expanded {
-                    return None;
-                }
-                Download::VideoPoster(video_suffix(&file.attachment.name)?)
-            }
-            #[cfg(not(windows))]
-            return None;
-        };
-        let key = PreviewKey::File(file.channel, file.attachment.key.id, size);
-        let may_load = self.previewing.is_none() && self.reads(file.channel);
-        let visible = ui.is_rect_visible(egui::Rect::from_min_size(ui.next_widget_position(), vec2(1.0, 200.0)));
-        if self.see_image(&key, visible).is_none() && may_load && visible {
-            let id = self.next_id();
-            let (cancel, token) = file_transfer::cancellation();
-            self.previewing = Some((id, key.clone(), cancel));
-            self.track_image(key.clone(), Preview::Loading);
-            let operation = Operation::Download { file: file.attachment.key.id, size: file.attachment.size, target };
-            net.transfer(Task { id, operation, cancel: token });
-        }
-        self.previews.get(&key).map(|(_, state)| state)
-    }
-
-    pub fn linked_image(&mut self, ui: &mut egui::Ui, url: &Uri) {
-        let key = PreviewKey::Link(url.clone());
-        let link = ui.hyperlink_to(url.host().unwrap_or("Open original"), url.to_string());
-        if let Some(state) = self.see_image(&key, ui.is_rect_visible(link.rect)) {
-            show_preview(ui, state);
-        } else if ui.is_rect_visible(link.rect)
-            && REMOTE_REQUESTS
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                    (count < MAX_REMOTE_REQUESTS).then_some(count + 1)
-                })
-                .is_ok()
-        {
-            self.track_image(key.clone(), Preview::Loading);
-            let url = url.clone();
-            self.worker(ui.ctx(), move || {
-                let result = image_preview::fetch(&url);
-                REMOTE_REQUESTS.fetch_sub(1, Ordering::AcqRel);
-                WorkerResult::Image(key, result)
-            });
-            show_preview(ui, &Preview::Loading);
-        }
-    }
-
-    pub fn staged_tiles(&mut self, ui: &mut egui::Ui) {
-        let mut remove = None;
-        if self.staged.iter().any(|f| f.thumbnail.is_some()) {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                for (i, file) in self.staged.iter().enumerate() {
-                    if let Some(texture) = &file.thumbnail {
-                        let detail = match file.source {
-                            DraftSource::Preparing(_) => "Preparing image…".into(),
-                            DraftSource::Ready(_) => size_label(file.size),
-                        };
-                        if image_tile(ui, texture, &file.name, &detail) {
-                            remove = Some(i);
-                        }
-                    }
-                }
-            });
-        }
-        for (i, file) in self.staged.iter().enumerate() {
-            if file.thumbnail.is_none() && staged_file_row(ui, &file.name, &size_label(file.size)) {
-                remove = Some(i);
-            }
-        }
-        if let Some(i) = remove {
-            self.staged.remove(i);
-        }
-    }
-
-    pub fn transfer_rows(&mut self, ui: &mut egui::Ui) {
-        if self.uploading.is_none() && self.downloading.is_none() && self.notice.is_none() {
-            return;
-        }
-        egui::Panel::top("file-transfers")
-            .frame(Frame::new().fill(theme::SURFACE).inner_margin(Margin::symmetric(16, 5)))
-            .show(ui, |ui| {
-                if let Some(transfer) = &mut self.uploading
-                    && transfer_row(ui, "Uploading", transfer)
-                {
-                    self.queued.clear();
-                }
-                if let Some(transfer) = &mut self.downloading {
-                    transfer_row(ui, "Downloading", transfer);
-                }
-                if let Some((message, ok)) = &self.notice {
-                    let mut dismiss = false;
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::Label::new(RichText::new(message).small().color(if *ok {
-                                theme::TEXT_DIM
-                            } else {
-                                theme::RED
-                            }))
-                            .truncate(),
-                        )
-                        .on_hover_text(message);
-                        dismiss = ui.add(Btn::ghost("Dismiss").small()).clicked();
-                    });
-                    if dismiss {
-                        self.notice = None;
-                    }
-                }
-            });
-    }
-
-    pub fn drawer(&mut self, ui: &mut egui::Ui, view: &ServerView, net: &Net) -> Option<ChannelId> {
-        let mut unlock = None;
-        let width = (ui.available_width() * 0.34).clamp(174.0, 246.0);
-        let frame = Frame::new().fill(theme::SURFACE).inner_margin(Margin::symmetric(12, 12));
-        egui::Panel::right("channel-files").exact_size(width).frame(frame).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Channel files").size(15.0).strong());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(Btn::ghost("×").small()).on_hover_text("Close files").clicked() {
-                        self.drawer_open = false;
-                    }
-                });
-            });
-            if let Some(channel) = self.channel.and_then(|id| view.channels.get(&id)) {
-                ui.add(egui::Label::new(RichText::new(&channel.name).small().color(theme::TEXT_DIM)).truncate());
-            }
-            if let Some(ch) = self.channel.and_then(|id| view.channels.get(&id))
-                && ch.has_password
-                && !self.reads(ch.id)
-                && view.may_in(ch.id, t7_proto::perms::Perm::Join)
-                && ui.add(Btn::secondary("Unlock files").small()).clicked()
-            {
-                unlock = Some(ch.id);
-            }
-            if ui.add(Btn::ghost("View all files").small()).clicked() {
-                self.open_library(net);
-            }
-            ui.add_space(8.0);
-            if self.recent.is_empty() {
-                let hint = if self.recent_request.is_some() {
-                    "Loading files…"
-                } else if self.channel.is_some_and(|id| self.reads(id)) {
-                    "No files shared here yet"
-                } else {
-                    "Files are unavailable in this channel"
-                };
-                ui.label(RichText::new(hint).color(theme::TEXT_DIM));
-            }
-            egui::ScrollArea::vertical().id_salt("recent-files").show(ui, |ui| {
-                for file in &self.recent {
-                    if self.file_row(ui, file, false) {
-                        self.detail = Some(file.clone());
-                    }
-                }
-            });
-        });
-        unlock
-    }
-
-    pub fn library(&mut self, ui: &mut egui::Ui, view: &ServerView, net: &Net) {
-        Frame::new().inner_margin(Margin::symmetric(20, 12)).show(ui, |ui| {
-            let scope_before = self.library.scope;
-            let mut channels: Vec<_> = self.readable.iter().filter_map(|id| view.channels.get(id)).collect();
-            channels.sort_by(|a, b| a.name.cmp(&b.name));
-            ui.horizontal(|ui| {
-                let search = text_input(&mut self.library.query).hint_text("Search files").char_limit(60);
-                if ui.add(search.desired_width((ui.available_width() * 0.61).max(100.0))).changed() {
-                    self.library.rows.clear();
-                    self.library.pending = None;
-                    self.library.next = None;
-                    self.library.search_at = Some(Instant::now() + SEARCH_DELAY);
-                    ui.ctx().request_repaint_after(SEARCH_DELAY);
-                }
-                let scope =
-                    self.library.scope.and_then(|id| view.channels.get(&id)).map_or("All channels", |c| &c.name);
-                egui::ComboBox::from_id_salt("file-channel-scope").selected_text(scope).truncate().show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.library.scope, None, "All channels");
-                    for channel in &channels {
-                        ui.selectable_value(&mut self.library.scope, Some(channel.id), &channel.name);
-                    }
-                });
-            });
-            if self.library.scope != scope_before {
-                self.library.rows.clear();
-                self.library.next = None;
-                self.request_library(net, false);
-            }
-            ui.add_space(10.0);
-            if let Some(error) = &self.library.error {
-                ui.label(RichText::new(error).color(theme::RED));
-                if ui.add(Btn::ghost("Retry").small()).clicked() {
-                    self.request_library(net, false);
-                }
-            } else if self.library.rows.is_empty() {
-                let text = if self.library.pending.is_some() || self.library.search_at.is_some() {
-                    "Loading files…"
-                } else {
-                    "No files match this view"
-                };
-                ui.label(RichText::new(text).color(theme::TEXT_DIM));
-            }
-            let mut more = false;
-            egui::ScrollArea::vertical().id_salt("all-files").show(ui, |ui| {
-                let mut grouped = HashMap::<ChannelId, Vec<&ChannelFile>>::new();
-                for file in &self.library.rows {
-                    grouped.entry(file.channel).or_default().push(file);
-                }
-                for channel in channels {
-                    if let Some(files) = grouped.get(&channel.id) {
-                        ui.add_space(9.0);
-                        ui.label(RichText::new(&channel.name).size(14.0).strong());
-                        for file in files {
-                            if self.file_row(ui, file, true) {
-                                self.detail = Some((*file).clone());
-                            }
-                        }
-                    }
-                }
-                if self.library.next.is_some() {
-                    more =
-                        ui.add_enabled(self.library.pending.is_none(), Btn::secondary("Load more").small()).clicked();
-                }
-            });
-            if more {
-                self.request_library(net, true);
-            }
-        });
-    }
-
-    fn file_row(&self, ui: &mut egui::Ui, file: &ChannelFile, library: bool) -> bool {
-        let a = &file.attachment;
-        ui.separator();
-        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), egui::Sense::click());
-        if ui.is_rect_visible(rect) {
-            let p = ui.painter();
-            if response.hovered() {
-                p.rect_filled(rect, 5, theme::SURFACE_HOVER);
-            }
-            let center = rect.left_center() + vec2(15.0, 0.0);
-            let texture = self.previews.get(&PreviewKey::File(file.channel, a.key.id, ImageSize::Thumbnail));
-            if let Some((_, Preview::Ready(texture))) = texture {
-                let wh = texture.size_vec2();
-                let display = egui::Rect::from_center_size(center, wh * (26.0 / wh.max_elem()));
-                p.image(
-                    texture.id(),
-                    display,
-                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                    egui::Color32::WHITE,
-                );
-            } else {
-                icons::paint(p, egui::Rect::from_center_size(center, vec2(18.0, 18.0)), Icon::File, theme::ACCENT_TEXT);
-            }
-            let mut meta = format!("{} · {}", size_label(a.size), a.nickname);
-            if library {
-                meta.push_str(" · ");
-                meta.push_str(&posted_date(file));
-            }
-            let width = (rect.width() - 48.0).max(0.0);
-            let name = super::widgets::truncated(ui, &a.name, egui::FontId::proportional(13.0), theme::TEXT, width);
-            let info = super::widgets::truncated(ui, &meta, egui::FontId::proportional(11.5), theme::TEXT_DIM, width);
-            p.galley(rect.left_top() + vec2(32.0, 2.0), name, theme::TEXT);
-            p.galley(rect.left_top() + vec2(32.0, 19.0), info, theme::TEXT_DIM);
-            icons::paint(
-                p,
-                egui::Rect::from_center_size(rect.right_center() - vec2(7.0, 0.0), vec2(12.0, 12.0)),
-                Icon::ChevronRight,
-                theme::TEXT_FAINT,
-            );
-        }
-        response.on_hover_text(&a.name).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
-    }
-
-    pub fn chat_attachment(&mut self, ui: &mut egui::Ui, net: &Net, file: &ChannelFile) {
-        let a = &file.attachment;
-        let response = ui.vertical(|ui| {
-            let available = self.downloading.is_none() && !self.dialog;
-            let preview = self.preview_file(ui, net, file, ImageSize::Thumbnail);
-            if let Some(suffix) = video_suffix(&a.name) {
-                let poster = match preview {
-                    Some(Preview::Ready(texture)) => Some(texture),
-                    _ => None,
-                };
-                let (play, details) = video_tile(ui, &a.name, a.size, poster, available);
-                if play {
-                    let op = Operation::Download { file: a.key.id, size: a.size, target: Download::Video(suffix) };
-                    self.downloading = Some(self.start(net, file.channel, a.name.clone(), a.size, op));
-                }
-                if details {
-                    self.detail = Some(file.clone());
-                }
-            } else if let Some(Preview::Ready(texture)) = preview {
-                let image =
-                    preview_image(ui, texture, vec2(480.0, 300.0)).alt_text(&a.name).sense(egui::Sense::click());
-                if ui.add(image).on_hover_text(&a.name).on_hover_cursor(egui::CursorIcon::ZoomIn).clicked() {
-                    self.detail = Some(file.clone());
-                }
-            } else {
-                let detail = match preview {
-                    Some(Preview::Loading) => "Loading image…".to_owned(),
-                    Some(Preview::Failed) => format!("Preview unavailable · {}", size_label(a.size)),
-                    _ => size_label(a.size),
-                };
-                if document_tile(ui, &a.name, &detail) {
-                    self.detail = Some(file.clone());
-                }
-            }
-        });
-        if self.scroll_to == Some(a.key.id) {
-            response.response.scroll_to_me(Some(Align::Center));
-            self.scroll_to = None;
-        }
-        ui.add_space(4.0);
     }
 }
 
@@ -1022,181 +864,43 @@ impl App {
         }
     }
 
-    pub(super) fn poll_file_workers(&mut self, ctx: &egui::Context) {
-        self.files.poll_workers(ctx, &self.net);
+    /// True when a file worker finished something. Also starts loading the
+    /// images that came on screen.
+    pub(super) fn poll_file_workers(&mut self) -> bool {
+        let (changed, next) = self.files.poll_workers(&self.net);
+        if let Some(delay) = next {
+            self.wake_after(delay);
+        }
+        let loading = (self.files.previewing.is_some(), self.files.previews.len());
+        self.files.load_wanted(&self.net, &self.wake);
+        changed || loading != (self.files.previewing.is_some(), self.files.previews.len())
     }
 
-    pub(super) fn file_detail(&mut self, ctx: &egui::Context) {
-        let Some(file) = self.files.detail.clone() else { return };
-        let Some(view) = &self.view else { return };
-        if self.files.editing_detail(self.editing.as_ref()) {
-            return self.edit_file_detail(ctx);
-        }
-        let here = view.my_channel() == Some(file.channel);
-        let channel = view.channels.get(&file.channel).map_or("Channel", |ch| ch.name.as_str());
-        let rights = Rights::of_file(view, &file);
-        let mut save = false;
-        let mut jump = false;
-        let mut close = false;
-        let mut change = None;
-        let modal = theme::modal("file-detail").show(ctx, |ui| {
-            let width: f32 = if image_preview::is_image_name(&file.attachment.name) { 960.0 } else { 420.0 };
-            let width = width.min(ctx.content_rect().width() - 48.0).max(1.0);
-            ui.set_width(width);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                let tools = [
-                    (rights.edit, Icon::Pencil, "Edit"),
-                    (rights.delete, Icon::Trash, "Delete"),
-                    (true, Icon::Cross, "Close"),
-                ];
-                let tools_w = tools.iter().filter(|(shown, ..)| *shown).count() as f32 * 30.0;
-                let name = super::widgets::truncated(
-                    ui,
-                    &file.attachment.name,
-                    egui::FontId::proportional(17.0),
-                    theme::TEXT,
-                    width - tools_w - 12.0,
-                );
-                let (rect, _) = ui.allocate_exact_size(vec2(width - tools_w, 28.0), egui::Sense::hover());
-                let y = rect.center().y - name.size().y / 2.0;
-                ui.painter().galley(egui::pos2(rect.left(), y), name, theme::TEXT);
-                for (shown, icon, verb) in tools {
-                    if !shown {
-                        continue;
-                    }
-                    let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), egui::Sense::click());
-                    let lit = resp.hovered();
-                    if lit {
-                        ui.painter().rect_filled(rect, egui::CornerRadius::same(6), theme::SURFACE_HOVER);
-                    }
-                    let ink = match (lit, icon) {
-                        (true, Icon::Trash) => theme::RED,
-                        (true, _) => theme::TEXT,
-                        (false, _) => theme::TEXT_DIM,
-                    };
-                    let glyph = if icon == Icon::Cross { 12.0 } else { 16.0 };
-                    icons::paint(
-                        ui.painter(),
-                        egui::Rect::from_center_size(rect.center(), vec2(glyph, glyph)),
-                        icon,
-                        ink,
-                    );
-                    let label = if icon == Icon::Cross { verb.to_owned() } else { format!("{verb} file") };
-                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
-                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(label).clicked() {
-                        match icon {
-                            Icon::Pencil => change = Some(PostAction::Edit(Owned::File(file.clone()))),
-                            Icon::Trash => change = Some(PostAction::Delete(Owned::File(file.clone()))),
-                            _ => close = true,
-                        }
-                    }
-                }
-            });
-            ui.add_space(10.0);
-            if let Some(state) = self.files.preview_file(ui, &self.net, &file, ImageSize::Expanded) {
-                if let Preview::Ready(texture) = state {
-                    ui.add(preview_image(ui, texture, vec2(width, (ctx.content_rect().height() - 200.0).max(1.0))));
-                } else {
-                    show_preview(ui, state);
-                }
-                ui.add_space(10.0);
-            }
-            if !file.attachment.caption.is_empty() {
-                ui.label(RichText::new(&file.attachment.caption).size(13.5).color(theme::TEXT));
-                ui.add_space(6.0);
-            }
-            let meta = |text: String| RichText::new(text).size(12.5).color(theme::TEXT_DIM);
-            ui.label(meta(format!("{} · {}", size_label(file.attachment.size), channel)));
-            ui.label(meta(format!("Uploaded by {} · {}", file.attachment.nickname, posted_date(&file))));
-            dialog_footer(ui, |ui| {
-                save = ui
-                    .add_enabled(!self.files.dialog && self.files.downloading.is_none(), Btn::primary("Save file…"))
-                    .clicked();
-                jump = ui.add(Btn::secondary(if here { "Show in chat" } else { "Join and show in chat" })).clicked();
-            });
-        });
-        let changing = matches!(change, Some(PostAction::Delete(_)));
-        if let Some(change) = change {
-            self.act_on_post(change);
-        }
-        if save {
-            self.files.saving(ctx, file.clone());
-        }
-        if jump {
-            if here {
-                self.active_tab = 1;
-                self.files.library_open = false;
-                self.files.drawer_open = false;
-                self.files.scroll_to = Some(file.attachment.key.id);
-                self.insert_file_post(file.clone());
-            } else {
-                let channel = file.channel;
-                self.files.jump = Some(file.clone());
-                self.join_channel(channel);
-            }
-        }
-        if save || jump || close || changing || modal_closed(&modal, self.pressed.contains(&Action::DismissDialog)) {
-            self.close_file_detail();
-        }
-    }
-
-    /// The details of a file being edited: its name and message, in the
-    /// same dialog.
-    fn edit_file_detail(&mut self, ctx: &egui::Context) {
-        let Some(editing) = &mut self.editing else { return };
-        let mut save = self.pressed.remove(&Action::SaveEdit);
-        let mut cancel = false;
-        let modal = theme::modal("file-detail").show(ctx, |ui| {
-            ui.set_width(420.0_f32.min(ctx.content_rect().width() - 48.0).max(1.0));
-            dialog_header(ui, "Edit file", "Everyone who can see the channel's files sees the change.");
-            field_label(ui, "Name");
-            let name_id = egui::Id::unique(EDITOR_NAME);
-            let name = ui.add(text_input(&mut editing.name).id(name_id).char_limit(files::NAME_BYTES));
-            if std::mem::take(&mut editing.focus) {
-                name.request_focus();
-            }
-            if !valid_name(&editing.name) {
-                ui.add_space(4.0);
-                ui.label(RichText::new("That file name is not supported").size(12.0).color(theme::RED));
-            }
-            ui.add_space(10.0);
-            field_label(ui, "Message");
-            ui.add(
-                egui::TextEdit::multiline(&mut editing.text)
-                    .id(egui::Id::unique(EDITOR))
-                    .desired_rows(3)
-                    .desired_width(f32::INFINITY)
-                    .margin(Margin::symmetric(10, 8))
-                    .font(egui::FontId::proportional(14.0))
-                    .char_limit(t7_proto::MAX_TEXT_LEN)
-                    .hint_text(RichText::new("Optional").color(theme::TEXT_FAINT)),
-            );
-            let ready = editing.ready();
-            dialog_footer(ui, |ui| {
-                save |= ui.add_enabled(ready, Btn::primary("Save")).clicked();
-                cancel = ui.add(Btn::secondary("Cancel")).clicked();
-            });
-        });
-        // Dismissing leaves the edit, not the file.
-        let dismissed = modal_closed(&modal, self.pressed.remove(&Action::DismissDialog));
-        if save {
-            self.save_edit();
-        } else if cancel || dismissed {
-            self.editing = None;
-        }
-        if modal.backdrop_response.clicked() {
-            self.editing = None;
-            self.close_file_detail();
-        }
-    }
-
-    fn close_file_detail(&mut self) {
+    pub(super) fn close_file_detail(&mut self) {
         if let Some(file) = self.files.detail.take() {
             self.files.previews.remove(&PreviewKey::File(file.channel, file.attachment.key.id, ImageSize::Expanded));
+            self.files.wanted.retain(|want| !matches!(want, Want::File(_, ImageSize::Expanded)));
             if self.editing.as_ref().is_some_and(|editing| editing.target.is_file(file.attachment.key.id)) {
                 self.editing = None;
             }
+        }
+    }
+
+    /// Shows `file`'s post in the chat: in this channel's tab, or after
+    /// joining its channel.
+    fn show_in_chat(&mut self, file: ChannelFile) {
+        let here = self.view.as_ref().and_then(ServerView::my_channel) == Some(file.channel);
+        self.close_file_detail();
+        if here {
+            self.active_tab = 1;
+            self.files.library_open = false;
+            self.files.drawer_open = false;
+            self.files.scroll_to = Some(file.attachment.key.id);
+            self.insert_file_post(file);
+        } else {
+            let channel = file.channel;
+            self.files.jump = Some(file);
+            self.join_channel(channel);
         }
     }
 }
@@ -1215,123 +919,21 @@ fn stage_file(path: PathBuf) -> Result<Staged, String> {
     Ok(Staged { name, size: metadata.len(), source: DraftSource::Ready(Source::Disk(path)), thumbnail: None })
 }
 
-fn image_tile(ui: &mut egui::Ui, texture: &TextureHandle, name: &str, detail: &str) -> bool {
-    let (tile, response) = ui.allocate_exact_size(vec2(68.0, 68.0), egui::Sense::hover());
-    let size = texture.size_vec2();
-    let uv = egui::Rect::from_center_size(egui::pos2(0.5, 0.5), egui::Vec2::splat(size.min_elem()) / size);
-    ui.painter().rect_filled(tile, 6, theme::SURFACE_ACTIVE);
-    egui::Image::new(texture).uv(uv).corner_radius(6).paint_at(ui, tile);
-    response.on_hover_text(format!("{name}\n{detail}"));
-    let hit = egui::Rect::from_min_size(tile.right_top() - vec2(26.0, 0.0), vec2(26.0, 26.0));
-    let close = ui.interact(hit, ui.scope_id().with(("remove-image", texture.id())), egui::Sense::click());
-    let center = hit.center();
-    let color =
-        if close.hovered() || close.has_focus() { theme::SURFACE_ACTIVE } else { egui::Color32::from_black_alpha(195) };
-    ui.painter().circle_filled(center, 9.0, color);
-    icons::paint(
-        ui.painter(),
-        egui::Rect::from_center_size(center, vec2(15.0, 15.0)),
-        Icon::Cross,
-        egui::Color32::WHITE,
-    );
-    close.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Remove {name}")));
-    close.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Remove image").clicked()
-}
-
-fn staged_file_row(ui: &mut egui::Ui, name: &str, detail: &str) -> bool {
-    ui.horizontal(|ui| {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let remove = ui.add(Btn::ghost("Remove").small()).clicked();
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                ui.add(egui::Label::new(name).truncate()).on_hover_text(name);
-                ui.label(RichText::new(detail).small().color(theme::TEXT_DIM));
-            });
-            remove
-        })
-        .inner
-    })
-    .inner
-}
-
-fn document_tile(ui: &mut egui::Ui, name: &str, detail: &str) -> bool {
-    let width = ui.available_width().min(320.0);
-    let (rect, row) = ui.allocate_exact_size(vec2(width, 46.0), egui::Sense::click());
-    let p = ui.painter();
-    p.rect_filled(rect, 6, if row.hovered() { theme::SURFACE_HOVER } else { theme::SURFACE });
-    icons::paint(
-        p,
-        egui::Rect::from_center_size(rect.left_center() + vec2(21.0, 0.0), vec2(20.0, 20.0)),
-        Icon::File,
-        theme::ACCENT_TEXT,
-    );
-    let label =
-        super::widgets::truncated(ui, name, egui::FontId::proportional(13.0), theme::TEXT, (width - 53.0).max(0.0));
-    p.galley(rect.min + vec2(42.0, 6.0), label, theme::TEXT);
-    p.text(
-        rect.min + vec2(42.0, 24.0),
-        egui::Align2::LEFT_TOP,
-        detail,
-        egui::FontId::proportional(11.5),
-        theme::TEXT_DIM,
-    );
-    row.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
-    row.on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
-}
-
-fn video_tile(
-    ui: &mut egui::Ui,
-    name: &str,
-    bytes: u64,
-    poster: Option<&TextureHandle>,
-    available: bool,
-) -> (bool, bool) {
-    let width = ui.available_width().min(320.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(width, width * 9.0 / 16.0), egui::Sense::hover());
-    let (screen, footer) = rect.split_top_bottom_at_y((rect.bottom() - 32.0).max(rect.top()));
-    let play = ui.interact(
-        screen,
-        ui.auto_id_with("play"),
-        if available { egui::Sense::click() } else { egui::Sense::hover() },
-    );
-    let details = ui.interact(footer, ui.auto_id_with("details"), egui::Sense::click());
-    let p = ui.painter();
-    p.rect_filled(rect, 7, theme::SURFACE);
-    p.rect_filled(screen, egui::CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 }, theme::SURFACE_HOVER);
-    if let Some(texture) = poster {
-        let size = texture.size_vec2();
-        let scale = (screen.width() / size.x).min(screen.height() / size.y);
-        let rect = egui::Rect::from_center_size(screen.center(), size * scale);
-        egui::Image::new((texture.id(), rect.size())).corner_radius(6).paint_at(ui, rect);
+/// What to download to show `file` at `size`: a decoded image, or on
+/// Windows a video's poster frame. Nothing for other files, or files too
+/// big to decode.
+fn preview_target(file: &ChannelFile, size: ImageSize) -> Option<Download> {
+    if file.attachment.size > image_preview::MAX_ENCODED {
+        return None;
     }
-    let center = screen.center();
-    p.circle_filled(center, 21.0, if play.hovered() && available { theme::ACCENT_HOVER } else { theme::BG });
-    p.add(egui::Shape::convex_polygon(
-        vec![center + vec2(-4.0, -7.0), center + vec2(7.0, 0.0), center + vec2(-4.0, 7.0)],
-        if available { theme::TEXT } else { theme::TEXT_FAINT },
-        egui::Stroke::NONE,
-    ));
-    let size = p.layout_no_wrap(size_label(bytes), egui::FontId::proportional(11.5), theme::TEXT_DIM);
-    let size_pos = footer.right_center() - vec2(size.size().x + 10.0, size.size().y / 2.0);
-    let label = super::widgets::truncated(
-        ui,
-        name,
-        egui::FontId::proportional(13.0),
-        theme::TEXT,
-        (size_pos.x - footer.left() - 18.0).max(0.0),
-    );
-    p.galley(footer.left_center() + vec2(10.0, -label.size().y / 2.0), label, theme::TEXT);
-    p.galley(size_pos, size, theme::TEXT_DIM);
-    play.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, available, format!("Play {name}")));
-    details.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("File details for {name}")));
-    (
-        available
-            && play
-                .on_hover_text("Play in your video player")
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked(),
-        details.on_hover_text("File details").on_hover_cursor(egui::CursorIcon::PointingHand).clicked(),
-    )
+    if image_preview::is_image_name(&file.attachment.name) {
+        return Some(Download::Preview(size));
+    }
+    #[cfg(windows)]
+    if size == ImageSize::Thumbnail {
+        return video_suffix(&file.attachment.name).map(Download::VideoPoster);
+    }
+    None
 }
 
 fn video_suffix(name: &str) -> Option<&'static str> {
@@ -1339,53 +941,6 @@ fn video_suffix(name: &str) -> Option<&'static str> {
     [".mp4", ".m4v", ".webm", ".mov", ".mkv", ".avi", ".mpeg", ".mpg", ".ogv"]
         .into_iter()
         .find(|suffix| extension.eq_ignore_ascii_case(&suffix[1..]))
-}
-
-fn preview_image(ui: &egui::Ui, texture: &TextureHandle, bounds: egui::Vec2) -> egui::Image<'static> {
-    let native = texture.size_vec2();
-    let scale = (ui.available_width().min(bounds.x).max(1.0) / native.x).min(bounds.y / native.y).min(1.0);
-    egui::Image::new((texture.id(), native * scale)).corner_radius(6)
-}
-
-fn show_preview(ui: &mut egui::Ui, state: &Preview) {
-    match state {
-        Preview::Ready(texture) => {
-            let native = texture.size_vec2();
-            let scale = (ui.available_width().min(410.0) / native.x).min(200.0 / native.y).min(1.0);
-            ui.add_space(8.0);
-            ui.add(egui::Image::new((texture.id(), native * scale.max(0.01))));
-            ui.add_space(8.0);
-        }
-        Preview::Loading => {
-            ui.label(RichText::new("Loading image…").small().color(theme::TEXT_DIM));
-        }
-        Preview::NotImage | Preview::Evicted => {}
-        Preview::Failed => {
-            ui.label(RichText::new("Image preview unavailable").small().color(theme::TEXT_DIM));
-        }
-    }
-}
-
-fn transfer_row(ui: &mut egui::Ui, verb: &str, active: &mut Active) -> bool {
-    ui.horizontal(|ui| {
-        let status = if active.stopping {
-            "Canceling"
-        } else if active.finalizing {
-            "Finishing"
-        } else {
-            verb
-        };
-        ui.add(egui::Label::new(format!("{status} {}", active.name)).truncate()).on_hover_text(&active.name);
-        let fraction =
-            if active.total == 0 { f32::from(active.finalizing) } else { active.bytes as f32 / active.total as f32 };
-        ui.add(egui::ProgressBar::new(fraction).desired_width(105.0).show_percentage());
-        if ui.add_enabled(!active.finalizing && !active.stopping, Btn::ghost("Cancel").small()).clicked() {
-            active.stopping = active.cancel.request();
-            return active.stopping;
-        }
-        false
-    })
-    .inner
 }
 
 fn posted_date(file: &ChannelFile) -> String {
@@ -1422,10 +977,969 @@ pub(super) fn limit_in_gb(size: u64) -> String {
     if fraction == 0 { whole.to_string() } else { format!("{whole}.{fraction:09}").trim_end_matches('0').to_owned() }
 }
 
+// ---------------------------------------------------------------------------
+// What the files look like
+
+/// The biggest a picture shows in the chat.
+const CHAT_IMAGE: (f32, f32) = (480.0, 300.0);
+/// The biggest a linked picture shows under its message.
+const LINK_IMAGE: (f32, f32) = (410.0, 200.0);
+/// The widest a video's or a document's tile gets in the chat.
+const TILE_W: f32 = 320.0;
+const STAGED_TILE: f32 = 68.0;
+/// The narrowest and widest the channel's files panel gets.
+const DRAWER_W: (f32, f32) = (174.0, 246.0);
+
+/// How a file comes into a list or the chat: it rises a little as it fades in.
+fn arrive() -> Transition {
+    Transition::offset(0.0, 6.0).combined(Transition::opacity())
+}
+
+/// A quiet band under the header for the file transfers.
+fn tray(key: &str) -> El {
+    col()
+        .key(key)
+        .mx(space::LG)
+        .mb(space::SM)
+        .px(space::LG)
+        .py(space::SM)
+        .gap(space::SM)
+        .radius(DIALOG_RADIUS)
+        .fill(kit().c.bg_base)
+        .border(1.0, kit().c.border_base)
+        .transition(Transition::offset(0.0, -6.0).combined(Transition::opacity()))
+}
+
+fn small(s: impl Into<String>, color: Color) -> El {
+    text(s.into()).font(theme::text().small).color(color)
+}
+
+fn ghost(label: &str) -> rune_kit::Button {
+    rune_kit::Button::new(label).variant(rune_kit::ButtonVariant::Ghost)
+}
+
+/// The picture of `pixels` at its own shape, no bigger than it is nor than `max`.
+fn picture(pixels: &Pixels, max: (f32, f32)) -> El {
+    let (w, h) = pixels.size();
+    let (w, h) = (w.max(1) as f32, h.max(1) as f32);
+    el().aspect_fit(w / h).max_w(w.min(max.0)).max_h(h.min(max.1)).radius(RADIUS).pixels_fit(pixels, SurfaceFit::Fill)
+}
+
+/// `element` asks for `file`'s picture at `size` while it is on screen.
+fn wants_picture(element: El, file: &ChannelFile, size: ImageSize) -> El {
+    if preview_target(file, size).is_none() {
+        return element;
+    }
+    let want = Want::File(file.clone(), size);
+    element.on_visible(move |app: &mut App, on: bool, _: &mut Tx| app.files.seen(want.clone(), on))
+}
+
+/// The id a picture keeps while it grows from the chat into its details.
+fn flight(file: &ChannelFile) -> String {
+    format!("picture-{}", key::file(file))
+}
+
+/// A square of `size` showing the file: its thumbnail, a blank square while
+/// one is on its way, or its kind.
+fn thumb(files: &Files, file: &ChannelFile, size: f32) -> El {
+    let tile = el().size(size, size).radius(RADIUS);
+    let coming = files.reads(file.channel) && preview_target(file, ImageSize::Thumbnail).is_some();
+    match files.file_preview(file, ImageSize::Thumbnail) {
+        Some(Preview::Ready(pixels)) => tile.pixels_fit(pixels, SurfaceFit::Fill),
+        Some(Preview::Failed | Preview::NotImage) => file_tile(tile, size),
+        _ if coming => tile.fill(kit().c.layer_02),
+        _ => file_tile(tile, size),
+    }
+}
+
+fn file_tile(tile: El, size: f32) -> El {
+    tile.fill(theme::accent_wash()).center().child(widgets::icon(Icon::File, size * 0.5, kit().c.text_accent))
+}
+
+/// A file's name over a line about it, both cut short to fit.
+fn name_over(name: &str, meta: String) -> El {
+    col()
+        .grow(1.0)
+        .min_w(0.0)
+        .child(
+            text(name.to_owned())
+                .font(theme::text().strong)
+                .color(kit().c.text_base)
+                .truncate()
+                .help_when_truncated(name.to_owned()),
+        )
+        .child(small(meta, kit().c.text_muted).truncate())
+}
+
+/// Opens `file`'s details when pressed.
+fn opens(element: El, file: &ChannelFile) -> El {
+    let open = file.clone();
+    element
+        .cursor(rune::Cursor::Pointer)
+        .role("button")
+        .label(file.attachment.name.clone())
+        .on_press(move |app: &mut App| app.files.detail = Some(open.clone()))
+}
+
+/// A file in the All files library: thumbnail, name, size, who and when.
+/// A file in a list: its picture or kind, its name, its size and who posted
+/// it, and in the library the day.
+fn file_row(files: &Files, file: &ChannelFile, dated: bool) -> El {
+    let a = &file.attachment;
+    let mut meta = format!("{} · {}", size_label(a.size), a.nickname);
+    if dated {
+        meta = format!("{meta} · {}", posted_date(file));
+    }
+    let row = row()
+        .key(key::file(file))
+        .w_full()
+        .h(46.0)
+        .px(space::SM)
+        .gap(space::LG)
+        .items_center()
+        .radius(RADIUS)
+        .hover_fill(kit().c.layer_01)
+        .hover_group()
+        .child(thumb(files, file, 32.0))
+        .child(name_over(&a.name, meta))
+        .child(widgets::icon(Icon::ChevronRight, 12.0, kit().c.text_faint).group_opacity(0.35, 1.0))
+        .transition(arrive());
+    wants_picture(opens(row, file), file, ImageSize::Thumbnail)
+}
+
+/// The file buttons at the right of the pane header: attach, the channel's
+/// files and All files; Back to chat while All files is open.
+pub(super) fn header_tools(app: &App, _ui: &mut Ui) -> El {
+    let files = &app.files;
+    let tools = row().key("file-tools").items_center().gap(space::XS).pr(space::LG);
+    let Some(limit) = files.limit else { return tools };
+    if files.library_open {
+        let back = widgets::secondary("Back to chat")
+            .on_press(|app: &mut App| app.files.library_open = false)
+            .build(kit())
+            .key("files-back");
+        return tools.child(back);
+    }
+    let attach_tip = app.settings.bindings.get(Action::ChatPaste, None).map_or_else(
+        || "Attach files".to_owned(),
+        |binding| format!("Attach files · Paste an image ({})", binding.label()),
+    );
+    let attach = widgets::icon_button(Icon::Plus, "Attach files")
+        .help(format!("{attach_tip} · {} per file", size_label(limit)))
+        .disabled(!files.can_post() || files.dialog)
+        .on_press(|app: &mut App, tx: &mut Tx| app.files.pick(tx))
+        .build(kit())
+        .key("files-attach");
+    let channel_tab = app.tabs[app.active_tab].kind == TabKind::Channel;
+    let drawer = channel_tab.then(|| {
+        widgets::secondary("Files")
+            .pressed(files.drawer_open)
+            .on_press(|app: &mut App| app.files.drawer_open = !app.files.drawer_open)
+            .build(kit())
+            .key("files-drawer-toggle")
+    });
+    let all =
+        ghost("All files").on_press(|app: &mut App| app.files.open_library(&app.net)).build(kit()).key("files-all");
+    tools.child(attach).children(drawer).child(all)
+}
+
+/// Uploads and downloads under way, and what became of the last one.
+pub(super) fn transfers(app: &App, _ui: &mut Ui) -> El {
+    let files = &app.files;
+    let rows: Vec<El> = [
+        files.uploading.as_ref().map(|active| transfer_row(active, true)),
+        files.downloading.as_ref().map(|active| transfer_row(active, false)),
+        files.notice.as_ref().map(|(message, ok)| notice_row(message, *ok)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if rows.is_empty() {
+        return col().key("file-transfers");
+    }
+    tray("file-transfers").children(rows)
+}
+
+fn transfer_row(active: &Active, upload: bool) -> El {
+    let status = if active.stopping {
+        "Canceling"
+    } else if active.finalizing {
+        "Finishing"
+    } else if upload {
+        "Uploading"
+    } else {
+        "Downloading"
+    };
+    let fraction =
+        if active.total == 0 { f32::from(active.finalizing) } else { active.bytes as f32 / active.total as f32 };
+    let fraction = fraction.clamp(0.0, 1.0);
+    let ink = if active.stopping { kit().c.text_faint } else { kit().c.bg_accent };
+    let cancel = ghost("Cancel")
+        .disabled(active.finalizing || active.stopping)
+        .on_press(move |app: &mut App| app.files.cancel(upload))
+        .build(kit())
+        .key(if upload { "upload-cancel" } else { "download-cancel" });
+    row()
+        .key(format!("transfer-{}", active.id))
+        .w_full()
+        .gap(space::MD)
+        .items_center()
+        .child(widgets::icon(if upload { Icon::ArrowUp } else { Icon::ArrowDown }, 14.0, kit().c.text_accent))
+        .child(
+            text(format!("{status} {}", active.name))
+                .font(theme::text().body)
+                .color(kit().c.text_base)
+                .truncate()
+                .help_when_truncated(active.name.clone())
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(el().grow(1.0))
+        .child(el().w(120.0).child(Progress::new(Some(fraction)).height(4.0).color(ink).build(kit())))
+        .child(small(format!("{}%", (fraction * 100.0).round()), kit().c.text_muted).w(34.0))
+        .child(cancel)
+}
+
+fn notice_row(message: &str, ok: bool) -> El {
+    row()
+        .key("file-notice")
+        .w_full()
+        .gap(space::MD)
+        .items_center()
+        .child(
+            small(message.to_owned(), if ok { kit().c.text_muted } else { theme::red() })
+                .truncate()
+                .help_when_truncated(message.to_owned())
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(el().grow(1.0))
+        .child(
+            ghost("Dismiss").on_press(|app: &mut App| app.files.notice = None).build(kit()).key("file-notice-dismiss"),
+        )
+}
+
+/// Every file on the server, in place of the chat while it is open: search
+/// by name, uploader or channel, narrow to one channel, pick one to see it.
+pub(super) fn library(app: &App, ui: &mut Ui) -> Option<El> {
+    let view = app.view.as_ref().filter(|_| app.files.library_open)?;
+    let files = &app.files;
+    let list = &files.library;
+    let mut channels: Vec<_> = files.readable.iter().filter_map(|id| view.channels.get(id)).collect();
+    channels.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let search = TextInput::new(&list.query)
+        .placeholder("Search files")
+        .label("Search files")
+        .max_len(60)
+        .width(None)
+        .on_edit(|app: &mut App| &mut app.files.library.query)
+        .on_change(|app: &mut App, _: &mut Tx| app.files.search_changed())
+        .build(kit())
+        .key("files-search")
+        .grow(1.0)
+        .min_w(0.0);
+    let options = std::iter::once(SelectOption::new("all", "All channels"))
+        .chain(channels.iter().map(|ch| SelectOption::new(ch.id.to_string(), ch.name.clone())));
+    let current = list.scope.map_or_else(|| "all".to_owned(), |id| id.to_string());
+    let scope = Select::options("files-scope", options)
+        .current(Some(current.as_str()))
+        .width(200.0)
+        .on_choose(|app: &mut App, id: &str, _: &mut Tx| app.files.scope_library(id.parse().ok(), &app.net))
+        .build(kit(), ui.layer);
+
+    let status = if let Some(error) = &list.error {
+        let retry = ghost("Retry").on_press(|app: &mut App| app.files.request_library(&app.net, false));
+        Some(
+            row()
+                .gap(space::MD)
+                .items_center()
+                .child(widgets::label(error.clone()).color(theme::red()))
+                .child(retry.build(kit()).key("files-retry")),
+        )
+    } else if list.rows.is_empty() {
+        let loading = list.pending.is_some() || list.search_at.is_some();
+        let hint = if loading { "Loading files…" } else { "No files match this view" };
+        Some(
+            row()
+                .key("files-hint")
+                .gap(space::SM)
+                .items_center()
+                .py(space::SM)
+                .children(loading.then(|| Spinner::new().build(kit())))
+                .child(widgets::muted(hint)),
+        )
+    } else {
+        None
+    };
+
+    let mut grouped = HashMap::<ChannelId, Vec<&ChannelFile>>::new();
+    for file in &list.rows {
+        grouped.entry(file.channel).or_default().push(file);
+    }
+    let groups = channels.iter().filter_map(|channel| {
+        let rows = grouped.get(&channel.id)?;
+        Some(
+            col()
+                .key(format!("files-group-{}", channel.id))
+                .w_full()
+                .gap(space::XXS)
+                .child(
+                    text(channel.name.clone())
+                        .font(theme::text().strong)
+                        .color(kit().c.text_muted)
+                        .px(space::SM)
+                        .pt(space::LG)
+                        .pb(space::XS),
+                )
+                .children(rows.iter().map(|file| file_row(files, file, true))),
+        )
+    });
+    let more = list.next.is_some().then(|| {
+        widgets::secondary("Load more")
+            .disabled(list.pending.is_some())
+            .on_press(|app: &mut App| app.files.request_library(&app.net, true))
+            .build(kit())
+            .key("files-more")
+            .mt(space::MD)
+    });
+
+    let top = col()
+        .w_full()
+        .px(space::XXL)
+        .pt(space::SM)
+        .pb(space::MD)
+        .gap(space::MD)
+        .child(widgets::heading("All files"))
+        .child(row().w_full().gap(space::MD).items_center().child(search).child(scope));
+    let rows = col()
+        .key("files-library-rows")
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .px(space::LG)
+        .pb(space::XL)
+        .scroll(ScrollSpec::default())
+        .children(status.map(|status| status.px(space::SM)))
+        .children(groups)
+        .children(more);
+    Some(
+        col()
+            .key("files-library")
+            .grow(1.0)
+            .min_h(0.0)
+            .w_full()
+            .child(top)
+            .child(rows)
+            .transition(Transition::offset(0.0, 8.0).combined(Transition::opacity())),
+    )
+}
+
+/// The channel's files, in a tray above its chat.
+pub(super) fn drawer(app: &App, ui: &mut Ui) -> Option<El> {
+    let files = &app.files;
+    let view = app.view.as_ref()?;
+    if !files.drawer_open || app.tabs[app.active_tab].kind != TabKind::Channel {
+        return None;
+    }
+    let c = &kit().c;
+    let channel = files.channel.and_then(|id| view.channels.get(&id));
+    let unlock = channel
+        .filter(|ch| ch.has_password && !files.reads(ch.id) && view.may_in(ch.id, t7_proto::perms::Perm::Join))
+        .map(|ch| {
+            let id = ch.id;
+            widgets::secondary("Unlock files")
+                .on_press(move |app: &mut App| app.join_channel(id))
+                .build(kit())
+                .key("files-unlock")
+        });
+    let header = row()
+        .w_full()
+        .gap(space::SM)
+        .items_center()
+        .child(text("Channel files").font(theme::text().strong).color(c.text_base).truncate().grow(1.0).min_w(0.0))
+        .child(
+            widgets::icon_button(Icon::Cross, "Close files")
+                .on_press(|app: &mut App| app.files.drawer_open = false)
+                .build(kit())
+                .key("files-drawer-close"),
+        );
+    let actions = col().items_start().gap(space::XS).children(unlock).child(
+        ghost("View all files")
+            .on_press(|app: &mut App| app.files.open_library(&app.net))
+            .build(kit())
+            .key("files-view-all"),
+    );
+    let list = if files.recent.is_empty() {
+        let hint = if files.recent_request.is_some() {
+            "Loading files…"
+        } else if files.channel.is_some_and(|id| files.reads(id)) {
+            "No files shared here yet"
+        } else {
+            "Files are unavailable in this channel"
+        };
+        row()
+            .key("files-drawer-hint")
+            .w_full()
+            .gap(space::SM)
+            .items_center()
+            .children(files.recent_request.is_some().then(|| Spinner::new().build(kit())))
+            .child(widgets::muted(hint).wrap().grow(1.0).min_w(0.0))
+    } else {
+        col()
+            .key("files-drawer-list")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(space::XXS)
+            .scroll(ScrollSpec::default())
+            .scroll_edge_fade(24.0)
+            .children(files.recent.iter().map(|file| file_row(files, file, false)))
+    };
+    // A third of the pane, as egui's side panel took.
+    let width = ui.cx.layout("main-pane").map_or(DRAWER_W.1, |[_, _, w, _]| (w * 0.34).clamp(DRAWER_W.0, DRAWER_W.1));
+    let drawer = col()
+        .key("files-drawer")
+        .w(width)
+        .h_full()
+        .min_h(0.0)
+        .padding(space::LG)
+        .gap(space::SM)
+        .fill(c.layer_01)
+        .border_sides([0.0, 0.0, 0.0, 1.0], c.border_base)
+        .child(header)
+        .children(channel.map(|ch| small(ch.name.clone(), c.text_muted).truncate().w_full()))
+        .child(actions)
+        .child(list)
+        .transition(Transition::offset(8.0, 0.0).combined(Transition::opacity()));
+    Some(drawer)
+}
+
+/// A file post's attachment in the chat: its picture, a video's player
+/// tile, or a document's tile. The chat log places it under the post.
+pub(super) fn attachment(app: &App, _ui: &mut Ui, file: &ChannelFile) -> El {
+    let files = &app.files;
+    let a = &file.attachment;
+    let preview = files.file_preview(file, ImageSize::Thumbnail);
+    let body = if video_suffix(&a.name).is_some() {
+        let poster = match preview {
+            Some(Preview::Ready(pixels)) => Some(pixels),
+            _ => None,
+        };
+        video_tile(files, file, poster)
+    } else if let Some(Preview::Ready(pixels)) = preview {
+        chat_picture(files, file, pixels)
+    } else {
+        let detail = match preview {
+            Some(Preview::Loading) => "Loading image…".to_owned(),
+            Some(Preview::Failed) => format!("Preview unavailable · {}", size_label(a.size)),
+            _ => size_label(a.size),
+        };
+        document_tile(file, detail)
+    };
+    let id = a.key.id;
+    let shown = key::file(file);
+    let body = body.key(shown.clone()).transition(arrive()).on_mount(move |app: &mut App, tx: &mut Tx| {
+        if app.files.scroll_to == Some(id) {
+            app.files.scroll_to = None;
+            tx.scroll_into_view(shown.clone());
+        }
+    });
+    wants_picture(body, file, ImageSize::Thumbnail)
+}
+
+/// A picture in the chat. While its details are open it stands aside as an
+/// empty frame, so the picture itself can grow into the dialog and back.
+fn chat_picture(files: &Files, file: &ChannelFile, pixels: &Pixels) -> El {
+    let frame = picture(pixels, CHAT_IMAGE);
+    if files.detail_id() == Some(file.attachment.key.id) {
+        return frame.pixels_fit(pixels, SurfaceFit::Fill).opacity(0.0).fill(kit().c.layer_01);
+    }
+    let name = &file.attachment.name;
+    opens(frame.matched(flight(file)).cursor(rune::Cursor::ZoomIn).help(name.clone()), file)
+        .cursor(rune::Cursor::ZoomIn)
+        .hover_scale(1.01)
+}
+
+/// A document in the chat: its kind, name and size.
+fn document_tile(file: &ChannelFile, detail: String) -> El {
+    let a = &file.attachment;
+    let tile = row()
+        .w_full()
+        .max_w(TILE_W)
+        .h(46.0)
+        .px(space::MD)
+        .gap(space::MD)
+        .items_center()
+        .radius(RADIUS)
+        .fill(kit().c.layer_01)
+        .hover_fill(kit().c.layer_02)
+        .help(a.name.clone())
+        .child(widgets::icon(Icon::File, 20.0, kit().c.text_accent))
+        .child(name_over(&a.name, detail));
+    opens(tile, file)
+}
+
+/// A video in the chat: its poster where there is one, a play button that
+/// opens it in the system's player, and a footer that opens its details.
+fn video_tile(files: &Files, file: &ChannelFile, poster: Option<&Pixels>) -> El {
+    let a = &file.attachment;
+    let available = files.downloading.is_none() && !files.dialog;
+    let ink = if available { kit().c.text_base } else { kit().c.text_faint };
+    let mut play = el()
+        .key("play")
+        .size(42.0, 42.0)
+        .radius(21.0)
+        .fill(kit().c.page)
+        .center()
+        .role("button")
+        .label(format!("Play {}", a.name))
+        .child(widgets::icon(Icon::Play, 14.0, ink));
+    if available {
+        let video = file.clone();
+        play = play
+            .hover_fill(kit().c.bg_accent)
+            .press_scale(0.94)
+            .cursor(rune::Cursor::Pointer)
+            .help("Play in your video player")
+            .on_press(move |app: &mut App| app.files.play(&video, &app.net));
+    }
+    let mut screen = el().key("screen").w_full().h(TILE_W * 9.0 / 16.0 - 32.0).fill(kit().c.layer_02).center();
+    if let Some(pixels) = poster {
+        screen = screen.pixels_fit(pixels, SurfaceFit::Fit);
+    }
+    let footer = row()
+        .key("details")
+        .w_full()
+        .h(32.0)
+        .px(space::MD)
+        .gap(space::MD)
+        .items_center()
+        .hover_fill(kit().c.layer_02)
+        .help("File details")
+        .child(
+            text(a.name.clone())
+                .font(theme::text().strong)
+                .color(kit().c.text_base)
+                .truncate()
+                .help_when_truncated(a.name.clone())
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(el().grow(1.0))
+        .child(small(size_label(a.size), kit().c.text_muted));
+    let footer = opens(footer, file).label(format!("File details for {}", a.name));
+    col()
+        .w_full()
+        .max_w(TILE_W)
+        .radius(DIALOG_RADIUS - 4.0)
+        .clip_rounded(DIALOG_RADIUS - 4.0)
+        .fill(kit().c.layer_01)
+        .child(screen.child(play))
+        .child(footer)
+}
+
+/// A picture linked in a message, under it: the link, then the picture
+/// once it loads (two at a time across the app).
+pub(super) fn linked_image(app: &App, _ui: &mut Ui, url: &Uri) -> El {
+    let key = PreviewKey::Link(url.clone());
+    let shown = match app.files.preview(&key) {
+        Some(Preview::Ready(pixels)) => Some(picture(pixels, LINK_IMAGE).transition(Transition::opacity())),
+        Some(Preview::Loading) => Some(small("Loading image…", kit().c.text_muted)),
+        Some(Preview::Failed) => Some(small("Image preview unavailable", kit().c.text_muted)),
+        Some(Preview::NotImage | Preview::Evicted) | None => None,
+    };
+    let want = Want::Link(url.clone());
+    col()
+        .key(format!("linked-{url}"))
+        .gap(space::XS)
+        .items_start()
+        .on_visible(move |app: &mut App, on: bool, _: &mut Tx| app.files.seen(want.clone(), on))
+        .child(Link::new(url.host().unwrap_or("Open original")).href(url.to_string()).build(kit()))
+        .children(shown)
+}
+
+/// The files attached to the message being written, for above the
+/// composer's field: pictures as tiles, other files as rows.
+pub(super) fn staged(app: &App, _ui: &mut Ui) -> Option<El> {
+    let files = &app.files;
+    if files.staged.is_empty() {
+        return None;
+    }
+    let tiles: Vec<El> = files
+        .staged
+        .iter()
+        .enumerate()
+        .filter_map(|(i, file)| file.thumbnail.as_ref().map(|pixels| staged_tile(i, file, pixels)))
+        .collect();
+    let rows = files.staged.iter().enumerate().filter(|(_, file)| file.thumbnail.is_none()).map(|(i, file)| {
+        row()
+            .key(format!("staged-{i}"))
+            .w_full()
+            .gap(space::MD)
+            .items_center()
+            .px(space::SM)
+            .py(space::XS)
+            .radius(RADIUS)
+            .fill(kit().c.layer_01)
+            .child(widgets::icon(Icon::File, 16.0, kit().c.text_accent))
+            .child(name_over(&file.name, size_label(file.size)))
+            .child(
+                ghost("Remove")
+                    .on_press(move |app: &mut App| app.files.unstage(i))
+                    .build(kit())
+                    .key(format!("staged-{i}-remove")),
+            )
+            .transition(arrive())
+    });
+    Some(
+        col()
+            .key("staged-files")
+            .w_full()
+            .gap(space::SM)
+            .children((!tiles.is_empty()).then(|| row().gap(space::SM).children(tiles)))
+            .children(rows),
+    )
+}
+
+fn staged_tile(i: usize, file: &Staged, pixels: &Pixels) -> El {
+    let preparing = matches!(file.source, DraftSource::Preparing(_));
+    let detail = if preparing { "Preparing image…".to_owned() } else { size_label(file.size) };
+    let remove = el()
+        .key(format!("staged-{i}-remove"))
+        .size(20.0, 20.0)
+        .radius(10.0)
+        .fill(Color::BLACK.alpha(0.76))
+        .hover_fill(kit().c.layer_03)
+        .center()
+        .cursor(rune::Cursor::Pointer)
+        .role("button")
+        .label(format!("Remove {}", file.name))
+        .help("Remove image")
+        .on_press(move |app: &mut App| app.files.unstage(i))
+        .child(widgets::icon(Icon::Cross, 11.0, theme::on_accent()));
+    col()
+        .key(format!("staged-{i}"))
+        .size(STAGED_TILE, STAGED_TILE)
+        .radius(RADIUS)
+        .fill(kit().c.layer_03)
+        .pixels_fit(pixels, SurfaceFit::Fill)
+        .items_end()
+        .padding(space::XS)
+        .help(format!("{}\n{detail}", file.name))
+        .opacity(if preparing { 0.6 } else { 1.0 })
+        .child(remove)
+        .transition(Transition::scale(0.92).combined(Transition::opacity()))
+}
+
+/// One file, large, with what can be done to it: save it, show its post,
+/// edit its name and message, delete it.
+pub(super) fn file_detail(app: &App, ui: &mut Ui) {
+    let (Some(file), Some(view)) = (&app.files.detail, &app.view) else { return };
+    if let Some(editing) = app.editing.as_ref().filter(|_| app.files.editing_detail(app.editing.as_ref())) {
+        return edit_detail(editing, ui);
+    }
+    let files = &app.files;
+    let a = &file.attachment;
+    let kind = DialogKind::FileDetail;
+    let here = view.my_channel() == Some(file.channel);
+    let channel = view.channels.get(&file.channel).map_or("Channel", |ch| ch.name.as_str());
+    let rights = Rights::of_file(view, file);
+    let (window_w, window_h) = ui.cx.window_size();
+    let wide = if image_preview::is_image_name(&a.name) { 960.0 } else { kind.width() };
+    let width = wide.min(window_w - 48.0).max(1.0);
+
+    let edit = rights.edit.then(|| {
+        let target = file.clone();
+        widgets::icon_button(Icon::Pencil, "Edit file")
+            .on_press(move |app: &mut App| app.act_on_post(PostAction::Edit(Owned::File(target.clone()))))
+            .build(kit())
+            .key("file-detail-edit")
+    });
+    let delete = rights.delete.then(|| {
+        let target = file.clone();
+        widgets::icon_button(Icon::Trash, "Delete file")
+            .variant(IconButtonVariant::GhostDanger)
+            .on_press(move |app: &mut App| {
+                app.act_on_post(PostAction::Delete(Owned::File(target.clone())));
+                app.close_file_detail();
+            })
+            .build(kit())
+            .key("file-detail-delete")
+    });
+
+    let caption = (!a.caption.is_empty()).then(|| widgets::label(a.caption.clone()).wrap());
+    let meta = col()
+        .gap(space::XXS)
+        .child(small(format!("{} · {channel}", size_label(a.size)), kit().c.text_muted))
+        .child(small(format!("Uploaded by {} · {}", a.nickname, posted_date(file)), kit().c.text_muted));
+    let body =
+        col().w_full().gap(space::MD).children(detail_picture(files, file, window_h)).children(caption).child(meta);
+
+    let save = {
+        let target = file.clone();
+        widgets::primary("Save file…")
+            .disabled(files.dialog || files.downloading.is_some())
+            .on_press(move |app: &mut App, tx: &mut Tx| {
+                app.files.save(tx, target.clone());
+                app.close_file_detail();
+            })
+            .build(kit())
+            .key("file-detail-save")
+    };
+    let jump = {
+        let target = file.clone();
+        let shown = key::file(file);
+        widgets::secondary(if here { "Show in chat" } else { "Join and show in chat" })
+            .on_press(move |app: &mut App, tx: &mut Tx| {
+                app.show_in_chat(target.clone());
+                tx.scroll_into_view(shown.clone());
+            })
+            .build(kit())
+            .key("file-detail-show")
+    };
+    widgets::dialog(kind, &a.name)
+        .width(width)
+        .header_actions(edit.into_iter().chain(delete))
+        .child(body)
+        .footer(widgets::footer([jump, save]))
+        .build(kit(), ui.layer);
+}
+
+/// The detail's picture: the full one once it loads, the chat's thumbnail
+/// grown to its place until then. `None` for files without a picture.
+fn detail_picture(files: &Files, file: &ChannelFile, window_h: f32) -> Option<El> {
+    let bounds = (f32::INFINITY, (window_h - 240.0).max(120.0));
+    let expanded = files.file_preview(file, ImageSize::Expanded);
+    let shown = match (expanded, files.file_preview(file, ImageSize::Thumbnail)) {
+        (Some(Preview::Ready(pixels)), _) => picture(pixels, bounds).matched(flight(file)),
+        (Some(Preview::Failed), _) => small("Image preview unavailable", kit().c.text_muted),
+        _ if preview_target(file, ImageSize::Expanded).is_none() => return None,
+        (_, Some(Preview::Ready(pixels))) => {
+            let (w, h) = pixels.size();
+            let ratio = w.max(1) as f32 / h.max(1) as f32;
+            el().aspect_fit(ratio)
+                .max_h(bounds.1)
+                .radius(RADIUS)
+                .pixels_fit(pixels, SurfaceFit::Fill)
+                .matched(flight(file))
+        }
+        _ => el().w_full().h(200.0_f32.min(bounds.1)).radius(RADIUS).fill(kit().c.layer_01).center().child(
+            row()
+                .gap(space::SM)
+                .items_center()
+                .child(Spinner::new().build(kit()))
+                .child(small("Loading image…", kit().c.text_muted)),
+        ),
+    };
+    let place = col().key("file-detail-picture").w_full().items_center().child(shown);
+    Some(wants_picture(place, file, ImageSize::Expanded))
+}
+
+/// The detail of a file being edited: its name and its message.
+fn edit_detail(editing: &Editing, ui: &mut Ui) {
+    let kind = DialogKind::FileDetail;
+    let (window_w, _) = ui.cx.window_size();
+    let valid = valid_name(&editing.name.text);
+    let name = TextInput::new(&editing.name)
+        .label("Name")
+        .max_len(files::NAME_BYTES)
+        .width(None)
+        .invalid(!valid)
+        .on_edit_opt(|app: &mut App| app.editing.as_mut().map(|editing| &mut editing.name))
+        .on_submit(|app: &mut App, _: &mut Tx| app.save_edit())
+        .build(kit())
+        .key(EDITOR_NAME)
+        .on_mount(|app: &mut App, tx: &mut Tx| {
+            if app.editing.as_mut().is_some_and(|editing| std::mem::take(&mut editing.focus)) {
+                tx.focus(EDITOR_NAME, false);
+            }
+        });
+    let warning = (!valid).then(|| small("That file name is not supported", theme::red()));
+    let message = TextArea::new(&editing.text)
+        .placeholder("Optional")
+        .label("Message")
+        .max_len(t7_proto::MAX_TEXT_LEN)
+        .width(None)
+        .auto_grow(3, 8)
+        .return_inserts_newline(true)
+        .on_edit_opt(|app: &mut App| app.editing.as_mut().map(|editing| &mut editing.text))
+        .on_submit(|app: &mut App, _: &mut Tx| app.save_edit())
+        .build(kit())
+        .key(EDITOR);
+    let fields = col()
+        .w_full()
+        .gap(space::LG)
+        // Escape, wherever focus is, leaves the edit for the file behind it.
+        // It is heard here before the dialog's own close, which a click
+        // outside also sends.
+        .on_escape(move |app: &mut App, _: &mut Tx| app.dismiss(kind))
+        .child(col().w_full().gap(space::XS).child(widgets::field("Name", name)).children(warning))
+        .child(widgets::field("Message", message));
+    widgets::dialog(kind, "Edit file")
+        .description("Everyone who can see the channel's files sees the change.")
+        .width(kind.width().min(window_w - 48.0).max(1.0))
+        // A click on the dimmed window closes the file too. No close
+        // button: Cancel is it.
+        .close_button(false)
+        .on_close(|app: &mut App| app.close_file_detail())
+        .child(fields)
+        .footer(widgets::footer([widgets::cancel(kind), widgets::submit(kind, "Save", editing.ready())]))
+        .build(kit(), ui.layer);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::harness::{self, DT, LARGE, Rt, click, settle};
+    use rune::{Cx, Env, Runtime};
     use t7_proto::{Identity, files::Attachment};
+
+    /// A file `name` posted by Marta in `channel`.
+    fn posted(channel: ChannelId, n: u8, name: &str) -> ChannelFile {
+        ChannelFile {
+            channel,
+            attachment: Attachment {
+                key: Cursor { posted_ms: 1_700_000_000_000 + u64::from(n), id: [n; 16] },
+                author: Identity([1; 32]),
+                nickname: "Marta".into(),
+                name: name.into(),
+                size: 106_500,
+                caption: "Here’s the channel layout.".into(),
+            },
+        }
+    }
+
+    /// Connected, in Games, where this client may read and post files.
+    fn with_files() -> (App, ChannelId) {
+        let mut app = harness::connected();
+        let channel = app.view.as_ref().and_then(ServerView::my_channel).expect("in a channel");
+        app.file_event(Event::Ready { limit: GB, key: [0; 32] });
+        app.file_event(Event::Access { readable: vec![channel], can_post_here: true });
+        app.files_joined(channel);
+        (app, channel)
+    }
+
+    /// Frames until `done`, pumping the app as the shell's poll does.
+    fn until(rt: &mut Rt, done: impl Fn(&App) -> bool) {
+        let started = Instant::now();
+        while !done(&rt.state) {
+            assert!(started.elapsed() < Duration::from_secs(10), "timed out");
+            std::thread::sleep(Duration::from_millis(5));
+            rt.update(|app: &mut App, _| {
+                app.poll_file_workers();
+            });
+            rt.frame(DT);
+        }
+        settle(rt);
+    }
+
+    fn rect(rt: &Rt, key: &str) -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .unwrap_or_else(|| panic!("no element keyed {key}"))
+            .rect
+    }
+
+    /// Only the composer's staged files, as the composer places them.
+    fn staged_view(app: &App, cx: &mut Cx<App>) -> El {
+        let mut layer = Vec::new();
+        let mut ui = Ui { cx, layer: &mut layer };
+        let body = col().w_full().h_full().padding(space::XL).children(staged(app, &mut ui));
+        rune_kit::root(body, layer)
+    }
+
+    fn filled(w: usize, h: usize, rgb: [u8; 3]) -> Image {
+        Image { size: [w, h], pixels: vec![[rgb[0], rgb[1], rgb[2], 255]; w * h] }
+    }
+
+    #[test]
+    fn pasted_images_wait_above_the_message_until_removed() {
+        let (app, _) = with_files();
+        let mut rt = Runtime::new(app, staged_view, LARGE, Env::new(true, 1.0));
+        rt.frame(0.0);
+        let wake = rt.state.wake.clone();
+        rt.state.files.paste(&wake, filled(640, 240, [21, 215, 93]));
+        rt.state.files.paste(&wake, filled(80, 240, [38, 102, 212]));
+        assert!(rt.state.files.preparing_image(), "a pasted image is prepared off the UI thread");
+        until(&mut rt, |app| !app.files.preparing_image());
+        assert!(rt.state.files.staged.iter().all(|file| file.size > 0), "both are ready to send");
+
+        let (first, second) = (rect(&rt, "staged-0"), rect(&rt, "staged-1"));
+        assert!(second[0] >= first[0] + first[2], "the tiles sit side by side: {first:?} {second:?}");
+        assert!((first[1] - second[1]).abs() < 1.0);
+
+        click(&mut rt, "staged-0-remove");
+        settle(&mut rt);
+        assert!(rt.state.files.has_staged());
+        assert_eq!(rt.state.files.staged.len(), 1);
+        click(&mut rt, "staged-0-remove");
+        settle(&mut rt);
+        assert!(!rt.state.files.has_staged());
+    }
+
+    #[test]
+    fn picking_a_file_in_the_library_shows_its_post() {
+        let (mut app, channel) = with_files();
+        let file = posted(channel, 7, "channel-layout.png");
+        app.files.open_library(&app.net);
+        let (request, _) = app.files.library.pending.expect("asked for the first page");
+        app.file_event(Event::Page { request, files: vec![file.clone()], next: None });
+        app.active_tab = 0;
+        let mut rt = harness::runtime(app, LARGE);
+        settle(&mut rt);
+        assert!(harness::shows(&rt, "channel-layout.png"));
+        assert!(!rt.state.tabs[1].lines.iter().any(|line| matches!(&line.kind, LineKind::File(f) if *f == file)));
+
+        click(&mut rt, &key::file(&file));
+        settle(&mut rt);
+        assert_eq!(rt.state.files.detail.as_ref(), Some(&file));
+        click(&mut rt, "file-detail-show");
+        settle(&mut rt);
+
+        let app = &rt.state;
+        assert!(!app.files.library_open && app.files.detail.is_none());
+        assert_eq!(app.active_tab, 1, "the channel's tab");
+        assert!(app.tabs[1].lines.iter().any(|line| matches!(&line.kind, LineKind::File(f) if *f == file)));
+        let scrolling = app.files.scroll_to == Some(file.attachment.key.id);
+        assert!(
+            scrolling || rt.find(&key::file(&file)).is_some(),
+            "the post is on screen, or scrolls there once shown"
+        );
+    }
+
+    #[test]
+    fn the_system_dialogs_attach_files_and_choose_where_one_is_saved() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let paths: Vec<PathBuf> = ["notes.pdf", "clip.mp4"].map(|name| dir.path().join(name)).into();
+        for path in &paths {
+            std::fs::write(path, b"t7").expect("write");
+        }
+        let (mut app, channel) = with_files();
+        let file = posted(channel, 9, "channel-layout.png");
+        app.files.open_detail(file.clone());
+        let mut rt = harness::runtime(app, LARGE);
+        settle(&mut rt);
+
+        click(&mut rt, "file-detail-save");
+        let (_, options) = rt.file_dialog().expect("the save dialog is open");
+        assert_eq!(options.file_name.as_deref(), Some("channel-layout.png"));
+        let target = dir.path().join("saved.png");
+        rt.resolve_file_dialog(Some(target)).expect("answered");
+        settle(&mut rt);
+        let downloading = rt.state.files.downloading.as_ref().expect("the download started");
+        assert_eq!(downloading.name, "channel-layout.png");
+        assert!(rt.state.files.detail.is_none());
+
+        click(&mut rt, "files-attach");
+        assert!(rt.file_dialog_multiple(), "several files at once");
+        rt.resolve_file_dialog_files(Some(paths)).expect("answered");
+        settle(&mut rt);
+        let staged: Vec<_> = rt.state.files.staged.iter().map(|file| (file.name.as_str(), file.size)).collect();
+        assert_eq!(staged, [("notes.pdf", 2), ("clip.mp4", 2)]);
+        assert!(!rt.state.files.dialog);
+    }
 
     #[test]
     fn a_live_post_keeps_older_pages_and_the_next_cursor() {
@@ -1442,7 +1956,7 @@ mod tests {
         };
         let rows: Vec<_> = (2..=49).rev().map(|n| make(n, 1)).collect();
         let next = rows.last().map(|f| f.attachment.key);
-        let mut lib = Library { rows, next, scope: Some(1), query: "MIRA".into(), ..Default::default() };
+        let mut lib = Library { rows, next, scope: Some(1), query: rune::TextEdit::new("MIRA"), ..Default::default() };
         let post = make(50, 1);
         lib.posted(&post, "Lobby");
         lib.posted(&post, "Lobby");
@@ -1458,5 +1972,52 @@ mod tests {
         assert_eq!(lib.rows.len(), 51);
         assert_eq!(lib.rows[49], delayed);
         assert_eq!(lib.rows[50].attachment.key.posted_ms, 0);
+    }
+
+    /// While a file is being edited, Escape leaves only the edit, and a click
+    /// on the dimmed window around it closes the file as well, as in egui.
+    #[test]
+    fn a_click_outside_the_file_edit_closes_the_file() {
+        let editing = || {
+            let mut app = harness::attachment_thread();
+            let file = harness::shared_file(&app);
+            app.files.open_detail(file.clone());
+            app.editing = Some(Editing::new(Owned::File(file)));
+            let mut rt = harness::runtime(app, harness::FILES);
+            settle(&mut rt);
+            rt
+        };
+        let mut rt = editing();
+        harness::press(&mut rt, rune::Key::Escape, rune::Mods::NONE);
+        assert!(rt.state.editing.is_none(), "Escape leaves the edit");
+        assert!(rt.state.files.detail.is_some(), "and goes back to the file");
+
+        let mut rt = editing();
+        let (x, y) = (8.0, 300.0);
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.frame(DT);
+        rt.pointer_up(x, y);
+        rt.frame(DT);
+        assert!(rt.state.editing.is_none(), "a click outside leaves the edit");
+        assert!(rt.state.files.detail.is_none(), "and closes the file");
+    }
+
+    /// The channel's files open in a panel beside the chat and its
+    /// composer, as egui's side panel did, not in a band above them.
+    #[test]
+    fn the_channel_files_sit_beside_the_chat() {
+        let mut app = harness::attachment_thread();
+        app.files.seed_recent(&[harness::shared_file(&app)]);
+        app.files.drawer_open = true;
+        let mut rt = harness::runtime(app, LARGE);
+        settle(&mut rt);
+        let drawer = rect(&rt, "files-drawer");
+        assert!((174.0..=246.0).contains(&drawer[2]), "a third of the pane: {drawer:?}");
+        for part in ["chat-log", "composer-area"] {
+            let [x, y, w, h] = rect(&rt, part);
+            assert!(x + w <= drawer[0] + 0.5, "{part} ends where the files begin: {:?} {drawer:?}", [x, y, w, h]);
+            assert!(y < drawer[1] + drawer[3] && drawer[1] < y + h, "{part} sits beside the files");
+        }
     }
 }

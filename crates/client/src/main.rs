@@ -1,4 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// The surfaces are stubs until their ports land, so most of what they draw
+// with is unused for now. Remove this with the last surface port.
 
 mod app;
 mod audio;
@@ -6,17 +8,18 @@ mod bindings;
 mod brand;
 mod channel_drop;
 mod dsp;
-mod file_dialog;
 mod file_transfer;
 mod hotkey;
 mod icons;
 mod image_preview;
+mod keys;
 mod net;
 mod preview;
 mod ptt;
 #[cfg(test)]
 mod readme;
 mod resample;
+mod rgba;
 mod screen;
 mod settings;
 mod shell;
@@ -24,6 +27,9 @@ mod sounds;
 mod theme;
 mod update;
 mod watch;
+
+/// Wakes the UI from another thread, so it looks at what changed.
+pub type Wake = std::sync::Arc<dyn Fn() + Send + Sync>;
 
 fn main() {
     tracing_subscriber::fmt()
@@ -35,17 +41,12 @@ fn main() {
     let (store, settings, notice) = settings::Store::open(profile.as_deref().map(str::trim));
     let launch = parse_args();
 
-    let result = shell::run(egui::Context::default(), store, |ctx, wake| {
-        let mut app = app::App::new(ctx, settings, launch, wake);
-        if let Some(notice) = notice {
-            app.tell(notice);
-        }
-        app
-    });
-    if let Err(e) = result {
-        tracing::error!("{e}");
-        std::process::exit(1);
+    let mut app = app::App::new(settings, launch);
+    app.keep_settings_in(store);
+    if let Some(notice) = notice {
+        app.tell(notice);
     }
+    shell::run(app);
 }
 
 /// `t7-client [ADDRESS] [--nick NAME]`: optionally connect right away.

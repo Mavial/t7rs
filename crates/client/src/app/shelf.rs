@@ -2,25 +2,22 @@ use std::collections::BTreeSet;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use egui::emath::GuiRounding;
-use egui::epaint::RectShape;
-use egui::{
-    Align2, Color32, CornerRadius, FontId, Margin, Mesh, Rect, Sense, Shape, Stroke, StrokeKind, TextureHandle,
-    TextureOptions, pos2, vec2,
-};
+use rune::{Color, El, SurfaceFit, Transition, Tx, col, el, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize};
 use t7_proto::model::ServerView;
 use t7_proto::{ChannelId, ClientId};
 
-use super::widgets::{paint_avatar, truncated};
-use super::{App, sharing};
-use crate::icons::{self, Icon};
+use super::root::Ui;
+use super::{App, widgets};
+use crate::icons::Icon;
 use crate::preview::{self, Still};
-use crate::theme::{self, Btn};
+use crate::theme::{self, kit, space};
 
 const ASK_AGAIN: Duration = Duration::from_secs(2);
-const STILL: egui::Vec2 = vec2(176.0, 99.0);
-const CARD_PAD: f32 = 6.0;
-const CARD_W: f32 = STILL.x + 2.0 * CARD_PAD;
+/// A card's still, in points.
+pub(super) const STILL: [f32; 2] = [176.0, 99.0];
+pub(super) const CARD_PAD: f32 = 6.0;
+pub(super) const CARD_W: f32 = STILL[0] + 2.0 * CARD_PAD;
 
 pub(super) struct Shelf {
     pub(super) cards: Vec<Card>,
@@ -28,18 +25,35 @@ pub(super) struct Shelf {
     still_rx: Receiver<Still>,
     pub(super) folded: BTreeSet<ChannelId>,
     pointed: Option<ClientId>,
+    /// Someone started or stopped sharing since the window last looked.
+    moved: bool,
+    /// The Screens window, which shows the cards you watch.
+    pub(super) window: crate::watch::Window,
 }
 
 pub(super) struct Card {
     pub(super) sharer: ClientId,
-    pub(super) still: Option<TextureHandle>,
+    pub(super) still: Option<rune::Pixels>,
     pub(super) asked: Option<Instant>,
 }
 
 impl Shelf {
     pub(super) fn new() -> Self {
         let (still_tx, still_rx) = mpsc::channel();
-        Self { cards: Vec::new(), still_tx, still_rx, folded: BTreeSet::new(), pointed: None }
+        Self {
+            cards: Vec::new(),
+            still_tx,
+            still_rx,
+            folded: BTreeSet::new(),
+            pointed: None,
+            moved: false,
+            window: crate::watch::Window::default(),
+        }
+    }
+
+    /// True once after the cards changed, so their coming and going animates.
+    pub(super) fn take_moved(&mut self) -> bool {
+        std::mem::take(&mut self.moved)
     }
 
     fn follow(&mut self, sharers: &[ClientId]) {
@@ -56,30 +70,74 @@ impl Shelf {
     }
 }
 
-struct Shown<'a> {
-    sharer: ClientId,
-    name: &'a str,
-    still: Option<&'a TextureHandle>,
-    watched: bool,
-}
-
-#[derive(Clone, Copy)]
-enum Action {
-    Watch(ClientId),
-    Stop(ClientId),
-    Fold(bool),
+/// A card as the shelf shows it.
+pub(super) struct Shown<'a> {
+    pub(super) sharer: ClientId,
+    pub(super) name: &'a str,
+    pub(super) still: Option<&'a rune::Pixels>,
+    pub(super) watched: bool,
 }
 
 impl App {
-    pub(super) fn sync_shelf(&mut self, ctx: &egui::Context) {
+    /// Follows who shares in your channel and takes the stills that arrived; true when
+    /// the shelf changed.
+    pub(super) fn sync_shelf(&mut self) -> bool {
         let sharers = self.sharers_here();
+        let before: Vec<ClientId> = self.shelf.cards.iter().map(|c| c.sharer).collect();
         self.shelf.follow(&sharers);
+        let mut changed = self.shelf.cards.iter().map(|c| c.sharer).ne(before);
+        self.shelf.moved |= changed;
         while let Ok((sharer, image)) = self.shelf.still_rx.try_recv() {
             if let Some(card) = self.shelf.card(sharer) {
-                card.still = Some(ctx.load_texture(format!("still {sharer}"), image, TextureOptions::LINEAR));
+                card.still = Some(image.to_pixels());
+                changed = true;
             }
         }
-        self.ask_unasked(ctx);
+        self.ask_unasked();
+        changed
+    }
+
+    /// The cards with what the shelf shows on each.
+    pub(super) fn shelf_cards(&self) -> Vec<Shown<'_>> {
+        let Some(view) = &self.view else { return Vec::new() };
+        (self.shelf.cards.iter())
+            .map(|c| Shown {
+                sharer: c.sharer,
+                name: view.nickname(c.sharer).unwrap_or("Someone"),
+                still: c.still.as_ref(),
+                watched: self.watching.iter().any(|w| w.sharer == c.sharer),
+            })
+            .collect()
+    }
+
+    /// The pointer moved onto `sharer`'s card, or off it: a card pointed at
+    /// asks for a fresh still when its last is old.
+    pub(super) fn point_at_card(&mut self, sharer: ClientId, inside: bool) {
+        let pointed = match inside {
+            true => Some(sharer),
+            false if self.shelf.pointed == Some(sharer) => None,
+            false => return,
+        };
+        if pointed == self.shelf.pointed {
+            return;
+        }
+        self.shelf.pointed = pointed;
+        if let Some(sharer) = pointed
+            && self.shelf.card(sharer).is_some_and(|c| c.asked.is_none_or(|at| at.elapsed() >= ASK_AGAIN))
+        {
+            self.ask_still(sharer);
+        }
+    }
+
+    /// Folds the shelf in your channel, or unfolds it and asks for stills.
+    pub(super) fn fold_shelf(&mut self, folded: bool) {
+        let Some(channel) = self.view.as_ref().and_then(ServerView::my_channel) else { return };
+        if folded {
+            self.shelf.folded.insert(channel);
+        } else {
+            self.shelf.folded.remove(&channel);
+            self.ask_unasked();
+        }
     }
 
     fn sharers_here(&self) -> Vec<ClientId> {
@@ -88,86 +146,26 @@ impl App {
         view.clients_in(channel).iter().filter(|c| c.sharing && c.id != view.my_id).map(|c| c.id).collect()
     }
 
-    fn ask_unasked(&mut self, ctx: &egui::Context) {
+    fn ask_unasked(&mut self) {
         if self.view.as_ref().and_then(ServerView::my_channel).is_some_and(|c| self.shelf.folded.contains(&c)) {
             return;
         }
         let unasked: Vec<ClientId> = self.shelf.cards.iter().filter(|c| c.asked.is_none()).map(|c| c.sharer).collect();
         for sharer in unasked {
-            self.ask_still(sharer, ctx);
+            self.ask_still(sharer);
         }
     }
 
-    fn ask_still(&mut self, sharer: ClientId, ctx: &egui::Context) {
+    fn ask_still(&mut self, sharer: ClientId) {
         self.shelf.card(sharer).expect("a card for each sharer asked").asked = Some(Instant::now());
-        let size = still_size(ctx.pixels_per_point());
-        let sink = preview::spawn_decode(sharer, size, self.shelf.still_tx.clone(), ctx.clone());
+        let size = still_size(self.scale);
+        let sink = preview::spawn_decode(sharer, size, self.shelf.still_tx.clone(), self.wake.clone());
         self.net.preview(sharer, sink);
-    }
-
-    pub(super) fn shelf(&mut self, ui: &mut egui::Ui) {
-        let Some(view) = &self.view else { return };
-        let Some(channel) = view.my_channel() else { return };
-        if self.shelf.cards.is_empty() {
-            return;
-        }
-        let shown: Vec<Shown> = (self.shelf.cards.iter())
-            .map(|c| Shown {
-                sharer: c.sharer,
-                name: view.nickname(c.sharer).unwrap_or("Someone"),
-                still: c.still.as_ref(),
-                watched: self.watching.iter().any(|w| w.sharer == c.sharer),
-            })
-            .collect();
-        let folded = self.shelf.folded.contains(&channel);
-        let channel_name = view.channels.get(&channel).map_or("", |c| c.name.as_str());
-        let margin = if folded {
-            Margin { left: 20, right: 12, top: 6, bottom: 6 }
-        } else {
-            Margin { left: 20, right: 12, top: 10, bottom: 12 }
-        };
-        let (action, pointed) = egui::Panel::top("shelf")
-            .frame(egui::Frame::new().inner_margin(margin))
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
-                let line = summary(&shown, channel_name, folded);
-                match &shown[..] {
-                    _ if folded => {
-                        (one_line(ui, &line, Icon::ChevronRight, "Show").then_some(Action::Fold(false)), None)
-                    }
-                    [lone] => lone_card(ui, lone),
-                    _ => {
-                        let fold = one_line(ui, &line, Icon::ChevronDown, "Hide").then_some(Action::Fold(true));
-                        let (action, pointed) = cards(ui, &shown);
-                        (fold.or(action), pointed)
-                    }
-                }
-            })
-            .inner;
-        if pointed != self.shelf.pointed {
-            self.shelf.pointed = pointed;
-            if let Some(sharer) = pointed
-                && self.shelf.card(sharer).is_some_and(|c| c.asked.is_none_or(|at| at.elapsed() >= ASK_AGAIN))
-            {
-                self.ask_still(sharer, ui.ctx());
-            }
-        }
-        match action {
-            Some(Action::Watch(sharer)) => self.watch(sharer),
-            Some(Action::Stop(sharer)) => self.stop_watching(sharer),
-            Some(Action::Fold(true)) => {
-                self.shelf.folded.insert(channel);
-            }
-            Some(Action::Fold(false)) => {
-                self.shelf.folded.remove(&channel);
-                self.ask_unasked(ui.ctx());
-            }
-            None => {}
-        }
     }
 }
 
-fn summary(shown: &[Shown], channel: &str, folded: bool) -> String {
+/// The line above the cards, or all the folded shelf shows.
+pub(super) fn summary(shown: &[Shown], channel: &str, folded: bool) -> String {
     let watched = shown.iter().filter(|c| c.watched).count();
     match (shown, watched) {
         ([lone], 1) => format!("You're watching {} in the Screens window", lone.name),
@@ -178,138 +176,163 @@ fn summary(shown: &[Shown], channel: &str, folded: bool) -> String {
     }
 }
 
-fn one_line(ui: &mut egui::Ui, line: &str, icon: Icon, fold: &str) -> bool {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
-    let p = ui.painter();
-    let y = rect.center().y;
-    let x = sharing::live_badge(p, pos2(rect.left(), y), false).right() + 8.0;
-    let text = truncated(ui, line, FontId::proportional(12.5), theme::TEXT_DIM, rect.right() - x - 80.0);
-    p.galley(pos2(x, y - text.size().y / 2.0), text, theme::TEXT_DIM);
-    fold_at(ui, rect, icon, fold)
+/// A still's size in pixels at `scale` pixels per point.
+pub(super) fn still_size(scale: f32) -> [usize; 2] {
+    STILL.map(|side| (side * scale).round() as usize)
 }
 
-fn fold_at(ui: &mut egui::Ui, row: Rect, icon: Icon, text: &str) -> bool {
-    let slot = Rect::from_min_max(pos2(row.right() - 80.0, row.top()), pos2(row.right(), row.top() + 24.0));
-    let resp = ui.put(slot, |ui: &mut egui::Ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| fold_button(ui, icon, text)).inner
-    });
-    resp.clicked()
-}
-
-fn fold_button(ui: &mut egui::Ui, icon: Icon, text: &str) -> egui::Response {
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(12.5), theme::TEXT_DIM);
-    let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 32.0, 24.0), Sense::click());
-    let p = ui.painter();
-    let color = if resp.hovered() { theme::TEXT } else { theme::TEXT_DIM };
-    if resp.hovered() {
-        p.rect_filled(rect, CornerRadius::same(theme::RADIUS), theme::SURFACE_HOVER);
+/// The screens being shared in your channel, above the chat: a still of
+/// each with Watch under it, or one line once folded.
+pub(super) fn shelf(app: &App, _ui: &mut Ui) -> El {
+    let shelf = col().key("shelf").w_full().pl(space::XXL).pr(space::LG).gap(space::MD);
+    let Some(view) = &app.view else { return shelf };
+    let shown = app.shelf_cards();
+    let Some(channel) = view.my_channel().filter(|_| !shown.is_empty()) else { return shelf };
+    let folded = app.shelf.folded.contains(&channel);
+    let channel_name = view.channels.get(&channel).map_or("", |c| c.name.as_str());
+    let line = summary(&shown, channel_name, folded);
+    let shelf = shelf.border_sides([0.0, 0.0, 1.0, 0.0], kit().c.border_base);
+    match &shown[..] {
+        _ if folded => shelf.py(space::SM).child(one_line(&line, true)),
+        [lone] => shelf.py(space::LG).child(lone_card(lone)),
+        _ => shelf.py(space::LG).child(one_line(&line, false)).child(
+            row()
+                .key("shelf-cards")
+                .w_full()
+                .gap(space::LG)
+                .scroll_x()
+                // Fades only while cards are hidden past the edge.
+                .scroll_edge_fade(24.0)
+                .transition(Transition::opacity())
+                .children(shown.iter().map(card)),
+        ),
     }
-    icons::paint(p, Rect::from_center_size(pos2(rect.left() + 14.0, rect.center().y), vec2(12.0, 12.0)), icon, color);
-    p.galley_with_override_text_color(pos2(rect.left() + 24.0, rect.center().y - galley.size().y / 2.0), galley, color);
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn cards(ui: &mut egui::Ui, shown: &[Shown]) -> (Option<Action>, Option<ClientId>) {
-    let (mut action, mut pointed) = (None, None);
-    egui::ScrollArea::horizontal().auto_shrink([false, true]).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            for c in shown {
-                let (picked, here) = card(ui, c);
-                action = action.or(picked);
-                pointed = pointed.or(here.then_some(c.sharer));
-            }
-        });
-    });
-    (action, pointed)
+/// LIVE, the summary, and the button that folds or unfolds the shelf.
+fn one_line(line: &str, folded: bool) -> El {
+    row()
+        .w_full()
+        .h(24.0)
+        .gap(space::MD)
+        .items_center()
+        .child(widgets::live_badge(false))
+        .child(widgets::muted(line).truncate().help_when_truncated(line).grow(1.0).min_w(0.0).shrink())
+        .child(fold_button(folded))
 }
 
-fn card(ui: &mut egui::Ui, c: &Shown) -> (Option<Action>, bool) {
-    let size = vec2(CARD_W, CARD_PAD + STILL.y + 6.0 + 24.0 + CARD_PAD);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
-    let p = ui.painter();
-    let border = if c.watched { theme::ACCENT } else { theme::BORDER };
-    p.rect(rect, CornerRadius::same(8), theme::SURFACE, Stroke::new(1.0, border), StrokeKind::Inside);
-    let still = Rect::from_min_size(rect.min + vec2(CARD_PAD, CARD_PAD), STILL);
-    paint_still(p, still, c.still);
-    if c.watched {
-        let backdrop = p.add(Shape::Noop);
-        let tag = sharing::live_badge(p, still.min + vec2(6.0, 13.0), true);
-        p.set(backdrop, RectShape::filled(tag, CornerRadius::same(3), Color32::from_black_alpha(230)));
-    }
-    let y = still.bottom() + 6.0 + 12.0;
-    paint_avatar(p, pos2(rect.left() + CARD_PAD + 9.0, y), 9.0, c.name);
-    let (picked, button) = if c.watched {
-        (Action::Stop(c.sharer), Btn::secondary("Stop").small())
-    } else {
-        (Action::Watch(c.sharer), Btn::primary("Watch").small())
-    };
-    let slot =
-        Rect::from_min_max(pos2(rect.right() - CARD_PAD - 70.0, y - 12.0), pos2(rect.right() - CARD_PAD, y + 12.0));
-    let button = ui.put(slot, |ui: &mut egui::Ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.add(button)).inner
-    });
-    let x = rect.left() + CARD_PAD + 24.0;
-    let name = truncated(ui, c.name, FontId::proportional(12.5), theme::TEXT, button.rect.left() - 6.0 - x);
-    ui.painter().galley(pos2(x, y - name.size().y / 2.0), name, theme::TEXT);
-    (button.clicked().then_some(picked), resp.contains_pointer())
+fn fold_button(folded: bool) -> El {
+    let (label, icon) = if folded { ("Show", Icon::ChevronRight) } else { ("Hide", Icon::ChevronDown) };
+    Button::new(label)
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .leading_with(move |ink| widgets::icon(icon, 12.0, ink))
+        .on_press(move |app: &mut App| app.fold_shelf(!folded))
+        .build(kit())
+        .key("shelf-fold")
 }
 
-fn lone_card(ui: &mut egui::Ui, c: &Shown) -> (Option<Action>, Option<ClientId>) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), STILL.y), Sense::hover());
-    let still = Rect::from_min_size(rect.min, STILL);
-    let pointed = ui.interact(still, ui.scope_id().with(("still", c.sharer)), Sense::hover()).contains_pointer();
-    let p = ui.painter();
-    paint_still(p, still, c.still);
-    let x = still.right() + 14.0;
-    let y = rect.top() + 11.0;
-    paint_avatar(p, pos2(x + 10.0, y), 10.0, c.name);
-    let name = p.text(pos2(x + 26.0, y), Align2::LEFT_CENTER, c.name, FontId::proportional(13.5), theme::TEXT);
-    sharing::live_badge(p, pos2(name.right() + 8.0, y), c.watched);
-    let note = if c.watched { "In the Screens window" } else { "Sharing their screen" };
-    p.text(pos2(x, y + 22.0), Align2::LEFT_CENTER, note, FontId::proportional(12.5), theme::TEXT_DIM);
-    let (picked, button) = if c.watched {
-        (Action::Stop(c.sharer), Btn::secondary("Stop watching").small())
-    } else {
-        (Action::Watch(c.sharer), Btn::primary("Watch").small())
-    };
-    let slot = Rect::from_min_size(pos2(x, rect.bottom() - 24.0), vec2(rect.right() - x - 90.0, 24.0));
-    let clicked = ui
-        .put(slot, |ui: &mut egui::Ui| {
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add(button)).inner
+/// A card: the still, then who shares it and Watch or Stop.
+fn card(c: &Shown) -> El {
+    let k = kit();
+    let sharer = c.sharer;
+    let border = if c.watched { k.c.bg_accent } else { k.c.border_base };
+    let label = if c.watched { "Stop" } else { "Watch" };
+    col()
+        .key(format!("shelf-card-{sharer}"))
+        .w(CARD_W)
+        .padding(CARD_PAD)
+        .gap(space::SM)
+        .radius(8.0)
+        .fill(k.c.layer_01)
+        .border(1.0, border)
+        .transition(Transition::scale(0.96).combined(Transition::opacity()))
+        .on_hover_change(move |app: &mut App, inside: bool, tx: &mut Tx| {
+            app.point_at_card(sharer, inside);
+            tx.live_only();
         })
-        .clicked();
-    let folded = fold_at(ui, rect, Icon::ChevronDown, "Hide");
-    let action = if folded { Some(Action::Fold(true)) } else { clicked.then_some(picked) };
-    (action, pointed.then_some(c.sharer))
+        .child(still(c.still, c.watched))
+        .child(
+            row()
+                .w_full()
+                .h(24.0)
+                .gap(space::SM)
+                .items_center()
+                .child(widgets::avatar(c.name, 18.0))
+                .child(widgets::label(c.name).truncate().help_when_truncated(c.name).grow(1.0).min_w(0.0).shrink())
+                .child(watch_button(sharer, c.watched, label)),
+        )
 }
 
-const SPARE: usize = 1;
-
-pub(super) fn still_size(pixels_per_point: f32) -> [usize; 2] {
-    let size = (STILL * pixels_per_point).round();
-    [size.x as usize + SPARE, size.y as usize + SPARE]
+/// The one person sharing: a larger card, with Hide beside it.
+fn lone_card(c: &Shown) -> El {
+    let note = if c.watched { "In the Screens window" } else { "Sharing their screen" };
+    let label = if c.watched { "Stop watching" } else { "Watch" };
+    let sharer = c.sharer;
+    row()
+        .key(format!("shelf-card-{sharer}"))
+        .w_full()
+        .gap(space::XL)
+        .transition(Transition::opacity())
+        .on_hover_change(move |app: &mut App, inside: bool, tx: &mut Tx| {
+            app.point_at_card(sharer, inside);
+            tx.live_only();
+        })
+        .child(still(c.still, false))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .h(STILL[1])
+                .gap(space::XS)
+                .child(
+                    row()
+                        .gap(space::MD)
+                        .items_center()
+                        .child(widgets::avatar(c.name, 20.0))
+                        .child(
+                            text(c.name.to_owned())
+                                .font(theme::text().strong)
+                                .color(kit().c.text_base)
+                                .truncate()
+                                .shrink(),
+                        )
+                        .child(widgets::live_badge(c.watched)),
+                )
+                .child(widgets::muted(note))
+                .child(el().grow(1.0))
+                .child(row().child(watch_button(sharer, c.watched, label))),
+        )
+        .child(col().child(fold_button(false)))
 }
 
-fn paint_still(p: &egui::Painter, rect: Rect, still: Option<&TextureHandle>) {
-    if let Some(still) = still {
-        // The CPU renderer copies a textured quad pixel for pixel, rather than
-        // filtering every pixel, only when the quad stops short of the
-        // texture's last row and column and more triangles follow it in its
-        // mesh: hence the spare row and column, and the empty triangle.
-        let ppp = p.pixels_per_point();
-        let [w, h] = still.size().map(|n| n as f32);
-        let spare = SPARE as f32;
-        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2((w - spare) / w, (h - spare) / h));
-        let drawn = Rect::from_min_size(rect.min.round_to_pixels(ppp), vec2(w - spare, h - spare) / ppp);
-        let mut quad = Mesh::with_texture(still.id());
-        quad.add_rect_with_uv(drawn, uv, Color32::WHITE);
-        quad.add_triangle(0, 0, 0);
-        p.add(quad);
-    } else {
-        p.rect(rect, 0.0, theme::PANEL, Stroke::new(1.0, theme::BORDER), StrokeKind::Inside);
-        let icon = Rect::from_center_size(rect.center(), vec2(22.0, 22.0));
-        icons::paint(p, icon, Icon::Screen, theme::BORDER_STRONG);
-    }
+/// Watch, or stop watching: one button whose look follows.
+fn watch_button(sharer: ClientId, watched: bool, label: &str) -> El {
+    let button = if watched { widgets::secondary(label) } else { widgets::primary(label) };
+    button
+        .control_size(ControlSize::Small)
+        .on_press(move |app: &mut App| if watched { app.stop_watching(sharer) } else { app.watch(sharer) })
+        .build(kit())
+        .key(format!("shelf-card-{sharer}-watch"))
+}
+
+/// The latest still of a screen, or a placeholder until one arrives. A
+/// screen you watch says so on its still.
+fn still(still: Option<&rune::Pixels>, watched: bool) -> El {
+    let c = &kit().c;
+    let [width, height] = STILL;
+    let frame = el().size(width, height).radius(3.0).clip_rounded(3.0);
+    let frame = match still {
+        Some(still) => frame.fill(Color::BLACK).pixels_fit(still, SurfaceFit::Fill),
+        None => frame.fill(c.bg_base).border(1.0, c.border_base).center().child(widgets::icon(
+            Icon::Screen,
+            22.0,
+            c.border_strong,
+        )),
+    };
+    frame.children(watched.then(|| {
+        el().absolute(space::SM, space::SM).radius(3.0).fill(Color::BLACK.alpha(0.9)).child(widgets::live_badge(true))
+    }))
 }
 
 #[cfg(test)]
@@ -330,5 +353,33 @@ mod tests {
         shelf.follow(&[1, 2]);
         assert_eq!(sharers(&shelf), [2, 1], "one stopped");
         assert!(shelf.cards[0].asked.is_some(), "the others keep their stills");
+    }
+
+    #[test]
+    fn hide_folds_the_shelf_to_one_line_and_show_brings_the_cards_back() {
+        use super::super::harness;
+        let mut rt = harness::open("54-shelf-three");
+        assert!(rt.find("shelf-card-3").is_some());
+        harness::click(&mut rt, "shelf-fold");
+        harness::settle(&mut rt);
+        assert!(rt.find("shelf-card-3").is_none(), "no cards folded");
+        assert!(harness::shows(&rt, "3 people are sharing") && harness::shows(&rt, "Show"));
+        harness::click(&mut rt, "shelf-fold");
+        harness::settle(&mut rt);
+        assert!(rt.find("shelf-card-3").is_some() && harness::shows(&rt, "3 people are sharing in Games"));
+    }
+
+    #[test]
+    fn pointing_at_a_card_asks_for_a_fresh_still_once_its_last_is_old() {
+        use super::super::harness;
+        let mut rt = harness::open("54-shelf-three");
+        let asked = |rt: &harness::Rt| rt.state.shelf.cards.iter().find(|c| c.sharer == 3).and_then(|c| c.asked);
+        let before = asked(&rt).expect("asked when it appeared");
+        harness::hover(&mut rt, "shelf-card-3");
+        assert_eq!(asked(&rt), Some(before), "a fresh still isn't old");
+        harness::hover(&mut rt, "shelf");
+        rt.state.shelf.cards.iter_mut().for_each(|c| c.asked = before.checked_sub(ASK_AGAIN));
+        harness::hover(&mut rt, "shelf-card-3");
+        assert!(asked(&rt).is_some_and(|at| at > before), "asked again");
     }
 }

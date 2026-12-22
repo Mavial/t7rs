@@ -1,4 +1,5 @@
-//! Windows delivers a registered chord as `WM_HOTKEY` instead of a focused key press.
+//! Background shortcuts: chords that work while another app has focus.
+//! Windows delivers a registered chord as `WM_HOTKEY` instead of a key press.
 
 use crate::bindings::{Action, BackgroundShortcuts, Chord, Hotkey};
 
@@ -27,6 +28,10 @@ pub enum State {
 pub trait Backend {
     fn register(&mut self, id: i32, hotkey: Hotkey) -> Result<(), String>;
     fn unregister(&mut self, id: i32);
+    /// The id of a registered shortcut pressed since the last call.
+    fn next_press(&mut self) -> Option<i32> {
+        None
+    }
 }
 
 struct Slot {
@@ -42,8 +47,9 @@ pub struct Hotkeys<B: Backend = Box<dyn Backend>> {
 }
 
 impl Hotkeys {
-    pub fn new() -> Self {
-        Self::with_backend(Box::new(Os))
+    /// The system's shortcuts; `wake` tells the UI one was pressed.
+    pub fn new(wake: crate::Wake) -> Self {
+        Self::with_backend(Box::new(Os::new(wake)))
     }
 }
 
@@ -54,6 +60,10 @@ impl Backend for Box<dyn Backend> {
 
     fn unregister(&mut self, id: i32) {
         (**self).unregister(id);
+    }
+
+    fn next_press(&mut self) -> Option<i32> {
+        (**self).next_press()
     }
 }
 
@@ -71,7 +81,11 @@ impl<B: Backend> Hotkeys<B> {
         self.slot(action).map_or(&State::Off, |slot| &slot.state)
     }
 
-    #[cfg(any(windows, test))]
+    /// The id of a registered shortcut pressed since the last look.
+    pub fn next_press(&mut self) -> Option<i32> {
+        self.backend.next_press()
+    }
+
     pub fn resolve(&self, id: i32) -> Option<(Action, Chord)> {
         BackgroundShortcuts::ACTIONS.iter().zip(&self.slots).find_map(|(&action, slot)| {
             match (slot.id, slot.attempted) {
@@ -145,23 +159,172 @@ impl<B: Backend> Drop for Hotkeys<B> {
 }
 
 #[cfg(windows)]
-pub use windows_impl::{Os, message_id};
+pub use windows_impl::Os;
 
 #[cfg(windows)]
 mod windows_impl {
-    use std::ffi::c_void;
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::thread::JoinHandle;
 
     use windows::Win32::Foundation::ERROR_HOTKEY_ALREADY_REGISTERED;
-    use windows::Win32::UI::WindowsAndMessaging::{MSG, WM_HOTKEY};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey, VK_NUMPAD0,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, WM_APP, WM_HOTKEY,
     };
 
     use super::{Backend, MAX_ID};
     use crate::bindings::Hotkey;
 
-    /// `RegisterHotKey` for the calling thread, which must be the one running the event loop.
-    pub struct Os;
+    /// Background shortcuts on a thread of their own. `RegisterHotKey` with no
+    /// window posts `WM_HOTKEY` to the thread that registered, and Rune owns
+    /// the UI thread's message loop, so a worker thread registers, runs its
+    /// own loop, and hands each press to the UI with a wake. The worker
+    /// starts with the first registration.
+    pub struct Os {
+        wake: crate::Wake,
+        worker: Option<Worker>,
+    }
+
+    impl Os {
+        pub fn new(wake: crate::Wake) -> Self {
+            Self { wake, worker: None }
+        }
+
+        fn worker(&mut self) -> Result<&Worker, String> {
+            let worker = match self.worker.take() {
+                Some(worker) => worker,
+                None => Worker::spawn(self.wake.clone())?,
+            };
+            Ok(self.worker.insert(worker))
+        }
+    }
+
+    impl Backend for Os {
+        fn register(&mut self, id: i32, hotkey: Hotkey) -> Result<(), String> {
+            self.worker()?.ask(Request::Register(id, hotkey))
+        }
+
+        fn unregister(&mut self, id: i32) {
+            if let Some(worker) = &self.worker {
+                let _ = worker.ask(Request::Unregister(id));
+            }
+        }
+
+        fn next_press(&mut self) -> Option<i32> {
+            self.worker.as_ref()?.presses.try_recv().ok()
+        }
+    }
+
+    enum Request {
+        Register(i32, Hotkey),
+        Unregister(i32),
+        Stop,
+    }
+
+    /// Tells the worker a request waits in its channel.
+    const REQUEST: u32 = WM_APP;
+
+    struct Worker {
+        thread_id: u32,
+        requests: Sender<Request>,
+        replies: Receiver<Result<(), String>>,
+        presses: Receiver<i32>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl Worker {
+        fn spawn(wake: crate::Wake) -> Result<Self, String> {
+            let (requests, inbox) = mpsc::channel();
+            let (reply, replies) = mpsc::channel();
+            let (press, presses) = mpsc::channel();
+            let (started, start) = mpsc::channel();
+            let thread = std::thread::Builder::new()
+                .name("t7-hotkeys".into())
+                .spawn(move || {
+                    let mut msg = empty_msg();
+                    // SAFETY: `msg` is a live MSG. Peeking creates this
+                    // thread's message queue, so a request posted before
+                    // the first GetMessageW still arrives.
+                    unsafe { PeekMessageW(&raw mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE) };
+                    // SAFETY: no arguments; reads the calling thread's id.
+                    let _ = started.send(unsafe { GetCurrentThreadId() });
+                    serve(&inbox, &reply, &press, &wake);
+                })
+                .map_err(|e| format!("Windows couldn't start the shortcut thread ({e})"))?;
+            let thread_id = start.recv().map_err(|_| stopped())?;
+            Ok(Self { thread_id, requests, replies, presses, thread: Some(thread) })
+        }
+
+        /// Runs `request` on the worker and waits for its answer.
+        fn ask(&self, request: Request) -> Result<(), String> {
+            self.requests.send(request).map_err(|_| stopped())?;
+            // SAFETY: the message carries no pointers, to a thread whose queue exists.
+            if unsafe { PostThreadMessageW(self.thread_id, REQUEST, 0, 0) } == 0 {
+                return Err(format!("Windows refused it ({})", std::io::Error::last_os_error()));
+            }
+            self.replies.recv().map_err(|_| stopped())?
+        }
+    }
+
+    impl Drop for Worker {
+        fn drop(&mut self) {
+            let _ = self.requests.send(Request::Stop);
+            // SAFETY: as in `ask`. A failed post means the loop already ended.
+            if unsafe { PostThreadMessageW(self.thread_id, REQUEST, 0, 0) } != 0
+                && let Some(thread) = self.thread.take()
+            {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    fn stopped() -> String {
+        "the shortcut thread stopped".to_owned()
+    }
+
+    fn empty_msg() -> MSG {
+        // SAFETY: MSG is plain data (integers, a handle and a point); all zeros is valid.
+        unsafe { std::mem::zeroed() }
+    }
+
+    /// The worker's message loop: registration requests from the UI, and
+    /// presses back to it. Ends when asked to or when the UI is gone.
+    fn serve(inbox: &Receiver<Request>, reply: &Sender<Result<(), String>>, press: &Sender<i32>, wake: &crate::Wake) {
+        let mut msg = empty_msg();
+        // GetMessageW returns 0 for WM_QUIT and -1 on failure.
+        // SAFETY: `msg` is a live MSG; a null window reads this thread's queue.
+        while unsafe { GetMessageW(&raw mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
+            match msg.message {
+                REQUEST => {
+                    for request in inbox.try_iter() {
+                        let answer = match request {
+                            Request::Register(id, hotkey) => register(id, hotkey),
+                            Request::Unregister(id) => {
+                                unregister(id);
+                                Ok(())
+                            }
+                            Request::Stop => return,
+                        };
+                        if reply.send(answer).is_err() {
+                            return;
+                        }
+                    }
+                }
+                WM_HOTKEY => {
+                    if let Some(id) = shortcut_id(&msg) {
+                        if press.send(id).is_err() {
+                            return;
+                        }
+                        wake();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 
     const ALREADY_REGISTERED: i32 = ERROR_HOTKEY_ALREADY_REGISTERED.0.cast_signed();
 
@@ -178,64 +341,66 @@ mod windows_impl {
         std::iter::once((primary_id, primary)).chain(keypad)
     }
 
-    impl Backend for Os {
-        fn register(&mut self, id: i32, hotkey: Hotkey) -> Result<(), String> {
-            let flags = [(hotkey.ctrl, MOD_CONTROL), (hotkey.alt, MOD_ALT), (hotkey.shift, MOD_SHIFT)]
-                .into_iter()
-                .filter(|&(on, _)| on)
-                .fold(MOD_NOREPEAT, |flags, (_, flag)| flags | flag);
-            for (index, (native_id, vk)) in registrations(id, hotkey.vk).enumerate() {
-                // SAFETY: a null window registers for the calling thread's message queue.
-                if unsafe { RegisterHotKey(std::ptr::null_mut(), native_id, flags, vk) } == 0 {
-                    let error = std::io::Error::last_os_error();
-                    if index != 0 {
-                        self.unregister(id);
-                    }
-                    return Err(match error.raw_os_error() {
-                        Some(ALREADY_REGISTERED) => "another app already uses it".to_owned(),
-                        Some(code) => format!("Windows refused it (error {code})"),
-                        None => "Windows refused it".to_owned(),
-                    });
+    /// Registers `hotkey` for the calling thread, which must be the worker.
+    fn register(id: i32, hotkey: Hotkey) -> Result<(), String> {
+        let flags = [(hotkey.ctrl, MOD_CONTROL), (hotkey.alt, MOD_ALT), (hotkey.shift, MOD_SHIFT)]
+            .into_iter()
+            .filter(|&(on, _)| on)
+            .fold(MOD_NOREPEAT, |flags, (_, flag)| flags | flag);
+        for (index, (native_id, vk)) in registrations(id, hotkey.vk).enumerate() {
+            // SAFETY: a null window registers for the calling thread's message queue.
+            if unsafe { RegisterHotKey(std::ptr::null_mut(), native_id, flags, vk) } == 0 {
+                let error = std::io::Error::last_os_error();
+                if index != 0 {
+                    unregister(id);
                 }
+                return Err(match error.raw_os_error() {
+                    Some(ALREADY_REGISTERED) => "another app already uses it".to_owned(),
+                    Some(code) => format!("Windows refused it (error {code})"),
+                    None => "Windows refused it".to_owned(),
+                });
             }
-            Ok(())
         }
+        Ok(())
+    }
 
-        fn unregister(&mut self, id: i32) {
-            for native_id in native_ids(id) {
-                // SAFETY: a null window addresses the current thread's registrations.
-                unsafe { UnregisterHotKey(std::ptr::null_mut(), native_id) };
-            }
+    fn unregister(id: i32) {
+        for native_id in native_ids(id) {
+            // SAFETY: a null window addresses the calling thread's registrations.
+            unsafe { UnregisterHotKey(std::ptr::null_mut(), native_id) };
         }
     }
 
-    /// # Safety
-    /// `msg` must point to the live `MSG` from the event loop's message hook.
-    pub unsafe fn message_id(msg: *const c_void) -> Option<i32> {
-        let msg = unsafe { msg.cast::<MSG>().as_ref() }?;
-        if msg.message != WM_HOTKEY || !msg.hwnd.0.is_null() {
+    /// The shortcut a `WM_HOTKEY` is for; both of a digit's registrations
+    /// (top row and keypad) name the same shortcut.
+    fn shortcut_id(msg: &MSG) -> Option<i32> {
+        if msg.message != WM_HOTKEY || !msg.hwnd.is_null() {
             return None;
         }
-        let id = i32::try_from(msg.wParam.0 / 2).ok()?;
+        let id = i32::try_from(msg.wParam / 2).ok()?;
         (1..=MAX_ID).contains(&id).then_some(id)
     }
 
     #[test]
     fn digit_registrations_have_distinct_native_ids_and_dispatch_to_one_shortcut() {
-        use windows::Win32::Foundation::WPARAM;
-
         let ids: Vec<_> = registrations(MAX_ID, u16::from(b'7')).collect();
         assert_eq!(ids, [(0xBFFE, 0x37), (0xBFFF, 0x67)]);
         for (native_id, _) in ids {
-            let msg = MSG { message: WM_HOTKEY, wParam: WPARAM(native_id as usize), ..MSG::default() };
-            // SAFETY: msg is live for the duration of the call.
-            assert_eq!(unsafe { message_id(std::ptr::from_ref(&msg).cast()) }, Some(MAX_ID));
+            let msg = MSG { message: WM_HOTKEY, wParam: native_id as usize, ..empty_msg() };
+            assert_eq!(shortcut_id(&msg), Some(MAX_ID));
         }
     }
 }
 
 #[cfg(not(windows))]
 pub struct Os;
+
+#[cfg(not(windows))]
+impl Os {
+    pub fn new(_: crate::Wake) -> Self {
+        Self
+    }
+}
 
 #[cfg(not(windows))]
 impl Backend for Os {
@@ -252,9 +417,8 @@ mod tests {
     use std::collections::BTreeSet;
     use std::rc::Rc;
 
-    use egui::Key;
-
     use super::*;
+    use crate::keys::{Key, Mods};
 
     #[derive(Clone, Default)]
     struct Fake {
@@ -277,14 +441,7 @@ mod tests {
     }
 
     fn target(key: Key) -> Target {
-        let event = egui::Event::Key {
-            key,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
-        };
-        let chord = Chord::from_press(&event).unwrap().0;
+        let chord = Chord { mods: Mods::COMMAND_SHIFT, key };
         Target { chord, hotkey: chord.hotkey().unwrap() }
     }
 

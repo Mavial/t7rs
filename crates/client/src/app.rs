@@ -1,4 +1,4 @@
-//! The client UI: the app's state, and what the window shell calls each frame.
+//! The client UI: the app's state, and what the window shell calls on it.
 //! Each part of the window lives in a submodule.
 
 mod channel_dialog;
@@ -6,25 +6,30 @@ mod chat;
 mod connect;
 mod events;
 mod files;
+#[cfg(test)]
+mod harness;
 mod history;
 mod key_bindings;
 mod markdown;
 mod moderation;
 mod outdated;
 mod posts;
+mod root;
 mod server_settings;
 mod share_picker;
 mod sharing;
 mod shelf;
+mod shortcuts;
 mod sidebar;
-#[cfg(test)]
-mod snapshot;
 mod tree;
 mod voice;
 mod whats_new;
-mod widgets;
+pub(crate) mod widgets;
+
+pub(crate) use root::view;
 
 use std::collections::BTreeSet;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use t7_proto::model::ServerView;
@@ -36,7 +41,7 @@ use crate::hotkey::{Target, Want};
 use crate::net::{Net, ServerKey, SessionId};
 use crate::settings::{Notice, Settings};
 use crate::sounds::{Pack, Resolved, Sound};
-use crate::{audio, sounds, theme};
+use crate::{audio, sounds};
 use channel_dialog::ChannelDialog;
 use chat::{Tab, base_tabs};
 use connect::{CertChange, ConnectForm};
@@ -82,8 +87,7 @@ pub struct App {
     ping: Option<Duration>,
     tabs: Vec<Tab>,
     active_tab: usize,
-    input: String,
-    markdown_cache: egui_commonmark::CommonMarkCache,
+    input: rune::TextEdit,
     files: files::Files,
     focus_input: bool,
     form: Option<ConnectForm>,
@@ -118,30 +122,48 @@ pub struct App {
     quit: bool,
     sharing: Option<sharing::Sharing>,
     watching: Vec<sharing::Watching>,
-    screen_wake: crate::watch::Wake,
+    /// The sidebar's width, your menu's nickname field, and the open side menu of a person's menu.
+    sidebar: sidebar::Sidebar,
+    /// Wakes the UI from other threads once the shell hands over Rune's waker.
+    wake: crate::Wake,
+    waker: Arc<OnceLock<rune::Waker>>,
+    /// The soonest a timer wants the UI to look again, for the shell to schedule.
+    wake_in: Option<Duration>,
+    /// Pixels per point on the window's screen.
+    scale: f32,
+    /// The title the window was last given.
+    shown_title: String,
     share_picker: Option<share_picker::Picker>,
     share_sources: fn() -> crate::screen::PickerSources,
     shelf: shelf::Shelf,
     pressed: BTreeSet<Action>,
-    captured_keys: BTreeSet<egui::Key>,
+    captured_keys: BTreeSet<crate::keys::Key>,
     local_ptt: crate::ptt::Held,
     hotkeys: crate::hotkey::Hotkeys,
+    /// The one menu open, by key.
+    menu: Option<root::OpenMenu>,
+    /// Where the settings are saved; none in tests.
+    store: Option<crate::settings::Store>,
 }
 
 impl App {
-    pub fn new(
-        ctx: &egui::Context,
-        mut settings: Settings,
-        launch: Option<Launch>,
-        screen_wake: crate::watch::Wake,
-    ) -> Self {
-        theme::apply(ctx);
+    pub fn new(mut settings: Settings, launch: Option<Launch>) -> Self {
+        let waker = Arc::new(OnceLock::<rune::Waker>::new());
+        let wake: crate::Wake = {
+            let waker = waker.clone();
+            Arc::new(move || {
+                if let Some(wake) = waker.get() {
+                    wake();
+                }
+            })
+        };
         if settings.nickname.is_empty() {
             settings.nickname =
                 std::env::var("USERNAME").or_else(|_| std::env::var("USER")).unwrap_or_else(|_| "User".into());
         }
-        let playback = audio::Playback::new(ctx.clone());
-        let net = Net::spawn(ctx.clone(), playback.clone());
+        let hotkeys = crate::hotkey::Hotkeys::new(wake.clone());
+        let playback = audio::Playback::new(wake.clone());
+        let net = Net::spawn(wake.clone(), playback.clone());
         let voice = Voice::new(settings.audio.clone(), playback, net.voice_sink());
         let mut app = Self {
             net,
@@ -152,8 +174,7 @@ impl App {
             ping: None,
             tabs: base_tabs(),
             active_tab: 0,
-            input: String::new(),
-            markdown_cache: egui_commonmark::CommonMarkCache::default(),
+            input: rune::TextEdit::default(),
             files: files::Files::default(),
             focus_input: false,
             form: None,
@@ -175,18 +196,25 @@ impl App {
             whats_new: None,
             version: crate::update::VERSION,
             attention: false,
-            updater: crate::update::Updater::start(ctx.clone()),
+            updater: crate::update::Updater::start(wake.clone()),
             quit: false,
             sharing: None,
             watching: Vec::new(),
-            screen_wake,
+            sidebar: sidebar::Sidebar::default(),
+            wake,
+            waker,
+            wake_in: None,
+            scale: 1.0,
+            shown_title: String::new(),
             share_picker: None,
             share_sources: crate::screen::picker_sources,
             shelf: shelf::Shelf::new(),
             pressed: BTreeSet::new(),
             captured_keys: BTreeSet::new(),
             local_ptt: crate::ptt::Held::Up,
-            hotkeys: crate::hotkey::Hotkeys::new(),
+            hotkeys,
+            menu: None,
+            store: None,
         };
         app.sound_pack = Pack::open(app.settings.audio.sound_pack.as_deref());
         if let Some(l) = launch {
@@ -269,7 +297,9 @@ impl App {
         self.view.as_ref().and_then(|v| v.channels.get(&id)).map_or_else(|| "?".into(), |c| c.name.clone())
     }
 
-    fn shortcuts(&mut self) {
+    /// Runs the window shortcuts pressed since the last look; true when one ran.
+    fn shortcuts(&mut self) -> bool {
+        let ran = !self.pressed.is_empty();
         if self.pressed.remove(&Action::OpenConnect) && self.form.is_none() {
             self.open_connect_form();
         }
@@ -286,6 +316,7 @@ impl App {
         if self.pressed.remove(&Action::OpenSettings) && self.settings_dialog.is_none() {
             self.open_voice_settings();
         }
+        ran
     }
 }
 
@@ -317,18 +348,18 @@ impl App {
         }
     }
 
-    pub(crate) fn sync_hotkeys(&mut self, ctx: &egui::Context) {
+    /// Registers the background shortcuts the settings ask for; true when one changed.
+    pub(crate) fn sync_hotkeys(&mut self) -> bool {
         if !cfg!(windows) {
-            return;
+            return false;
         }
         let recording = self.capturing_binding();
         let settings = &self.settings;
-        if self.hotkeys.sync(|action| Self::hotkey_want(settings, recording, action)) {
-            ctx.request_repaint();
-        }
+        self.hotkeys.sync(|action| Self::hotkey_want(settings, recording, action))
     }
 
-    #[cfg(windows)]
+    /// Runs the background shortcut `id`, pressed while another app had
+    /// focus, if it still means what it did when it was registered.
     pub fn background_hotkey(&mut self, id: i32) -> bool {
         let Some((action, chord)) = self.hotkeys.resolve(id) else { return false };
         let current = self.settings.bindings.chord(action) == Some(chord);
@@ -354,29 +385,65 @@ fn manages(view: &ServerView, scope: Scope) -> bool {
 
 /// What the window shell needs from the app.
 impl App {
-    pub fn ui(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
-        self.poll_network(&ctx);
-        self.sync_screens();
-        self.poll_file_workers(&ctx);
-        self.sync_shelf(&ctx);
-        self.drive_audio(&ctx);
-        self.shortcuts();
-        self.sidebar(ui);
-        self.main_pane(ui);
-        self.connect_dialog(&ctx);
-        self.settings_dialog(&ctx);
-        self.poke_dialog(&ctx);
-        self.moderation_dialog(&ctx);
-        self.server_settings_dialog(&ctx);
-        self.poke_card(&ctx);
-        self.channel_dialog(&ctx);
-        self.file_detail(&ctx);
-        self.delete_dialog(&ctx);
-        self.cert_change_dialog(&ctx);
-        self.outdated_dialog(&ctx);
-        self.whats_new_dialog(&ctx);
-        self.sync_hotkeys(&ctx);
+    /// Saves the settings to `store` whenever they change, and on exit.
+    pub fn keep_settings_in(&mut self, store: crate::settings::Store) {
+        self.store = Some(store);
+    }
+
+    /// Writes the settings if they changed since the last save.
+    pub fn save_settings(&mut self) {
+        if let Some(store) = &mut self.store {
+            store.save(&self.settings);
+        }
+    }
+
+    pub fn set_scale(&mut self, scale: f32) {
+        self.scale = scale;
+    }
+
+    /// Everything that moves on its own: the network, screens, file workers,
+    /// audio, shortcuts pressed since the last look. True when anything the
+    /// window shows changed.
+    pub fn pump(&mut self) -> bool {
+        let mut changed = self.poll_network();
+        changed |= self.sync_screens();
+        changed |= self.poll_file_workers();
+        changed |= self.sync_shelf();
+        changed |= self.drive_audio();
+        changed |= self.shortcuts();
+        changed |= self.poll_share_picker();
+        changed |= self.close_stale_channel_dialog();
+        changed |= self.close_stale_moderation();
+        // The welcome screen shows the connect form until a server is saved.
+        if self.first_run() && self.form.is_none() {
+            self.open_connect_form();
+            changed = true;
+        }
+        // Reading a tab is what marks it read.
+        if self.shown_view().is_some() && !self.files.library_open {
+            let tab = &mut self.tabs[self.active_tab];
+            changed |= std::mem::take(&mut tab.unread) > 0;
+        }
+        changed |= self.sync_hotkeys();
+        while let Some(id) = self.hotkeys.next_press() {
+            changed |= self.background_hotkey(id);
+        }
+        changed
+    }
+
+    /// Hands the app Rune's waker: every thread the app started wakes the UI through it.
+    pub fn set_waker(&self, waker: rune::Waker) {
+        let _ = self.waker.set(waker);
+    }
+
+    /// Asks the shell to look again after `delay`, unless something sooner is due.
+    fn wake_after(&mut self, delay: Duration) {
+        self.wake_in = Some(self.wake_in.map_or(delay, |at| at.min(delay)));
+    }
+
+    /// The soonest a timer wants the UI to look again, once.
+    pub fn take_wake_in(&mut self) -> Option<Duration> {
+        self.wake_in.take()
     }
 
     /// True once after a poke arrived: the shell flashes the taskbar entry.
@@ -389,6 +456,15 @@ impl App {
             Some(v) => format!("{} — T7", v.info.name),
             None => "T7".to_owned(),
         }
+    }
+
+    /// The window's title, when it changed since the last call.
+    pub fn take_title_change(&mut self) -> Option<String> {
+        let title = self.title();
+        (title != self.shown_title).then(|| {
+            self.shown_title.clone_from(&title);
+            title
+        })
     }
 
     /// Shows `notice` on the start screens, then once in the Server tab when

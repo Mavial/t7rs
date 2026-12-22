@@ -62,7 +62,7 @@ pub enum Outcome {
     Uploaded,
     Saved,
     Video(tempfile::TempPath),
-    Preview(egui::ColorImage),
+    Preview(crate::rgba::Image),
     Canceled,
 }
 
@@ -352,7 +352,8 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         let poster =
             tokio::task::spawn_blocking(move || crate::image_preview::video_poster(&path)).await.unwrap().unwrap();
-        assert!(poster.width() > 1 && poster.height() > 1);
+        let [width, height] = poster.size;
+        assert!(width > 1 && height > 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

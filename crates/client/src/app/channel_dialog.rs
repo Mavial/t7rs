@@ -1,7 +1,11 @@
 //! Dialogs about one channel: creating or editing it and its permissions,
 //! joining with a password, deleting it, and claiming the server.
 
-use egui::{Align, Color32, CornerRadius, FontId, Layout, RichText, Sense, Stroke, vec2};
+use rune::{El, Transition, Tx, col, el, row, text};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, NumberField, NumberFieldState, SegmentedControl, Select, SelectAppearance,
+    SelectOption, Spinner, State, TextInput,
+};
 use t7_proto::model::ServerView;
 use t7_proto::perms::{Override, Perm, Perms, RoleId, Scope, Setting};
 use t7_proto::{
@@ -9,23 +13,20 @@ use t7_proto::{
     MAX_CHANNEL_TOPIC_LEN, PasswordChange,
 };
 
-use super::key_bindings::modal_closed;
+use super::root::{DialogKind, Ui};
 use super::server_settings::perm_label;
-use super::widgets::{
-    described_switch, dialog_footer, dialog_header, field, hint, paint_avatar, placeholder, row, section, text_input,
-};
+use super::widgets;
 use super::{App, default_channel_name, manages};
 use crate::bindings::Action;
-use crate::icons::Icon;
-use crate::theme::Btn;
-use crate::{icons, theme};
+use crate::icons::{self, Icon};
+use crate::theme::{self, kit, space};
 
 /// The channel-related dialog on screen, if any (one at a time).
 pub(super) enum ChannelDialog {
-    Form(ChannelForm),
-    Password { channel: ChannelId, name: String, password: String, focused: bool },
+    Form(Box<ChannelForm>),
+    Password { channel: ChannelId, name: String, password: rune::TextEdit },
     Delete { channel: ChannelId, name: String, sub_channels: Vec<String>, occupants: usize },
-    ClaimOwnership { token: String, focused: bool },
+    ClaimOwnership { token: rune::TextEdit },
 }
 
 impl ChannelDialog {
@@ -43,22 +44,25 @@ impl ChannelDialog {
 
 /// Creating (`editing: None`) or editing a channel.
 pub(super) struct ChannelForm {
-    editing: Option<ChannelId>,
-    parent: Option<ChannelId>,
+    pub(super) editing: Option<ChannelId>,
+    pub(super) parent: Option<ChannelId>,
     pub(super) kind: ChannelKind,
     pub(super) tab: FormTab,
-    pub(super) name: String,
-    topic: String,
+    pub(super) name: rune::TextEdit,
+    pub(super) topic: rune::TextEdit,
     pub(super) limited: bool,
-    limit: u32,
+    pub(super) limit: u32,
     /// Editing a channel that already has a password: keep protection on?
-    had_password: bool,
-    protected: bool,
-    password: String,
-    temporary: bool,
-    focused: bool,
+    pub(super) had_password: bool,
+    pub(super) protected: bool,
+    pub(super) password: rune::TextEdit,
+    pub(super) temporary: bool,
     pub(super) overrides: Vec<Override>,
-    permissions_role: RoleId,
+    pub(super) permissions_role: RoleId,
+    /// The size limit's field while it's being typed in; `limit` holds the number.
+    pub(super) limit_field: NumberFieldState,
+    /// Whether the permissions tab's role menu is open.
+    pub(super) role_menu: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -85,7 +89,8 @@ impl ChannelForm {
         changed.map(|o| C2S::SetOverride { channel, role: o.role, allow: o.allow(), deny: o.deny() }).collect()
     }
 
-    fn changed_settings(&self, saved: &[Override]) -> usize {
+    /// How many permission settings differ from the saved ones.
+    pub(super) fn changed_settings(&self, saved: &[Override]) -> usize {
         let roles = self.roles_touched(saved);
         let differ = |role| {
             let (now, was) = (override_of(&self.overrides, role), override_of(saved, role));
@@ -97,21 +102,21 @@ impl ChannelForm {
     fn settings(&self) -> ChannelSettings {
         let password = if self.had_password && !self.protected {
             PasswordChange::Remove
-        } else if self.password.is_empty() {
+        } else if self.password.text.is_empty() {
             PasswordChange::Keep
         } else {
-            PasswordChange::Set(self.password.clone())
+            PasswordChange::Set(self.password.text.clone())
         };
         ChannelSettings {
-            name: self.name.trim().to_owned(),
-            topic: self.topic.trim().to_owned(),
+            name: self.name.text.trim().to_owned(),
+            topic: self.topic.text.trim().to_owned(),
             max_clients: self.limited.then_some(self.limit),
             password,
         }
     }
 }
 
-fn kind_note(kind: ChannelKind) -> &'static str {
+pub(super) fn kind_note(kind: ChannelKind) -> &'static str {
     match kind {
         ChannelKind::Voice => "A place to talk. People join it from the tree.",
         ChannelKind::Lobby => "Joining it opens a temporary room in it that you own. Nobody stays in the lobby itself.",
@@ -119,193 +124,7 @@ fn kind_note(kind: ChannelKind) -> &'static str {
     }
 }
 
-/// The channel tab: name, topic, password and size limit. A category or lobby
-/// has only the first two, and only those who manage the channel change the
-/// last two.
-fn channel_fields(ui: &mut egui::Ui, form: &mut ChannelForm, cx: &FormContext) {
-    let name = field(
-        ui,
-        "Name",
-        text_input(&mut form.name).hint_text(placeholder("e.g. Squad")).char_limit(MAX_CHANNEL_NAME_LEN),
-    );
-    if !form.focused {
-        name.request_focus();
-        form.focused = true;
-    }
-    let topic = text_input(&mut form.topic).hint_text(placeholder("Optional")).char_limit(MAX_CHANNEL_TOPIC_LEN);
-    field(ui, "Topic", topic);
-    if form.kind != ChannelKind::Voice {
-        return;
-    }
-    ui.add_enabled_ui(cx.may_manage, |ui| {
-        if form.had_password {
-            theme::switch(ui, &mut form.protected, "Password protected");
-        }
-        if !form.had_password || form.protected {
-            let (label, note) = if form.had_password {
-                ("New password", "Empty keeps the current one")
-            } else {
-                ("Password", "Optional")
-            };
-            field(ui, label, text_input(&mut form.password).password(true).hint_text(placeholder(note)));
-        }
-        ui.add_space(4.0);
-        theme::switch(ui, &mut form.limited, "Limit how many can join");
-        if form.limited {
-            ui.horizontal(|ui| {
-                let limit = egui::DragValue::new(&mut form.limit).range(1..=1000);
-                ui.add_sized(vec2(70.0, theme::CONTROL_H), limit);
-                let color = if ui.is_enabled() { theme::TEXT_DIM } else { theme::TEXT_FAINT };
-                ui.label(RichText::new("people").color(color));
-            });
-            ui.add_space(4.0);
-        }
-    });
-    if form.editing.is_none() {
-        if cx.may_create_permanent {
-            described_switch(ui, &mut form.temporary, "Temporary", "Deleted when the last person leaves.");
-        } else {
-            hint(ui, "Temporary: deleted when the last person leaves. You'll move into it.");
-        }
-    }
-}
-
-fn permissions_tab(ui: &mut egui::Ui, view: &ServerView, channel: ChannelId, form: &mut ChannelForm) {
-    let (Some(roles), Some(saved)) = (&view.roles, view.channels.get(&channel)) else {
-        ui.add(egui::Spinner::new().size(18.0).color(theme::ACCENT_TEXT));
-        return;
-    };
-    if form.permissions_role != RoleId::EVERYONE && roles.role(form.permissions_role).is_none() {
-        form.permissions_role = RoleId::EVERYONE;
-    }
-    let mine = view.my_rank_in(channel);
-    let name = |role: RoleId| roles.role(role).map_or("Everyone", |r| r.name.as_str());
-    row(ui, "Role", |ui| {
-        let combo = egui::ComboBox::from_id_salt("override-role").selected_text(name(form.permissions_role));
-        combo.width(ui.available_width()).show_ui(ui, |ui| {
-            for role in roles.ranked.iter().map(|r| r.id).chain([RoleId::EVERYONE]) {
-                let set = form.overrides.iter().any(|o| o.role == role);
-                let label = if set { format!("{}  •", name(role)) } else { name(role).to_owned() };
-                ui.selectable_value(&mut form.permissions_role, role, label);
-            }
-        });
-    });
-    let editable = mine > roles.height(form.permissions_role);
-    ui.add_space(4.0);
-    if editable {
-        hint(ui, "A dash inherits from the channel above. The grey word is what that gives.");
-    } else {
-        hint(ui, "Only roles below yours can be changed.");
-    }
-    ui.add_space(6.0);
-
-    let here = ChannelInfo { overrides: form.overrides.clone(), ..saved.clone() };
-    let inherited = roles.inherited(form.permissions_role, &here, view);
-    let was = override_of(&saved.overrides, form.permissions_role);
-    let before = form.overrides.iter().find(|o| o.role == form.permissions_role).copied();
-    let mut set = before.unwrap_or(Override::inheriting(form.permissions_role));
-    ui.add_enabled_ui(editable, |ui| {
-        ui.spacing_mut().item_spacing.y = 0.0;
-        for perm in Perms::CHANNEL.iter() {
-            let mut setting = set.get(perm);
-            let line = ui.horizontal(|ui| {
-                ui.set_min_height(32.0);
-                ui.label(RichText::new(perm_label(perm)).color(theme::TEXT));
-                let (dot, _) = ui.allocate_exact_size(vec2(6.0, 6.0), Sense::hover());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    tri_state(ui, &mut setting, perm);
-                    if setting == Setting::Inherit {
-                        let gives = if inherited.has(perm) { "allowed" } else { "denied" };
-                        ui.label(RichText::new(gives).size(11.5).color(theme::TEXT_FAINT));
-                    }
-                });
-                dot
-            });
-            let rect = line.response.rect;
-            let p = ui.painter();
-            p.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, theme::BORDER));
-            if setting != was.get(perm) {
-                p.circle_filled(line.inner.center(), 3.0, theme::ACCENT_TEXT);
-            }
-            set.set(perm, setting);
-        }
-    });
-    if Some(set) != before && !(before.is_none() && set.is_empty()) {
-        form.overrides.retain(|o| o.role != form.permissions_role);
-        if !set.is_empty() {
-            form.overrides.push(set);
-        }
-    }
-}
-
-fn tri_state(ui: &mut egui::Ui, setting: &mut Setting, perm: Perm) {
-    let options = [
-        (Setting::Deny, Icon::Cross, theme::RED, "Deny"),
-        (Setting::Inherit, Icon::Dash, theme::TEXT, "Inherit"),
-        (Setting::Allow, Icon::Check, theme::GREEN, "Allow"),
-    ];
-    let segment = vec2(30.0, 22.0);
-    let (track, _) = ui.allocate_exact_size(vec2(segment.x * 3.0 + 4.0, segment.y + 4.0), Sense::hover());
-    ui.painter().rect(
-        track,
-        CornerRadius::same(theme::RADIUS),
-        theme::SURFACE,
-        Stroke::new(1.0, theme::BORDER),
-        egui::StrokeKind::Inside,
-    );
-    for (i, (option, icon, color, tip)) in options.into_iter().enumerate() {
-        let min = egui::pos2(track.left() + 2.0 + segment.x * i as f32, track.top() + 2.0);
-        let rect = egui::Rect::from_min_size(min, segment);
-        let resp = ui.interact(rect, ui.scope_id().with((perm.key(), i)), Sense::click()).on_hover_text(tip);
-        if resp.clicked() {
-            *setting = option;
-        }
-        let selected = *setting == option;
-        let fill = match (selected, option) {
-            (true, Setting::Inherit) => theme::SURFACE_ACTIVE,
-            (true, _) => color.gamma_multiply(0.2),
-            (false, _) if resp.hovered() => theme::SURFACE_HOVER,
-            (false, _) => Color32::TRANSPARENT,
-        };
-        let p = ui.painter();
-        p.rect_filled(rect, CornerRadius::same(theme::RADIUS - 2), fill);
-        let ink = if selected { color } else { theme::TEXT_FAINT };
-        icons::paint(p, egui::Rect::from_center_size(rect.center(), vec2(14.0, 14.0)), icon, ink);
-    }
-}
-
-fn moderator_list(ui: &mut egui::Ui, kind: ChannelKind, list: &[(Identity, Option<String>)]) -> Option<Identity> {
-    let joinable = kind != ChannelKind::Category;
-    if !joinable && list.is_empty() {
-        return None;
-    }
-    section(ui, "Moderators");
-    let mut removed = None;
-    if list.is_empty() {
-        hint(ui, "Nobody yet. Right-click someone in this channel to make them a moderator.");
-    }
-    for (identity, nickname) in list {
-        ui.horizontal(|ui| {
-            ui.set_min_height(32.0);
-            if let Some(name) = nickname {
-                let (rect, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
-                paint_avatar(ui.painter(), rect.center(), 10.0, name);
-                ui.label(RichText::new(name).color(theme::TEXT));
-            } else {
-                ui.label(RichText::new(identity.to_string()).font(FontId::monospace(12.5)).color(theme::TEXT_DIM));
-                ui.label(RichText::new("offline").size(11.5).color(theme::TEXT_FAINT));
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add(Btn::ghost("Remove").small()).clicked() {
-                    removed = Some(*identity);
-                }
-            });
-        });
-    }
-    removed
-}
-
-fn delete_note(sub_channels: &[String], occupants: usize, default: &str) -> String {
+pub(super) fn delete_note(sub_channels: &[String], occupants: usize, default: &str) -> String {
     let channels = match sub_channels {
         [] => String::new(),
         [one] => format!("{one} is deleted with it. "),
@@ -332,8 +151,11 @@ impl App {
         }
         if ch.has_password && !view.may_in(channel, Perm::Bypass) {
             let name = ch.name.clone();
-            self.channel_dialog =
-                Some(ChannelDialog::Password { channel, name, password: String::new(), focused: false });
+            self.channel_dialog = Some(ChannelDialog::Password {
+                channel,
+                name,
+                password: widgets::with_caret(rune::TextEdit::default()),
+            });
         } else {
             self.net.send(C2S::JoinChannel { channel, password: None });
         }
@@ -343,50 +165,56 @@ impl App {
         let parent_temporary =
             parent.and_then(|p| self.view.as_ref()?.channels.get(&p).map(|c| c.temporary)).unwrap_or(false);
         let permanent = self.view.as_ref().is_some_and(|v| manages(v, Scope::within(parent)));
-        self.channel_dialog = Some(ChannelDialog::Form(ChannelForm {
+        self.channel_dialog = Some(ChannelDialog::Form(Box::new(ChannelForm {
             editing: None,
             parent,
             kind: ChannelKind::Voice,
             tab: FormTab::Channel,
-            name: String::new(),
-            topic: String::new(),
+            name: widgets::with_caret(rune::TextEdit::default()),
+            topic: rune::TextEdit::default(),
             limited: false,
             limit: 5,
             had_password: false,
             protected: false,
-            password: String::new(),
+            password: rune::TextEdit::default(),
             temporary: !permanent || parent_temporary,
-            focused: false,
             overrides: Vec::new(),
             permissions_role: RoleId::EVERYONE,
-        }));
+            limit_field: NumberFieldState::empty(),
+            role_menu: false,
+        })));
     }
 
     pub(super) fn open_edit_channel(&mut self, channel: ChannelId) {
         let Some(view) = &self.view else { return };
         let Some(ch) = view.channels.get(&channel) else { return };
-        let tab = if view.may_rename(channel) { FormTab::Channel } else { FormTab::Permissions };
-        self.channel_dialog = Some(ChannelDialog::Form(ChannelForm {
+        let may_rename = view.may_rename(channel);
+        let tab = if may_rename { FormTab::Channel } else { FormTab::Permissions };
+        let mut name = rune::TextEdit::new(ch.name.clone());
+        name.focused = may_rename;
+        self.channel_dialog = Some(ChannelDialog::Form(Box::new(ChannelForm {
             editing: Some(channel),
             parent: ch.parent,
             kind: ch.kind,
             tab,
-            name: ch.name.clone(),
-            topic: ch.topic.clone(),
+            name,
+            topic: rune::TextEdit::new(ch.topic.clone()),
             limited: ch.max_clients.is_some(),
             limit: ch.max_clients.unwrap_or(5),
             had_password: ch.has_password,
             protected: ch.has_password,
-            password: String::new(),
+            password: rune::TextEdit::default(),
             temporary: ch.temporary,
-            focused: false,
             overrides: ch.overrides.clone(),
             permissions_role: RoleId::EVERYONE,
-        }));
+            limit_field: NumberFieldState::empty(),
+            role_menu: false,
+        })));
     }
 
     pub(super) fn open_claim_ownership(&mut self) {
-        self.channel_dialog = Some(ChannelDialog::ClaimOwnership { token: String::new(), focused: false });
+        self.channel_dialog =
+            Some(ChannelDialog::ClaimOwnership { token: widgets::with_caret(rune::TextEdit::default()) });
     }
 
     pub(super) fn open_delete_channel(&mut self, channel: ChannelId) {
@@ -401,10 +229,12 @@ impl App {
             .collect();
         self.channel_dialog = Some(ChannelDialog::Delete { channel, name: ch.name.clone(), sub_channels, occupants });
     }
+}
 
-    pub(super) fn channel_dialog(&mut self, ctx: &egui::Context) {
-        // A dialog about a channel that just disappeared (deleted, or an emptied
-        // temporary channel) closes by itself.
+impl App {
+    /// Closes a dialog about a channel that just disappeared (deleted, or an
+    /// emptied temporary channel); true when one closed.
+    pub(super) fn close_stale_channel_dialog(&mut self) -> bool {
         let about = match &self.channel_dialog {
             Some(ChannelDialog::Form(f)) => f.editing.or(f.parent),
             Some(ChannelDialog::Password { channel, .. } | ChannelDialog::Delete { channel, .. }) => Some(*channel),
@@ -414,89 +244,77 @@ impl App {
         if gone {
             self.channel_dialog = None;
         }
-        let Some(dialog) = &mut self.channel_dialog else { return };
-        let enter = dialog.submit_action().is_some_and(|action| self.pressed.remove(&action));
-        let view = self.view.as_ref();
-        let form_context = match dialog {
-            ChannelDialog::Form(form) => Some(FormContext::new(view, form)),
-            _ => None,
-        };
-        let mut reply = Reply::default();
-        let modal = theme::modal("channel-dialog").show(ctx, |ui| match dialog {
+        gone
+    }
+
+    /// Does what the dialog's main button says, then closes it. A dialog with
+    /// nothing filled in that needs it stays open.
+    pub(super) fn submit_channel_dialog(&mut self) {
+        let Some(dialog) = &self.channel_dialog else { return };
+        let mut send = Vec::new();
+        match dialog {
             ChannelDialog::Form(form) => {
-                ui.set_width(440.0);
-                let cx = form_context.as_ref().expect("made for the form");
-                channel_form(ui, view, form, cx, enter, &mut reply);
-            }
-            ChannelDialog::Password { channel, name, password, focused } => {
-                ui.set_width(380.0);
-                dialog_header(ui, &format!("Join {name}"), "This channel has a password.");
-                let edit = field(ui, "Password", text_input(password).password(true));
-                if !*focused {
-                    edit.request_focus();
-                    *focused = true;
+                if form.name.text.trim().is_empty() {
+                    return;
                 }
-                let ready = !password.is_empty();
-                dialog_footer(ui, |ui| {
-                    if ui.add_enabled(ready, Btn::primary("Join")).clicked() || (ready && enter) {
-                        reply.send.push(C2S::JoinChannel { channel: *channel, password: Some(password.clone()) });
+                let cx = FormContext::new(self.view.as_ref(), form);
+                let settings = form.settings();
+                match form.editing {
+                    Some(id) => {
+                        if cx.may_rename {
+                            send.push(C2S::EditChannel { id, settings });
+                        }
+                        send.extend(form.override_changes(id, cx.saved_overrides.as_deref().unwrap_or_default()));
                     }
-                    reply.close |= ui.add(Btn::secondary("Cancel")).clicked();
-                });
+                    None => send.push(C2S::CreateChannel {
+                        parent: form.parent,
+                        settings,
+                        temporary: form.temporary && form.kind == ChannelKind::Voice,
+                        kind: form.kind,
+                    }),
+                }
             }
-            ChannelDialog::Delete { channel, name, sub_channels, occupants } => {
-                ui.set_width(380.0);
-                let default = view.map_or_else(|| "the default channel".to_owned(), default_channel_name);
-                dialog_header(ui, &format!("Delete {name}?"), &delete_note(sub_channels, *occupants, &default));
-                dialog_footer(ui, |ui| {
-                    if ui.add(Btn::danger("Delete")).clicked() {
-                        reply.send.push(C2S::DeleteChannel { id: *channel });
-                    }
-                    reply.close |= ui.add(Btn::secondary("Cancel")).clicked();
-                });
+            ChannelDialog::Password { channel, password, .. } => {
+                if password.text.is_empty() {
+                    return;
+                }
+                send.push(C2S::JoinChannel { channel: *channel, password: Some(password.text.clone()) });
             }
-            ChannelDialog::ClaimOwnership { token, focused } => {
-                ui.set_width(420.0);
-                claim_ownership(ui, token, focused, enter, &mut reply);
+            ChannelDialog::Delete { channel, .. } => send.push(C2S::DeleteChannel { id: *channel }),
+            ChannelDialog::ClaimOwnership { token, .. } => {
+                let token = token.text.trim();
+                if token.is_empty() {
+                    return;
+                }
+                send.push(C2S::ClaimOwnership { token: token.to_owned() });
             }
-        });
-        if let Some(message) = reply.now {
+        }
+        for message in send {
             self.net.send(message);
         }
-        if !reply.send.is_empty() {
-            for msg in reply.send {
-                self.net.send(msg);
-            }
-            reply.close = true;
-        }
-        if reply.close || modal_closed(&modal, self.pressed.contains(&Action::DismissDialog)) {
-            self.channel_dialog = None;
-        }
+        self.channel_dialog = None;
+    }
+
+    /// Takes a moderator off the channel being edited, leaving the dialog open.
+    pub(super) fn remove_moderator(&mut self, identity: Identity) {
+        let Some(ChannelDialog::Form(form)) = &self.channel_dialog else { return };
+        let Some(channel) = form.editing else { return };
+        self.net.send(C2S::SetModerator { channel, identity, moderator: false });
     }
 }
 
-/// What a frame of the channel dialog asks for.
-#[derive(Default)]
-struct Reply {
-    /// Sent, and then the dialog closes.
-    send: Vec<C2S>,
-    /// Sent while the dialog stays open.
-    now: Option<C2S>,
-    close: bool,
-}
-
 /// What the channel form offers, worked out from the view before drawing it.
-struct FormContext {
-    may_create_permanent: bool,
-    may_rename: bool,
-    may_manage: bool,
-    saved_overrides: Option<Vec<Override>>,
+pub(super) struct FormContext {
+    pub(super) may_create_permanent: bool,
+    pub(super) may_rename: bool,
+    pub(super) may_manage: bool,
+    pub(super) saved_overrides: Option<Vec<Override>>,
     /// The channel's moderators, with nicknames for those online; `None`
     /// unless you may change them, which also adds the Permissions tab.
-    moderators: Option<Vec<(Identity, Option<String>)>>,
-    parent_name: Option<String>,
+    pub(super) moderators: Option<Vec<(Identity, Option<String>)>>,
+    pub(super) parent_name: Option<String>,
     /// The kinds a new channel may be; empty when there is no choice.
-    kinds: Vec<(ChannelKind, &'static str)>,
+    pub(super) kinds: Vec<(ChannelKind, &'static str)>,
 }
 
 impl FormContext {
@@ -540,104 +358,470 @@ impl FormContext {
     }
 }
 
+/// The open channel form, to edit from a handler.
+fn form_mut(app: &mut App) -> Option<&mut ChannelForm> {
+    match &mut app.channel_dialog {
+        Some(ChannelDialog::Form(form)) => Some(&mut **form),
+        _ => None,
+    }
+}
+
+impl App {
+    /// Sets what the channel being edited says about `perm` for `role`.
+    fn set_channel_override(&mut self, role: RoleId, perm: Perm, setting: Setting) {
+        let Some(form) = form_mut(self) else { return };
+        let mut set = override_of(&form.overrides, role);
+        set.set(perm, setting);
+        form.overrides.retain(|o| o.role != role);
+        if !set.is_empty() {
+            form.overrides.push(set);
+        }
+    }
+}
+
+/// Create, edit, join with a password, delete, or claim ownership.
+pub(super) fn channel_dialog(app: &App, ui: &mut Ui) {
+    let Some(dialog) = &app.channel_dialog else { return };
+    let kind = DialogKind::Channel;
+    match dialog {
+        ChannelDialog::Form(form) => channel_form(app, form, ui),
+        ChannelDialog::Password { name, password, .. } => {
+            let input = TextInput::new(password)
+                .secure()
+                .width(None)
+                .on_edit_opt(|app: &mut App| match &mut app.channel_dialog {
+                    Some(ChannelDialog::Password { password, .. }) => Some(password),
+                    _ => None,
+                })
+                .build(kit())
+                .key("dialog-channel-password");
+            let ready = !password.text.is_empty();
+            widgets::dialog(kind, &format!("Join {name}"))
+                .description("This channel has a password.")
+                .child(widgets::field("Password", input))
+                .footer(widgets::footer([widgets::cancel(kind), widgets::submit(kind, "Join", ready)]))
+                .build(kit(), ui.layer);
+        }
+        ChannelDialog::Delete { name, sub_channels, occupants, .. } => {
+            let default = app.view.as_ref().map_or_else(|| "the default channel".to_owned(), default_channel_name);
+            // Deleting has no shortcut, so the button acts itself.
+            let delete = widgets::danger("Delete")
+                .on_press(|app: &mut App| app.submit_channel_dialog())
+                .build(kit())
+                .key(format!("{}-submit", kind.key()));
+            widgets::dialog(kind, &format!("Delete {name}?"))
+                .description(delete_note(sub_channels, *occupants, &default))
+                .body_padded(false)
+                .footer(widgets::footer([widgets::cancel(kind), delete]))
+                .build(kit(), ui.layer);
+        }
+        ChannelDialog::ClaimOwnership { token, .. } => {
+            let input = TextInput::new(token)
+                .secure()
+                .placeholder("Paste the token from the server log")
+                .width(None)
+                .on_edit_opt(|app: &mut App| match &mut app.channel_dialog {
+                    Some(ChannelDialog::ClaimOwnership { token, .. }) => Some(token),
+                    _ => None,
+                })
+                .build(kit())
+                .key("dialog-channel-token");
+            let ready = !token.text.trim().is_empty();
+            widgets::dialog(kind, "Claim ownership")
+                .description(
+                    "The owner can do everything and hands out roles. The server prints a claim token in its \
+                     log until someone claims it. It works once.",
+                )
+                .child(widgets::field("Claim token", input))
+                .footer(widgets::footer([widgets::cancel(kind), widgets::submit(kind, "Claim", ready)]))
+                .build(kit(), ui.layer);
+        }
+    }
+}
+
 /// Creating or editing a channel: its settings, or its permissions and moderators.
-fn channel_form(
-    ui: &mut egui::Ui,
-    view: Option<&ServerView>,
-    form: &mut ChannelForm,
-    cx: &FormContext,
-    enter: bool,
-    reply: &mut Reply,
-) {
+fn channel_form(app: &App, form: &ChannelForm, ui: &mut Ui) {
+    let kind = DialogKind::Channel;
+    let cx = FormContext::new(app.view.as_ref(), form);
     let (noun, general) = match form.kind {
         ChannelKind::Voice => ("channel", "Channel"),
         ChannelKind::Category => ("category", "Category"),
         ChannelKind::Lobby => ("lobby", "Lobby"),
     };
     let title = match (&form.editing, &cx.parent_name) {
-        (Some(_), _) => format!("Edit {}", form.name),
+        (Some(_), _) => format!("Edit {}", form.name.text),
         (None, Some(parent)) => format!("New {noun} in {parent}"),
         (None, None) => format!("New {noun}"),
     };
-    dialog_header(ui, &title, "");
-    if cx.moderators.is_some() {
-        theme::segmented(ui, &mut form.tab, &[(FormTab::Channel, general), (FormTab::Permissions, "Permissions")]);
-        ui.add_space(14.0);
-    } else if cx.kinds.len() > 1 {
-        theme::segmented(ui, &mut form.kind, &cx.kinds);
-        ui.add_space(2.0);
-    }
-    let saved = cx.saved_overrides.as_deref().unwrap_or_default();
-    if let (FormTab::Permissions, Some((view, channel))) = (form.tab, view.zip(form.editing)) {
-        permissions_tab(ui, view, channel, form);
-        if let Some(list) = &cx.moderators
-            && let Some(identity) = moderator_list(ui, form.kind, list)
-        {
-            reply.now = Some(C2S::SetModerator { channel, identity, moderator: false });
-        }
-    } else {
-        if cx.kinds.len() > 1 || form.kind != ChannelKind::Voice {
-            hint(ui, kind_note(form.kind));
-            ui.add_space(12.0);
-        }
-        ui.add_enabled_ui(cx.may_rename, |ui| {
-            channel_fields(ui, form, cx);
-            if cx.may_rename && !cx.may_manage {
-                hint(ui, "As its moderator you can change the name and topic.");
-            }
-        });
-    }
-    let ready = !form.name.trim().is_empty();
-    let changes = if form.tab == FormTab::Permissions { form.changed_settings(saved) } else { 0 };
-    dialog_footer(ui, |ui| {
-        let label = if form.editing.is_some() { "Save" } else { "Create" };
-        if ui.add_enabled(ready, Btn::primary(label)).clicked() || (ready && enter) {
-            let settings = form.settings();
-            match form.editing {
-                Some(id) => {
-                    if cx.may_rename {
-                        reply.send.push(C2S::EditChannel { id, settings });
-                    }
-                    reply.send.extend(form.override_changes(id, saved));
+    let tabs = if cx.moderators.is_some() {
+        let picked = usize::from(form.tab == FormTab::Permissions);
+        let tabs = SegmentedControl::new(&[general, "Permissions"], Some(picked))
+            .key("channel-form-tab")
+            .label("Show")
+            .width(None)
+            .as_tabs()
+            .on_pick(|app: &mut App, i: usize, _: &mut Tx| {
+                if let Some(form) = form_mut(app) {
+                    form.tab = if i == 0 { FormTab::Channel } else { FormTab::Permissions };
                 }
-                None => reply.send.push(C2S::CreateChannel {
-                    parent: form.parent,
-                    settings,
-                    temporary: form.temporary && form.kind == ChannelKind::Voice,
-                    kind: form.kind,
-                }),
-            }
-        }
-        reply.close |= ui.add(Btn::secondary("Cancel")).clicked();
-        if changes > 0 {
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                let text = if changes == 1 { "1 change".to_owned() } else { format!("{changes} changes") };
-                ui.label(RichText::new(text).size(12.0).color(theme::TEXT_FAINT));
-            });
-        }
+            })
+            .build(kit());
+        Some(tabs)
+    } else if cx.kinds.len() > 1 {
+        let labels: Vec<&str> = cx.kinds.iter().map(|(_, label)| *label).collect();
+        let kinds: Vec<ChannelKind> = cx.kinds.iter().map(|(kind, _)| *kind).collect();
+        let picked = kinds.iter().position(|k| *k == form.kind);
+        let kinds = SegmentedControl::new(&labels, picked)
+            .key("channel-form-kind")
+            .label("Kind")
+            .width(None)
+            .on_pick(move |app: &mut App, i: usize, _: &mut Tx| {
+                if let Some(form) = form_mut(app) {
+                    form.kind = kinds[i];
+                }
+            })
+            .build(kit());
+        Some(kinds)
+    } else {
+        None
+    };
+
+    let saved = cx.saved_overrides.as_deref().unwrap_or_default();
+    let mut menus = Vec::new();
+    let permissions = app.view.as_ref().zip(form.editing).filter(|_| form.tab == FormTab::Permissions);
+    let body = if let Some((view, channel)) = permissions {
+        col()
+            .w_full()
+            .gap(space::MD)
+            .child(permissions_tab(view, channel, form, &mut menus))
+            .children(cx.moderators.as_deref().and_then(|list| moderator_list(form.kind, list)))
+    } else {
+        let note = (cx.kinds.len() > 1 || form.kind != ChannelKind::Voice).then(|| {
+            // The note follows the kind picked, so it changes with the picker.
+            widgets::hint(kind_note(form.kind))
+                .key(format!("channel-kind-note-{}", form.kind as u8))
+                .transition(Transition::opacity())
+        });
+        let moderator_note = (cx.may_rename && !cx.may_manage)
+            .then(|| widgets::hint("As its moderator you can change the name and topic."));
+        col().w_full().gap(space::LG).children(note).child(channel_fields(form, &cx)).children(moderator_note)
+    };
+
+    let ready = !form.name.text.trim().is_empty();
+    let changes = if form.tab == FormTab::Permissions { form.changed_settings(saved) } else { 0 };
+    let counted = (changes > 0).then(|| {
+        let words = if changes == 1 { "1 change".to_owned() } else { format!("{changes} changes") };
+        text(words)
+            .font(theme::text().small)
+            .color(kit().c.text_faint)
+            .key("channel-form-changes")
+            .transition(Transition::opacity())
     });
+    let label = if form.editing.is_some() { "Save" } else { "Create" };
+    let footer = row()
+        .w_full()
+        .gap(space::MD)
+        .items_center()
+        .children(counted)
+        .child(el().grow(1.0))
+        .child(widgets::cancel(kind))
+        .child(widgets::submit(kind, label, ready));
+    widgets::dialog(kind, &title)
+        .child(col().w_full().gap(space::LG).children(tabs).child(body))
+        .footer(footer)
+        .build(kit(), ui.layer);
+    // The role menu opens over the dialog, so it goes on the layer after it.
+    ui.layer.extend(menus);
 }
 
-fn claim_ownership(ui: &mut egui::Ui, token: &mut String, focused: &mut bool, enter: bool, reply: &mut Reply) {
-    dialog_header(
-        ui,
-        "Claim ownership",
-        "The owner can do everything and hands out roles. The server prints a claim token in its log until \
-         someone claims it. It works once.",
-    );
-    let edit = text_input(token).password(true).hint_text(placeholder("Paste the token from the server log"));
-    let edit = field(ui, "Claim token", edit);
-    if !*focused {
-        edit.request_focus();
-        *focused = true;
+/// The channel tab: name, topic, password and size limit. A category or lobby
+/// has only the first two, and only those who manage the channel change the
+/// last two.
+fn channel_fields(form: &ChannelForm, cx: &FormContext) -> El {
+    let name = TextInput::new(&form.name)
+        .placeholder("e.g. Squad")
+        .max_len(MAX_CHANNEL_NAME_LEN)
+        .width(None)
+        .disabled(!cx.may_rename)
+        .on_edit_opt(|app: &mut App| form_mut(app).map(|form| &mut form.name))
+        .build(kit())
+        .key("channel-name");
+    let topic = TextInput::new(&form.topic)
+        .placeholder("Optional")
+        .max_len(MAX_CHANNEL_TOPIC_LEN)
+        .width(None)
+        .disabled(!cx.may_rename)
+        .on_edit_opt(|app: &mut App| form_mut(app).map(|form| &mut form.topic))
+        .build(kit())
+        .key("channel-topic");
+    let mut fields =
+        col().w_full().gap(space::LG).child(widgets::field("Name", name)).child(widgets::field("Topic", topic));
+    if form.kind != ChannelKind::Voice {
+        return fields;
     }
-    let ready = !token.trim().is_empty();
-    dialog_footer(ui, |ui| {
-        if ui.add_enabled(ready, Btn::primary("Claim")).clicked() || (ready && enter) {
-            reply.send.push(C2S::ClaimOwnership { token: token.trim().to_owned() });
-        }
-        reply.close |= ui.add(Btn::secondary("Cancel")).clicked();
+    let manage = cx.may_manage;
+    if form.had_password {
+        let protect = widgets::switch_row(
+            "channel-protected",
+            "Password protected",
+            None,
+            form.protected,
+            manage,
+            |app: &mut App| {
+                if let Some(form) = form_mut(app) {
+                    form.protected = !form.protected;
+                }
+            },
+        );
+        fields = fields.child(protect);
+    }
+    if !form.had_password || form.protected {
+        let (label, note) =
+            if form.had_password { ("New password", "Empty keeps the current one") } else { ("Password", "Optional") };
+        let password = TextInput::new(&form.password)
+            .secure()
+            .placeholder(note)
+            .width(None)
+            .disabled(!manage)
+            .on_edit_opt(|app: &mut App| form_mut(app).map(|form| &mut form.password))
+            .build(kit())
+            .key("channel-password");
+        // Turning protection back on brings the field back in.
+        fields = fields.child(
+            widgets::field(label, password)
+                .key("channel-password-field")
+                .transition(Transition::opacity().combined(Transition::offset(0.0, -6.0))),
+        );
+    }
+    let limit = widgets::switch_row(
+        "channel-limited",
+        "Limit how many can join",
+        None,
+        form.limited,
+        manage,
+        |app: &mut App| {
+            if let Some(form) = form_mut(app) {
+                form.limited = !form.limited;
+            }
+        },
+    );
+    fields = fields.child(limit);
+    if form.limited {
+        let number = NumberField::new(&form.limit_field)
+            .label("Most people")
+            .range(1.0..=1000.0)
+            .integer()
+            .stepper(true)
+            .width(Some(110.0))
+            .controlled_value(Some(f64::from(form.limit)))
+            .disabled(!manage)
+            .on_edit_opt(|app: &mut App| form_mut(app).map(|form| &mut form.limit_field))
+            .on_change(|app: &mut App, value: Option<f64>| {
+                if let (Some(form), Some(value)) = (form_mut(app), value) {
+                    // In range and whole, as the field allows.
+                    form.limit = value.clamp(1.0, 1000.0) as u32;
+                }
+            })
+            .build(kit())
+            .key("channel-limit");
+        let ink = if manage { kit().c.text_muted } else { kit().c.text_faint };
+        // The number slides in under the switch that asked for it.
+        let line = row()
+            .gap(space::MD)
+            .items_center()
+            .child(number)
+            .child(text("people").font(theme::text().body).color(ink))
+            .key("channel-limit-row")
+            .transition(Transition::opacity().combined(Transition::offset(0.0, -6.0)));
+        fields = fields.child(line);
+    }
+    if form.editing.is_none() {
+        fields = if cx.may_create_permanent {
+            let temporary = widgets::switch_row(
+                "channel-temporary",
+                "Temporary",
+                Some("Deleted when the last person leaves."),
+                form.temporary,
+                true,
+                |app: &mut App| {
+                    if let Some(form) = form_mut(app) {
+                        form.temporary = !form.temporary;
+                    }
+                },
+            );
+            fields.child(temporary)
+        } else {
+            fields.child(widgets::hint("Temporary: deleted when the last person leaves. You'll move into it."))
+        };
+    }
+    fields
+}
+
+/// What the channel says about each permission for one role, picked from a menu.
+fn permissions_tab(view: &ServerView, channel: ChannelId, form: &ChannelForm, menus: &mut Vec<El>) -> El {
+    let (Some(roles), Some(saved)) = (&view.roles, view.channels.get(&channel)) else {
+        return Spinner::new().size(18.0).build(kit());
+    };
+    // A role deleted while the dialog is open falls back to Everyone.
+    let role = Some(form.permissions_role).filter(|&r| roles.role(r).is_some()).unwrap_or(RoleId::EVERYONE);
+    let name = |role: RoleId| roles.role(role).map_or("Everyone", |r| r.name.as_str());
+    let options: Vec<SelectOption> = roles
+        .ranked
+        .iter()
+        .map(|r| r.id)
+        .chain([RoleId::EVERYONE])
+        .map(|id| {
+            let set = form.overrides.iter().any(|o| o.role == id);
+            let label = if set { format!("{}  •", name(id)) } else { name(id).to_owned() };
+            SelectOption::new(id.0.to_string(), label)
+        })
+        .collect();
+    let picker = Select::options("channel-permissions-role", &options)
+        .label("Role")
+        .current(Some(&role.0.to_string()))
+        .current_label(Some(name(role)))
+        .appearance(SelectAppearance::Field)
+        .fill()
+        .open(form.role_menu)
+        .on_toggle(|app: &mut App| {
+            if let Some(form) = form_mut(app) {
+                form.role_menu = !form.role_menu;
+            }
+        })
+        .on_close(|app: &mut App| {
+            if let Some(form) = form_mut(app) {
+                form.role_menu = false;
+            }
+        })
+        .on_choose(|app: &mut App, id: &str, _: &mut Tx| {
+            if let (Some(form), Ok(id)) = (form_mut(app), id.parse()) {
+                form.permissions_role = RoleId(id);
+                form.role_menu = false;
+            }
+        })
+        .build(kit(), menus);
+    let editable = view.my_rank_in(channel) > roles.height(role);
+    let note = if editable {
+        "A dash inherits from the channel above. The grey word is what that gives."
+    } else {
+        "Only roles below yours can be changed."
+    };
+    let here = ChannelInfo { overrides: form.overrides.clone(), ..saved.clone() };
+    let inherited = roles.inherited(role, &here, view);
+    let was = override_of(&saved.overrides, role);
+    let now = override_of(&form.overrides, role);
+    let rows = Perms::CHANNEL.iter().map(|perm| {
+        let setting = now.get(perm);
+        let gives = (setting == Setting::Inherit).then(|| if inherited.has(perm) { "allowed" } else { "denied" });
+        permission_row(perm, setting, gives, setting != was.get(perm), editable, role)
     });
+    // Each role's settings are a new list: picking another role fades it in.
+    let list =
+        col().w_full().children(rows).key(format!("channel-permissions-{}", role.0)).transition(Transition::opacity());
+    col().w_full().gap(space::SM).child(widgets::field("Role", picker)).child(widgets::hint(note)).child(list)
+}
+
+/// One permission: its name, a dot when it differs from what's saved, what
+/// inheriting gives, and deny / inherit / allow.
+fn permission_row(
+    perm: Perm,
+    setting: Setting,
+    gives: Option<&str>,
+    changed: bool,
+    editable: bool,
+    role: RoleId,
+) -> El {
+    let c = &kit().c;
+    const SETTINGS: [Setting; 3] = [Setting::Deny, Setting::Inherit, Setting::Allow];
+    let picked = SETTINGS.iter().position(|s| *s == setting);
+    let mut tri = SegmentedControl::new(&["Deny", "Inherit", "Allow"], picked)
+        .key(format!("perm-{}", perm.key()))
+        .label(perm_label(perm))
+        .icon_only(true)
+        .segment_size(30.0, 24.0)
+        .icon_with(0, |ink| icons::icon(Icon::Cross, 14.0, ink))
+        .icon_with(1, |ink| icons::icon(Icon::Dash, 14.0, ink))
+        .icon_with(2, |ink| icons::icon(Icon::Check, 14.0, ink))
+        .help(0, "Deny")
+        .help(1, "Inherit")
+        .help(2, "Allow")
+        .segment_active_tint(0, c.danger.bg, c.danger.fg)
+        .segment_active_tint(2, c.success.bg, c.success.fg)
+        .on_pick(move |app: &mut App, i: usize, _: &mut Tx| app.set_channel_override(role, perm, SETTINGS[i]));
+    if !editable {
+        for i in 0..SETTINGS.len() {
+            tri = tri.segment_state(i, State::Disabled);
+        }
+    }
+    let ink = if editable { c.text_base } else { c.text_faint };
+    // The dot pops in on the first change and out when it's put back.
+    let dot = changed.then(|| {
+        widgets::dot(c.text_accent, 6.0)
+            .key(format!("perm-{}-changed", perm.key()))
+            .transition(Transition::scale(0.2).allow_small_scale().combined(Transition::opacity()))
+    });
+    let gives = gives.map(|word| {
+        text(word.to_owned())
+            .font(rune::TextStyle { size: 11.5, ..theme::text().small })
+            .color(c.text_faint)
+            .key(format!("perm-{}-gives", perm.key()))
+            .transition(Transition::opacity())
+    });
+    row()
+        .w_full()
+        .min_h(34.0)
+        .gap(space::MD)
+        .items_center()
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_muted)
+        .child(text(perm_label(perm)).font(theme::text().body).color(ink))
+        .children(dot)
+        .child(el().grow(1.0))
+        .children(gives)
+        .child(tri.build(kit()))
+}
+
+/// The channel's moderators, each with a button that takes them off. A
+/// category nobody moderates shows nothing.
+fn moderator_list(kind: ChannelKind, list: &[(Identity, Option<String>)]) -> Option<El> {
+    if kind == ChannelKind::Category && list.is_empty() {
+        return None;
+    }
+    let c = &kit().c;
+    let empty = list
+        .is_empty()
+        .then(|| widgets::hint("Nobody yet. Right-click someone in this channel to make them a moderator."));
+    let rows = list.iter().map(|(identity, nickname)| {
+        let who = match nickname {
+            Some(name) => row()
+                .gap(space::MD)
+                .items_center()
+                .child(widgets::avatar(name, 20.0))
+                .child(text(name.clone()).font(theme::text().body).color(c.text_base)),
+            None => row()
+                .gap(space::MD)
+                .items_center()
+                .child(text(identity.to_string()).font(theme::text().mono).color(c.text_muted))
+                .child(text("offline").font(theme::text().small).color(c.text_faint)),
+        };
+        let identity = *identity;
+        let remove = Button::new("Remove")
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(move |app: &mut App| app.remove_moderator(identity))
+            .build(kit());
+        // A moderator taken off folds away once the server agrees.
+        row()
+            .w_full()
+            .min_h(32.0)
+            .gap(space::MD)
+            .items_center()
+            .child(who)
+            .child(el().grow(1.0))
+            .child(remove)
+            .key(format!("moderator-{identity}"))
+            .transition(Transition::opacity().combined(Transition::offset(0.0, -4.0)))
+    });
+    Some(col().w_full().gap(space::XS).child(widgets::section("Moderators")).children(empty).children(rows))
 }
 
 #[cfg(test)]
@@ -657,17 +841,18 @@ mod tests {
             parent: None,
             kind: ChannelKind::Voice,
             tab: FormTab::Permissions,
-            name: "Staff".into(),
-            topic: String::new(),
+            name: rune::TextEdit::new("Staff"),
+            topic: rune::TextEdit::default(),
             limited: false,
             limit: 5,
             had_password: false,
             protected: false,
-            password: String::new(),
+            password: rune::TextEdit::default(),
             temporary: false,
-            focused: false,
             overrides: saved.to_vec(),
             permissions_role: RoleId::EVERYONE,
+            limit_field: NumberFieldState::empty(),
+            role_menu: false,
         };
         assert_eq!(form.override_changes(4, &saved), []);
         assert_eq!(form.changed_settings(&saved), 0);
@@ -677,6 +862,34 @@ mod tests {
         let cleared = Override::inheriting(RoleId::MODERATOR);
         assert_eq!(form.override_changes(4, &saved), [set(cleared), set(dj)]);
         assert_eq!(form.changed_settings(&saved), 2);
+    }
+
+    #[test]
+    fn creating_a_channel_sends_what_was_typed() {
+        use super::super::harness::{LARGE, click, connected, runtime, settle, type_text};
+        let mut app = connected();
+        app.open_create_channel(Some(2));
+        let mut rt = runtime(app, LARGE);
+        settle(&mut rt);
+        click(&mut rt, "channel-name");
+        type_text(&mut rt, "Squad");
+        click(&mut rt, "channel-topic");
+        type_text(&mut rt, "Duos only");
+        click(&mut rt, "channel-password");
+        type_text(&mut rt, "hunter2");
+        click(&mut rt, "channel-limited-switch");
+        click(&mut rt, "channel-temporary-switch");
+        settle(&mut rt);
+        click(&mut rt, "dialog-channel-submit");
+        let settings = ChannelSettings {
+            name: "Squad".into(),
+            topic: "Duos only".into(),
+            max_clients: Some(5),
+            password: PasswordChange::Set("hunter2".into()),
+        };
+        let create = C2S::CreateChannel { parent: Some(2), settings, temporary: true, kind: ChannelKind::Voice };
+        assert_eq!(rt.state.net.said.lock().unwrap().last(), Some(&create));
+        assert!(rt.state.channel_dialog.is_none(), "the dialog closes once it's sent");
     }
 
     #[test]
@@ -692,5 +905,26 @@ mod tests {
             delete_note(&names(&["A", "B", "C", "D"]), 1, "Lobby"),
             "A, B and 2 more are deleted with it. The person inside moves to Lobby."
         );
+    }
+
+    #[test]
+    fn a_channel_dialog_opens_with_the_caret_in_its_first_field() {
+        use super::super::harness::{LARGE, connected, runtime, settle, type_text};
+        let mut rt = runtime(connected(), LARGE);
+        settle(&mut rt);
+        rt.state.open_create_channel(Some(2));
+        settle(&mut rt);
+        type_text(&mut rt, "Squad");
+        let Some(ChannelDialog::Form(form)) = &rt.state.channel_dialog else { panic!("the form is open") };
+        assert_eq!(form.name.text, "Squad", "typing right away names the channel");
+        rt.state.channel_dialog = None;
+        settle(&mut rt);
+        rt.state.open_claim_ownership();
+        settle(&mut rt);
+        type_text(&mut rt, "t0ken");
+        let Some(ChannelDialog::ClaimOwnership { token, .. }) = &rt.state.channel_dialog else {
+            panic!("the claim is open")
+        };
+        assert_eq!(token.text, "t0ken", "the hidden token field takes the paste right away");
     }
 }

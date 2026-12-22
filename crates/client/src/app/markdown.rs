@@ -1,65 +1,48 @@
-use egui::vec2;
-use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use egui_extras::syntax_highlighting::{CodeTheme, highlight};
+//! Chat text as Markdown: what a message's body holds once parsed, where a
+//! draft's cursor sits, and rich clipboard text turned back into Markdown.
+
 use htmd::element_handler::{HandlerResult, Handlers};
 use markup5ever_rcdom::{Node, NodeData};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
-use std::time::Duration;
+use rune::{El, Tx, col, el, text};
+use rune_kit::{CopyButton, Markdown};
 use ureq::http::Uri;
 
-use super::widgets::icon_button;
-use crate::icons::Icon;
-use crate::{image_preview, theme};
+use super::App;
+use super::chat::edited_note;
+use crate::image_preview;
+use crate::theme::{self, kit};
 
+/// A message body ready to show.
 pub(super) struct Body {
+    /// Markdown, with each code block swapped for an HTML comment naming it.
     pub text: String,
+    /// The Markdown drawn: chat line breaks kept and images as links below
+    /// their preview, code blocks in place.
+    pub markdown: String,
     pub link: Option<Uri>,
-    rich: bool,
-    render_blocks: Option<Box<egui_commonmark::RenderHtmlFn>>,
+    /// False when the text shows as typed, with no Markdown.
+    pub rich: bool,
 }
 
 impl Body {
     pub fn plain(text: String) -> Self {
-        Self { text, link: None, rich: false, render_blocks: None }
+        Self { markdown: String::new(), text, link: None, rich: false }
     }
 
     pub fn parse(mut text: String) -> Self {
         let mut rich = false;
-        let mut code = None;
-        let mut snippets = Vec::new();
+        let mut in_code = false;
         let mut link = None;
         let mut edits = Vec::new();
         let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-        for (event, mut range) in Parser::new_ext(&text, options).into_offset_iter() {
+        for (event, range) in Parser::new_ext(&text, options).into_offset_iter() {
             match event {
-                Event::Start(Tag::CodeBlock(kind)) => {
+                Event::Start(Tag::CodeBlock(_)) => {
                     rich = true;
-                    code = Some((kind, String::new()));
+                    in_code = true;
                 }
-                Event::End(TagEnd::CodeBlock) => {
-                    let (kind, contents) = code.take().expect("paired code block events");
-                    let lang = match kind {
-                        CodeBlockKind::Fenced(info) => info.split_whitespace().next().unwrap_or("").to_owned(),
-                        CodeBlockKind::Indented => {
-                            // The parser's range begins after the four columns that introduce
-                            // indented code. Remove those too, retaining any quote/list prefix.
-                            let mut columns = 0;
-                            for c in text[..range.start].chars().rev() {
-                                match c {
-                                    ' ' => columns += 1,
-                                    '\t' => columns = 4,
-                                    _ => break,
-                                }
-                                range.start -= 1;
-                                if columns == 4 {
-                                    break;
-                                }
-                            }
-                            String::new()
-                        }
-                    };
-                    snippets.push((range, lang, contents));
-                }
+                Event::End(TagEnd::CodeBlock) => in_code = false,
                 Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
                     rich = true;
                     if link.is_none() {
@@ -69,175 +52,65 @@ impl Body {
                         edits.push(image_to_link_below_preview(range.start));
                     }
                 }
-                Event::Text(s) if code.is_none() => {
+                Event::Text(s) if !in_code => {
                     rich |= s.as_ref() != &text[range];
                     if link.is_none() {
                         link = s.split_whitespace().find_map(image_preview::link);
                     }
                 }
-                Event::Text(s) => code.as_mut().expect("inside code block").1.push_str(&s),
                 Event::SoftBreak => edits.push((range, "\\\n".to_owned())),
-                Event::Start(Tag::Paragraph) | Event::End(_) => {}
+                // Code text is the code block's, already counted as rich.
+                Event::Text(_) | Event::Start(Tag::Paragraph) | Event::End(_) => {}
                 _ => rich = true,
             }
         }
-        // The viewer exposes a custom block hook for HTML. Stand-ins retain the surrounding
-        // Markdown document, including lists, quotes and link definitions across snippets.
-        let render_blocks = (!snippets.is_empty()).then(|| {
-            let mut marker = "<!--t7-code".to_owned();
-            while text.contains(&marker) {
-                marker.push('_');
+        let mut markdown = String::new();
+        if rich {
+            markdown.clone_from(&text);
+            for (range, replacement) in edits.iter().rev() {
+                markdown.replace_range(range.clone(), replacement);
             }
-            for (index, (range, _, _)) in snippets.iter().enumerate() {
-                let newline = if text[range.clone()].ends_with('\n') { "\n" } else { "" };
-                edits.push((range.clone(), format!("{marker}{index}-->{newline}")));
-            }
-            edits.sort_by_key(|(range, _)| range.start);
-            Box::new(move |ui: &mut egui::Ui, html: &str| {
-                if let Some((_, lang, contents)) = html
-                    .trim()
-                    .strip_prefix(&marker)
-                    .and_then(|s| s.strip_suffix("-->"))
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .and_then(|i| snippets.get(i))
-                {
-                    code_block(ui, lang, contents);
-                } else {
-                    ui.label(html);
-                }
-            }) as Box<egui_commonmark::RenderHtmlFn>
-        });
+        }
         if rich {
             for (range, replacement) in edits.into_iter().rev() {
                 text.replace_range(range, &replacement);
             }
         }
-        Self { text, link, rich, render_blocks }
+        Self { text, markdown, link, rich }
     }
+}
 
-    /// Draws the text, with `edited` after its last line in small type.
-    pub fn show(&self, ui: &mut egui::Ui, cache: &mut CommonMarkCache, edited: Option<&str>) {
-        let note = |ui: &egui::Ui, edited: &str| {
-            ui.painter().layout_no_wrap(edited.to_owned(), egui::FontId::proportional(11.0), theme::TEXT_FAINT)
+/// Draws a message body: its Markdown when it has any, else the text as
+/// typed. `edited` follows the text's last line in small type, or sits under
+/// it when it doesn't fit or the body has Markdown.
+pub(super) fn show(body: &Body, edited: Option<&str>) -> El {
+    const GAP: f32 = 6.0;
+    if !body.rich {
+        let said = text(body.text.clone()).font(theme::text().body).color(kit().c.text_base).wrap().selectable(true);
+        let said = match edited {
+            Some(edited) => said.trailing_on_last_line(GAP, edited_note(edited)),
+            None => said,
         };
-        if self.rich {
-            ui.scope(|ui| {
-                ui.style_mut().interaction.selectable_labels = true;
-                ui.visuals_mut().extreme_bg_color = theme::SURFACE_HOVER;
-                ui.style_mut().url_in_tooltip = true;
-                CommonMarkViewer::new().render_html_fn(self.render_blocks.as_deref()).show(ui, cache, &self.text);
-            });
-            if let Some(edited) = edited {
-                let galley = note(ui, edited);
-                let (rect, _) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
-                ui.painter().galley(rect.min, galley, theme::TEXT_FAINT);
-            }
-            return;
-        }
-        let width = ui.available_width();
-        let text = ui.painter().layout(self.text.clone(), egui::FontId::proportional(14.0), theme::TEXT, width);
-        let label = ui.add(egui::Label::new(text.clone()).selectable(true));
-        let Some(edited) = edited else { return };
-        let galley = note(ui, edited);
-        const GAP: f32 = 6.0;
-        let last = text.rows.last().map(egui::epaint::text::PlacedRow::rect);
-        if let Some(row) = last.filter(|row| row.right() + GAP + galley.size().x <= width) {
-            // On the last line's baseline, as near as two sizes allow.
-            let pos = label.rect.min + vec2(row.right() + GAP, row.bottom() - galley.size().y - 1.5);
-            ui.painter().galley(pos, galley, theme::TEXT_FAINT);
-        } else {
-            let (rect, _) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
-            ui.painter().galley(rect.min, galley, theme::TEXT_FAINT);
-        }
+        // As wide as its text, so "edited" follows the words rather than the column's edge.
+        return col().w_full().items_start().child(said);
     }
-}
-
-fn code_block(ui: &mut egui::Ui, language: &str, code: &str) {
-    let width = ui.available_width();
-    ui.vertical(|ui| {
-        ui.set_width(width);
-        ui.add_space(3.0);
-        egui::Frame::new()
-            .fill(theme::SURFACE)
-            .stroke(egui::Stroke::new(1.0, theme::BORDER))
-            .corner_radius(6)
-            .inner_margin(egui::Margin::symmetric(8, 4))
-            .show(ui, |ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                    let id = ui.next_auto_id().with(("copied-code", code));
-                    let now = ui.input(|i| i.time);
-                    let until = ui.data(|d| d.get_temp::<f64>(id));
-                    let (icon, tip) = if let Some(until) = until.filter(|until| now < *until) {
-                        ui.ctx().request_repaint_after(Duration::from_secs_f64(until - now));
-                        (Icon::Check, "Copied")
-                    } else {
-                        (Icon::Copy, "Copy code")
-                    };
-                    let copy = icon_button(ui, icon, tip);
-                    copy.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
-                    if copy.clicked() {
-                        ui.ctx().copy_text(code.to_owned());
-                        ui.data_mut(|d| d.insert_temp(id, now + 1.2));
-                        ui.ctx().request_repaint();
-                    }
-                    let width = ui.available_width();
-                    ui.vertical(|ui| {
-                        ui.set_width(width);
-                        ui.add_space(4.0);
-                        let job = highlight(
-                            ui.ctx(),
-                            ui.style(),
-                            &CodeTheme::dark(13.0),
-                            code.strip_suffix('\n').unwrap_or(code),
-                            language,
-                        );
-                        ui.add(egui::Label::new(job).selectable(true).wrap());
-                    });
-                });
-            });
-        ui.add_space(3.0);
-    });
-}
-
-pub(super) fn draft_galley(ui: &egui::Ui, text: &dyn egui::TextBuffer, width: f32) -> std::sync::Arc<egui::Galley> {
-    use egui::text::{LayoutJob, TextFormat};
-    let draft = text.as_str();
-    let font = egui::FontId::proportional(14.0);
-    if !draft.contains("```") && !draft.contains("~~~") {
-        return ui.painter().layout(draft.to_owned(), font, theme::TEXT, width);
-    }
-    let prose = TextFormat::simple(font, theme::TEXT);
-    let fence = TextFormat::simple(egui::FontId::monospace(14.0), theme::TEXT_DIM);
-    let mut job = LayoutJob::default();
-    let mut pos = 0;
-    let mut language = None;
-    for (event, range) in Parser::new(draft).into_offset_iter() {
-        match event {
-            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
-                language = Some(info);
-                job.append(&draft[pos..range.start], 0.0, prose.clone());
-                pos = range.start;
+    let markdown = Markdown::new(body.markdown.clone())
+        .selectable(true)
+        .code_frame(|card: El, frame: &rune_kit::markdown::CodeFrame<'_>| {
+            let mut code = frame.source.to_owned();
+            if !code.ends_with('\n') {
+                code.push('\n');
             }
-            Event::Text(_) if language.is_some() => {
-                job.append(&draft[pos..range.start], 0.0, fence.clone());
-                let lang = language.as_deref().and_then(|s| s.split_whitespace().next()).unwrap_or("");
-                let highlighted = highlight(ui.ctx(), ui.style(), &CodeTheme::dark(14.0), &draft[range.clone()], lang);
-                for section in highlighted.sections {
-                    let bytes = section.byte_range.start.into()..section.byte_range.end.into();
-                    job.append(&highlighted.text[bytes], section.leading_space, section.format);
-                }
-                pos = range.end;
+            let copy = CopyButton::new(code).label("Copy code").copied_label("Copied").help("Copy code").build(kit());
+            el().w_full().child(card).child(el().pin(None, Some(4.0), Some(4.0), None).child(copy))
+        })
+        .on_link_tx(|_app: &mut App, url: &str, tx: &mut Tx| {
+            if let Err(error) = tx.open_url(url) {
+                tracing::warn!("opening {url}: {error}");
             }
-            Event::End(TagEnd::CodeBlock) if language.take().is_some() => {
-                job.append(&draft[pos..range.end], 0.0, fence.clone());
-                pos = range.end;
-            }
-            _ => {}
-        }
-    }
-    job.append(&draft[pos..], 0.0, prose);
-    job.wrap.max_width = width;
-    ui.painter().layout_job(job)
+        });
+    // Paragraphs span the column, so "edited" goes under the last block, as it always did.
+    col().w_full().child(markdown.build(kit()).w_full()).children(edited.map(edited_note))
 }
 
 pub(super) fn in_fenced_code(draft: &str, cursor: usize) -> bool {
@@ -279,11 +152,9 @@ pub(super) fn in_code(draft: &str, cursor: usize) -> bool {
     })
 }
 
-pub(super) fn rich_paste(plain: &str) -> Option<String> {
-    let mut clipboard = arboard::Clipboard::new().ok()?;
-    let html = clipboard.get().html().ok()?;
-    let html_is_from_same_copy = clipboard.get_text().ok()?.replace("\r\n", "\n") == plain;
-    html_is_from_same_copy.then(|| from_html(&html)).flatten()
+/// Markdown for what the clipboard holds as HTML, when it holds any.
+pub(super) fn rich_paste(content: &rune::ClipboardContent) -> Option<String> {
+    from_html(content.html()?)
 }
 
 fn image_to_link_below_preview(bang: usize) -> (std::ops::Range<usize>, String) {
@@ -380,8 +251,8 @@ mod tests {
             ("```\na\n```\n```\nb\n```", 2),
         ] {
             let body = Body::parse(source.into());
-            let blocks = Parser::new(&body.text).filter(|event| matches!(event, Event::Html(_))).count();
-            assert_eq!(blocks, count, "{}", body.text);
+            let blocks = Parser::new(&body.markdown).filter(|e| matches!(e, Event::Start(Tag::CodeBlock(_)))).count();
+            assert_eq!(blocks, count, "{}", body.markdown);
         }
     }
 

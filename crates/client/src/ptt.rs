@@ -1,14 +1,14 @@
 //! Push-to-talk keys. Keys are stored as Windows virtual-key codes, which the
 //! capture thread can poll globally (while a game has focus). This module maps
-//! them to and from egui input for binding, labels and the focused fallback.
+//! them to and from key input for binding, labels and the focused fallback.
 
-use egui::{Event, Key, Modifiers, PointerButton};
+use crate::keys::{Input, Key, Mods, MouseButton};
 
 const CONTROL: u16 = 0x11;
 const SHIFT: u16 = 0x10;
 const ALT: u16 = 0x12;
 
-/// (virtual-key code, egui key, label)
+/// (virtual-key code, key, label)
 const KEYS: &[(u16, Key, &str)] = &[
     (0x20, Key::Space, "Space"),
     (0x09, Key::Tab, "Tab"),
@@ -87,23 +87,21 @@ const KEYS: &[(u16, Key, &str)] = &[
 ];
 
 /// (virtual-key code, mouse button, label)
-const BUTTONS: &[(u16, PointerButton, &str)] = &[
-    (0x04, PointerButton::Middle, "Middle mouse"),
-    (0x05, PointerButton::Extra1, "Mouse 4"),
-    (0x06, PointerButton::Extra2, "Mouse 5"),
+const BUTTONS: &[(u16, MouseButton, &str)] = &[
+    (0x04, MouseButton::Middle, "Middle mouse"),
+    (0x05, MouseButton::Extra1, "Mouse 4"),
+    (0x06, MouseButton::Extra2, "Mouse 5"),
 ];
 
-fn modifiers(m: Modifiers) -> [(u16, bool); 3] {
-    [(CONTROL, m.ctrl), (SHIFT, m.shift), (ALT, m.alt)]
+fn modifiers(m: Mods) -> [(u16, bool); 3] {
+    [(CONTROL, m.ctrl()), (SHIFT, m.shift), (ALT, m.alt)]
 }
 
-pub fn capture(event: &Event, previous: Modifiers) -> Option<u16> {
-    match *event {
-        Event::Key { pressed: true, repeat: false, key, .. } => vk(key),
-        Event::PointerButton { button, pressed: true, .. } => {
-            BUTTONS.iter().find(|(_, b, _)| *b == button).map(|&(vk, ..)| vk)
-        }
-        Event::ModifiersChanged(current) => modifiers(current)
+pub fn capture(event: Input, previous: Mods) -> Option<u16> {
+    match event {
+        Input::Key { pressed: true, repeat: false, key, .. } => vk(key),
+        Input::Mouse { button, pressed: true } => BUTTONS.iter().find(|(_, b, _)| *b == button).map(|&(vk, ..)| vk),
+        Input::ModifiersChanged(current) => modifiers(current)
             .into_iter()
             .find(|&(vk, down)| down && !modifiers(previous).contains(&(vk, true)))
             .map(|(vk, _)| vk),
@@ -122,19 +120,16 @@ pub fn label(vk: u16) -> String {
 }
 
 /// Whether the key is held, as far as our own window can tell.
-pub fn transition(vk: u16, event: &Event) -> Option<bool> {
-    match *event {
-        Event::Key { key, pressed, .. } => KEYS.iter().any(|&(v, k, _)| v == vk && k == key).then_some(pressed),
-        Event::PointerButton { button, pressed, .. } => {
-            BUTTONS.iter().any(|&(v, b, _)| v == vk && b == button).then_some(pressed)
-        }
-        Event::ModifiersChanged(m) => modifiers(m).into_iter().find(|&(v, _)| v == vk).map(|(_, down)| down),
-        Event::WindowFocused(false) => Some(false),
-        _ => None,
+pub fn transition(vk: u16, event: Input) -> Option<bool> {
+    match event {
+        Input::Key { key, pressed, .. } => KEYS.iter().any(|&(v, k, _)| v == vk && k == key).then_some(pressed),
+        Input::Mouse { button, pressed } => BUTTONS.iter().any(|&(v, b, _)| v == vk && b == button).then_some(pressed),
+        Input::ModifiersChanged(m) => modifiers(m).into_iter().find(|&(v, _)| v == vk).map(|(_, down)| down),
+        Input::Unfocused => Some(false),
     }
 }
 
-pub fn overlaps(vk: u16, key: Key, mods: Modifiers) -> bool {
+pub fn overlaps(vk: u16, key: Key, mods: Mods) -> bool {
     modifiers(mods).contains(&(vk, true)) || KEYS.iter().any(|&(v, k, _)| v == vk && k == key)
 }
 
@@ -147,13 +142,12 @@ pub enum Held {
 }
 
 impl Held {
-    pub fn update(&mut self, vk: u16, event: &Event) {
-        if let Event::Key { key, physical_key, pressed, repeat, .. } = *event {
-            let identity = physical_key.unwrap_or(key);
-            if !pressed && matches!(*self, Self::Key(held) if held == identity) {
+    pub fn update(&mut self, vk: u16, event: Input) {
+        if let Input::Key { physical, pressed, repeat, .. } = event {
+            if !pressed && matches!(*self, Self::Key(held) if held == physical) {
                 *self = Self::Up;
             } else if pressed && !repeat && transition(vk, event) == Some(true) {
-                *self = Self::Key(identity);
+                *self = Self::Key(physical);
             }
         } else if let Some(down) = transition(vk, event) {
             *self = if down { Self::MouseOrModifier } else { Self::Up };
@@ -172,16 +166,10 @@ mod tests {
     #[test]
     fn releasing_a_shifted_key_closes_the_local_gate() {
         let mut held = Held::Up;
-        let key = |key, pressed, modifiers| Event::Key {
-            key,
-            physical_key: Some(Key::Num1),
-            pressed,
-            modifiers,
-            repeat: false,
-        };
-        held.update(0x31, &key(Key::Num1, true, Modifiers::NONE));
+        let key = |key, pressed, mods| Input::Key { key, physical: Key::Num1, pressed, repeat: false, mods };
+        held.update(0x31, key(Key::Num1, true, Mods::NONE));
         assert!(held.is_down());
-        held.update(0x31, &key(Key::Exclamationmark, false, Modifiers::SHIFT));
+        held.update(0x31, key(Key::Exclamationmark, false, Mods::SHIFT));
         assert!(!held.is_down());
     }
 

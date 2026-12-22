@@ -75,7 +75,7 @@ pub struct SourceInfo {
 
 pub(crate) struct AppWindows {
     pub name: String,
-    pub icon: Option<egui::ColorImage>,
+    pub icon: Option<crate::rgba::Image>,
     pub windows: Vec<SourceInfo>,
 }
 
@@ -183,7 +183,7 @@ pub struct ShareStats {
 pub struct Picture {
     pub width: u32,
     pub height: u32,
-    /// `0x00RRGGBB`, row by row, as softbuffer takes them.
+    /// `0x00RRGGBB`, row by row.
     pub pixels: Vec<u32>,
 }
 

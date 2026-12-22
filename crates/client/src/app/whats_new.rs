@@ -1,20 +1,20 @@
 //! What's new: the notes in `CHANGELOG.md`, offered once in the sidebar after
 //! T7 updates, and shown again from Settings → About.
 
-use std::ops::Range;
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 
-use egui::text::{LayoutJob, TextFormat};
-use egui::{FontId, Galley, Painter, Rect, Sense, pos2, vec2};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use rune::{Color, Cursor, El, ScrollSpec, TextStyle, Transition, col, rich, row, rule, text};
+use rune_kit::ControlSize;
 use t7_proto::changelog::{self, Entry};
 use t7_proto::update::parse_version;
 
 use super::App;
-use super::key_bindings::modal_closed;
-use super::widgets::{dialog_footer, dialog_header};
-use crate::bindings::Action;
-use crate::theme::{self, Btn};
+use super::root::{DialogKind, Ui};
+use super::sidebar::Banner;
+use super::widgets;
+use crate::icons::Icon;
+use crate::theme::{self, kit, space};
 
 /// Built into T7, so no server or `latest.json` can change them.
 static CHANGELOG: LazyLock<Vec<Entry<'static>>> = LazyLock::new(|| {
@@ -37,29 +37,29 @@ fn unseen<'e, 'a>(notes_seen: Option<&str>, running: (u64, u64, u64), entries: &
 
 /// Every entry, newest first, read once when the dialog opens.
 pub(super) struct Dialog {
-    notes: Vec<Note>,
+    pub(super) notes: Vec<Note>,
 }
 
-struct Note {
-    version: String,
+pub(super) struct Note {
+    pub(super) version: String,
     /// What the heading says after the version: its date.
-    date: Option<String>,
+    pub(super) date: Option<String>,
     /// Unseen when the dialog opened.
-    new: bool,
-    sections: Vec<Section>,
+    pub(super) new: bool,
+    pub(super) sections: Vec<Section>,
 }
 
 /// The items under a `### ` heading.
 #[derive(Debug, PartialEq)]
-struct Section {
+pub(super) struct Section {
     /// Empty for items before the first heading.
-    title: String,
-    items: Vec<Vec<Span>>,
+    pub(super) title: String,
+    pub(super) items: Vec<Vec<Span>>,
 }
 
 /// A run of an item's text, styled by what it was in the Markdown.
 #[derive(Debug, PartialEq)]
-enum Span {
+pub(super) enum Span {
     /// `**…**`: the item's lead-in, or the name of something to click.
     Strong(String),
     Text(String),
@@ -135,7 +135,7 @@ fn sections(markdown: &str) -> Vec<Section> {
 }
 
 impl Span {
-    fn text(&self) -> &str {
+    pub(super) fn text(&self) -> &str {
         match self {
             Self::Strong(t) | Self::Text(t) | Self::Code(t) => t,
         }
@@ -177,232 +177,6 @@ fn end_item(sections: &mut Vec<Section>, spans: &mut Vec<Span>) {
     sections.last_mut().expect("a section").items.push(item);
 }
 
-/// Outer width of the dialog, and its least distance from the window's edges.
-const DIALOG_W: f32 = 520.0;
-const WINDOW_MARGIN: f32 = 24.0;
-/// Height of every row of an item, whatever fonts it mixes, so rows are evenly spaced.
-const LINE_H: f32 = 20.0;
-const BULLET_D: f32 = 4.0;
-/// From the bullets' left edge to the items' text.
-const TEXT_X: f32 = 16.0;
-/// Kept clear on the right for the scroll bar.
-const BAR_GUTTER: f32 = 10.0;
-const ITEM_GAP: f32 = 8.0;
-const LABEL_ABOVE: f32 = 14.0;
-const LABEL_BELOW: f32 = 6.0;
-/// Above and below the line between two versions.
-const RULE_GAP: f32 = 16.0;
-const PILL_H: f32 = 18.0;
-const PILL_PAD: f32 = 7.0;
-const TEXT_SIZE: f32 = 13.5;
-const CODE_SIZE: f32 = 12.0;
-const CODE_BG_H: f32 = 16.0;
-/// Left under the last row a viewport shows, clear of the next row's ink and
-/// code backgrounds.
-const BREAK_AIR: f32 = 2.0;
-
-/// The notes laid out at one width, top to bottom.
-struct Page {
-    blocks: Vec<(f32, Block)>,
-    height: f32,
-    /// Where the viewport can end without cutting through a line: under each row.
-    breaks: Vec<f32>,
-}
-
-enum Block {
-    Version {
-        version: Arc<Galley>,
-        date: Option<Arc<Galley>>,
-        new: Option<Arc<Galley>>,
-    },
-    Label(Arc<Galley>),
-    /// `text` leaves room for the code spans, which `code` paints.
-    Item {
-        text: Arc<Galley>,
-        code: Vec<Code>,
-    },
-    Rule,
-}
-
-/// A code span's part on one row of an item, relative to the item's text.
-struct Code {
-    background: Rect,
-    pos: egui::Pos2,
-    text: Arc<Galley>,
-}
-
-impl Page {
-    fn new(p: &Painter, notes: &[Note], width: f32) -> Self {
-        let mut page = Self { blocks: Vec::new(), height: 0.0, breaks: Vec::new() };
-        let text_w = width - TEXT_X - BAR_GUTTER;
-        let row_baseline = baseline(&p.layout_job(LayoutJob::single_section(" ".into(), row_format(theme::TEXT))));
-        for (i, note) in notes.iter().enumerate() {
-            if i > 0 {
-                page.height += RULE_GAP;
-                page.add(Block::Rule, 1.0);
-                page.height += RULE_GAP;
-            }
-            let version = p.layout_no_wrap(note.version.clone(), FontId::proportional(15.0), theme::TEXT);
-            let date = note.date.clone().map(|d| p.layout_no_wrap(d, FontId::proportional(12.0), theme::TEXT_FAINT));
-            let new = note.new.then(|| p.layout_no_wrap("New".into(), FontId::proportional(11.0), theme::ACCENT_TEXT));
-            let height = version.size().y.max(PILL_H);
-            page.add(Block::Version { version, date, new }, height);
-            page.breaks.push(page.height + BREAK_AIR);
-            for section in &note.sections {
-                if section.title.is_empty() {
-                    page.height += ITEM_GAP;
-                } else {
-                    page.height += LABEL_ABOVE;
-                    // The sidebar's group labels, like SERVERS.
-                    let label = section.title.to_uppercase();
-                    let label = p.layout_no_wrap(label, FontId::proportional(11.0), theme::TEXT_FAINT);
-                    let height = label.size().y;
-                    page.add(Block::Label(label), height);
-                    page.height += LABEL_BELOW;
-                }
-                for (i, item) in section.items.iter().enumerate() {
-                    if i > 0 {
-                        page.height += ITEM_GAP;
-                    }
-                    let (job, code) = item_job(item, text_w);
-                    let text = p.layout_job(job);
-                    let code = code_spans(p, &text, &code, row_baseline);
-                    let top = page.height;
-                    page.breaks.extend(text.rows.iter().map(|row| top + row.rect().bottom() + BREAK_AIR));
-                    let height = text.size().y;
-                    page.add(Block::Item { text, code }, height);
-                }
-            }
-        }
-        page
-    }
-
-    fn add(&mut self, block: Block, height: f32) {
-        self.blocks.push((self.height, block));
-        self.height += height;
-    }
-
-    /// The tallest viewport up to `max` that ends under a row.
-    fn viewport(&self, max: f32) -> f32 {
-        if self.height <= max {
-            return self.height;
-        }
-        self.breaks.iter().copied().filter(|&b| b <= max).reduce(f32::max).unwrap_or(max)
-    }
-
-    fn show(&self, ui: &mut egui::Ui) {
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), self.height), Sense::hover());
-        let p = ui.painter();
-        for (y, block) in &self.blocks {
-            let top = rect.left_top() + vec2(0.0, *y);
-            match block {
-                Block::Version { version, date, new } => {
-                    let center_y = top.y + version.size().y.max(PILL_H) / 2.0;
-                    let pos = pos2(top.x, center_y - version.size().y / 2.0);
-                    let mut right = pos.x + version.size().x;
-                    if let Some(date) = date {
-                        // On the version's baseline.
-                        let y = pos.y + baseline(version) - baseline(date);
-                        p.galley(pos2(right + 8.0, y), date.clone(), theme::TEXT_FAINT);
-                        right += 8.0 + date.size().x;
-                    }
-                    p.galley(pos, version.clone(), theme::TEXT);
-                    if let Some(new) = new {
-                        let pill = Rect::from_min_size(
-                            pos2(right + 8.0, center_y - PILL_H / 2.0),
-                            vec2(new.size().x + 2.0 * PILL_PAD, PILL_H),
-                        );
-                        p.rect_filled(pill, PILL_H / 2.0, theme::ACCENT_BG);
-                        p.galley(pill.center() - new.size() / 2.0, new.clone(), theme::ACCENT_TEXT);
-                    }
-                }
-                Block::Label(label) => {
-                    p.galley(top, label.clone(), theme::TEXT_FAINT);
-                }
-                Block::Item { text, code } => {
-                    let first = text.rows.first().map_or(LINE_H / 2.0, |row| row.rect().center().y);
-                    p.circle_filled(pos2(top.x + BULLET_D / 2.0, top.y + first), BULLET_D / 2.0, theme::TEXT_FAINT);
-                    let origin = top + vec2(TEXT_X, 0.0);
-                    p.galley(origin, text.clone(), theme::TEXT_DIM);
-                    for code in code {
-                        p.rect_filled(code.background.translate(origin.to_vec2()), 4.0, theme::SURFACE_ACTIVE);
-                        p.galley(origin + code.pos.to_vec2(), code.text.clone(), theme::TEXT);
-                    }
-                }
-                Block::Rule => {
-                    p.rect_filled(Rect::from_min_size(top, vec2(rect.width(), 1.0)), 0.0, theme::BORDER);
-                }
-            }
-        }
-    }
-}
-
-/// Distance from a one-line galley's top to its baseline.
-fn baseline(galley: &Galley) -> f32 {
-    galley.rows.first().and_then(|row| row.glyphs.first()).map_or(0.0, |g| g.pos.y)
-}
-
-/// Every row of an item is `LINE_H` tall, whatever fonts it mixes.
-fn row_format(color: egui::Color32) -> TextFormat {
-    TextFormat { font_id: FontId::proportional(TEXT_SIZE), color, line_height: Some(LINE_H), ..Default::default() }
-}
-
-/// One item as one job, and the characters of each code span with the
-/// no-break space on either side that pads its background. The job only
-/// keeps room for the code: centered in the row like the job would put it,
-/// it would sit higher than the text around it.
-fn item_job(item: &[Span], width: f32) -> (LayoutJob, Vec<Range<usize>>) {
-    let mut job = LayoutJob::default();
-    job.wrap.max_width = width;
-    let mut code = Vec::new();
-    let mut chars = 0;
-    for span in item {
-        let text = span.text();
-        let count = text.chars().count();
-        match span {
-            Span::Strong(_) => job.append(text, 0.0, row_format(theme::TEXT)),
-            Span::Text(_) => job.append(text, 0.0, row_format(theme::TEXT_DIM)),
-            Span::Code(_) => {
-                let font_id = FontId::monospace(CODE_SIZE);
-                job.append("\u{a0}", 0.0, row_format(theme::TEXT));
-                job.append(text, 0.0, TextFormat { font_id, ..row_format(egui::Color32::TRANSPARENT) });
-                job.append("\u{a0}", 0.0, row_format(theme::TEXT));
-                code.push(chars..chars + count + 2);
-                chars += 2;
-            }
-        }
-        chars += count;
-    }
-    (job, code)
-}
-
-/// Each row's part of each code span: its text on the row's baseline, and a
-/// background `CODE_BG_H` tall that never makes the row taller.
-fn code_spans(p: &Painter, galley: &Galley, code: &[Range<usize>], row_baseline: f32) -> Vec<Code> {
-    let mut spans = Vec::new();
-    let mut first = 0;
-    for row in &galley.rows {
-        let in_row = |range: Range<usize>| {
-            row.glyphs.iter().enumerate().filter(move |(i, _)| range.contains(&(first + i))).map(|(_, g)| g)
-        };
-        for range in code {
-            let padded = in_row(range.clone());
-            let Some((left, right)) = padded.map(|g| (g.pos.x, g.max_x())).reduce(|(l, _), (_, r)| (l, r)) else {
-                continue;
-            };
-            let mut inner = in_row(range.start + 1..range.end - 1).peekable();
-            let Some(x) = inner.peek().map(|g| g.pos.x) else { continue };
-            let text = p.layout_no_wrap(inner.map(|g| g.chr).collect(), FontId::monospace(CODE_SIZE), theme::TEXT);
-            let pos = row.pos + vec2(x, row_baseline - baseline(&text));
-            let center = pos2(row.pos.x + f32::midpoint(left, right), pos.y + text.size().y / 2.0);
-            let background = Rect::from_center_size(center, vec2(right - left, CODE_BG_H));
-            spans.push(Code { background, pos, text });
-        }
-        first += row.glyphs.len() + usize::from(row.ends_with_newline);
-    }
-    spans
-}
-
 impl App {
     /// What T7 offers until the person opens or closes it.
     pub(super) fn unseen_notes(&self) -> &'static [Entry<'static>] {
@@ -422,44 +196,224 @@ impl App {
             self.settings.notes_seen = Some(self.version.to_owned());
         }
     }
+}
 
-    pub(super) fn whats_new_dialog(&mut self, ctx: &egui::Context) {
-        let Some(dialog) = &self.whats_new else { return };
-        let window = ctx.content_rect().size();
-        let width = DIALOG_W.min(window.x - 2.0 * WINDOW_MARGIN);
-        let max_h = (window.y - 200.0).clamp(140.0, 520.0);
-        let mut close = false;
-        let modal = theme::modal("whats-new").show(ctx, |ui| {
-            ui.set_width(width - theme::modal_frame().total_margin().sum().x);
-            dialog_header(ui, "What's new", "");
-            let page = Page::new(ui.painter(), &dialog.notes, ui.available_width());
-            let viewport = page.viewport(max_h);
-            // Exactly `viewport` tall from the first frame, while the modal
-            // still has less room than that.
-            let scroll = egui::ScrollArea::vertical().min_scrolled_height(viewport).max_height(viewport);
-            let scroll = scroll.auto_shrink(false);
-            let shown = scroll.show(ui, |ui| page.show(ui)).inner_rect;
-            if page.height > viewport {
-                let line = Rect::from_min_size(shown.left_bottom(), vec2(shown.width(), 1.0));
-                ui.painter().rect_filled(line, 0.0, theme::BORDER);
+// ---------------------------------------------------------------------------
+// The notes
+
+/// Every row of an item is this tall, whatever fonts it mixes, so rows are evenly spaced.
+const LINE_H: f32 = 20.0;
+const TEXT_SIZE: f32 = 13.5;
+const CODE_SIZE: f32 = 12.0;
+const BULLET_D: f32 = 4.0;
+/// Kept clear on the right for the scroll bar.
+const BAR_GUTTER: f32 = 10.0;
+const ITEM_GAP: f32 = 8.0;
+/// Above and below the line between two versions.
+const RULE_GAP: f32 = 16.0;
+const PILL_H: f32 = 18.0;
+
+/// The release notes, newest first, the versions not seen yet marked New.
+/// The notes are as tall as they need, up to a viewport that leaves the
+/// window room around the dialog; past that they scroll, their edge fading
+/// where more is hidden. Its size is known from the first frame, so it holds
+/// still while it opens.
+pub(super) fn whats_new_dialog(app: &App, ui: &mut Ui) {
+    let Some(dialog) = &app.whats_new else { return };
+    let kind = DialogKind::WhatsNew;
+    let k = kit();
+    let (_, window_h) = ui.cx.window_size();
+    let viewport = (window_h - 200.0).clamp(140.0, 520.0);
+    let notes = col()
+        .key("whats-new-notes")
+        .w_full()
+        .max_h(viewport)
+        .min_h(0.0)
+        .shrink()
+        .scroll(ScrollSpec::default())
+        .scroll_edge_fade(24.0)
+        .child(col().w_full().pr(BAR_GUTTER).children(dialog.notes.iter().enumerate().map(|(i, n)| note(n, i == 0))));
+    let close = widgets::secondary("Close")
+        .on_press(move |app: &mut App| app.dismiss(kind))
+        .build(k)
+        .key(format!("{}-cancel", kind.key()));
+    widgets::dialog(kind, "What's new").child(notes).footer(widgets::footer([close])).build(k, ui.layer);
+}
+
+/// One version's notes: its number, date and whether it is new, then its
+/// sections.
+fn note(note: &Note, first: bool) -> El {
+    let c = &kit().c;
+    let heading = row()
+        .key(format!("whats-new-{}", note.version))
+        .h(PILL_H.max(20.0))
+        .gap(space::MD)
+        .items_center()
+        .child(text(note.version.clone()).font(TextStyle::new(15.0, 600.0).lh(20.0)).color(c.text_base))
+        .children(note.date.clone().map(|date| text(date).font(TextStyle::new(12.0, 400.0)).color(c.text_faint)))
+        .children(note.new.then(new_pill));
+    col()
+        .w_full()
+        .children((!first).then(|| rule(1.0, c.border_base).w_full().my(RULE_GAP)))
+        .child(heading)
+        .children(note.sections.iter().map(section))
+}
+
+/// Marks the versions T7 updated past since the notes were last seen.
+fn new_pill() -> El {
+    row()
+        .h(PILL_H)
+        .px(7.0)
+        .radius(PILL_H / 2.0)
+        .fill(theme::accent_wash())
+        .items_center()
+        .child(text("New").font(TextStyle::new(11.0, 500.0)).color(kit().c.text_accent))
+}
+
+/// A `### ` heading's items, under the heading in small capitals as the
+/// sidebar's group labels are.
+fn section(section: &Section) -> El {
+    let label = (!section.title.is_empty()).then(|| widgets::section(&section.title).mt(14.0).mb(6.0));
+    col()
+        .w_full()
+        .gap(ITEM_GAP)
+        .pt(if label.is_some() { 0.0 } else { ITEM_GAP })
+        .children(label)
+        .children(section.items.iter().map(|spans| item(spans)))
+}
+
+/// One item: a bullet on its first line, then its text with what was bold
+/// in the main ink and code in a mono chip.
+fn item(spans: &[Span]) -> El {
+    let c = &kit().c;
+    let mut content = String::new();
+    let mut styled = Vec::new();
+    for span in spans {
+        let start = content.len();
+        match span {
+            Span::Strong(t) => {
+                content.push_str(t);
+                styled.push(rune::Span::new(start, content.len()).weight(500.0).color(c.text_base));
             }
-            dialog_footer(ui, |ui| close = ui.add(Btn::secondary("Close")).clicked());
-        });
-        if close || modal_closed(&modal, self.pressed.contains(&Action::DismissDialog)) {
-            self.whats_new = None;
+            Span::Text(t) => content.push_str(t),
+            Span::Code(t) => {
+                // A no-break space on either side keeps the chip clear of its neighbours.
+                content.push('\u{a0}');
+                let start = content.len();
+                content.push_str(t);
+                let chip = rune::Span::new(start, content.len()).mono().size(CODE_SIZE).color(c.text_base);
+                styled.push(chip.bg(c.layer_03, 3.0));
+                content.push('\u{a0}');
+            }
         }
     }
+    row()
+        .w_full()
+        .gap(space::MD + space::XS)
+        .items_start()
+        .child(widgets::dot(c.text_faint, BULLET_D).mt((LINE_H - BULLET_D) / 2.0))
+        .child(
+            rich(content, styled)
+                .font(TextStyle::new(TEXT_SIZE, 400.0).lh(LINE_H))
+                .color(c.text_muted)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        )
+}
+
+// ---------------------------------------------------------------------------
+// The banner
+
+/// The banner above your name in the sidebar, when something wants you: the
+/// connection was lost, an update is ready, or this version's notes are
+/// unseen, in that order. S1 places it. It rises into its slot as it
+/// arrives, and its slot closes as it leaves.
+pub(super) fn banner(app: &App, _ui: &mut Ui) -> Option<El> {
+    let k = kit();
+    let shell = |fill: Color| {
+        row()
+            .key("banner")
+            .w_full()
+            .min_h(40.0)
+            .px(10.0)
+            .py(space::MD)
+            .gap(space::MD)
+            .items_center()
+            .radius(8.0)
+            .fill(fill)
+            .transition(Transition::offset(0.0, 8.0).combined(Transition::opacity()).hold_layout())
+    };
+    let small = |button: rune_kit::Button, help: &str| {
+        button.control_size(ControlSize::Small).help(help).build(k).key("banner-action")
+    };
+    Some(match app.banner()? {
+        Banner::UpdateReady(version) => shell(theme::accent_wash())
+            .child(widgets::icon(Icon::Update, 14.0, k.c.text_accent))
+            .child(headline(format!("T7 {version} is ready"), None))
+            .child(small(
+                widgets::primary("Restart").on_press(|app: &mut App| app.restart_to_update(None)),
+                "T7 restarts with the update and reconnects.",
+            )),
+        Banner::Lost(why) => shell(theme::red().alpha(0.12))
+            .child(widgets::icon(Icon::Warning, 14.0, theme::red()))
+            .child(headline(why.headline, Some(why.detail)))
+            .child(small(
+                widgets::secondary("Reconnect").on_press(|app: &mut App| app.reconnect()),
+                "Connect to this server again",
+            )),
+        Banner::WhatsNew => {
+            // All of it opens the notes but its ✕, which ends the offer.
+            let offer = format!("What's new in T7 {}", app.version);
+            let close = widgets::icon_button(Icon::Cross, "Close")
+                .on_press(|app: &mut App| app.saw_notes())
+                .build(k)
+                .key("banner-close")
+                .size(20.0, 20.0);
+            shell(theme::accent_wash())
+                .hover(k.c.bg_accent.alpha(0.26))
+                .cursor(Cursor::Pointer)
+                .role("button")
+                .label(offer.clone())
+                .help("See what changed")
+                .on_press(|app: &mut App| app.open_whats_new())
+                .child(widgets::icon(Icon::Star, 14.0, k.c.text_accent))
+                .child(
+                    text(offer)
+                        .font(TextStyle::new(12.5, 500.0))
+                        .color(k.c.text_base)
+                        .truncate()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(close)
+        }
+    })
+}
+
+/// A banner's text: what happened, and why under it when there is a why.
+fn headline(headline: String, detail: Option<String>) -> El {
+    let c = &kit().c;
+    col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(1.0)
+        .child(text(headline).font(TextStyle::new(12.5, 500.0)).color(c.text_base).wrap())
+        .children(detail.map(|detail| text(detail).font(theme::text().small).color(c.text_muted).wrap()))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use t7_proto::model::ServerView;
     use t7_proto::perms::Permissions;
     use t7_proto::{PROTOCOL_VERSION, ServerInfo};
 
+    use rune::{ElementInfo, TouchPhase};
+
     use super::*;
+    use crate::app::harness::{self, DT, LARGE, Rt, SMALL, click, connected, hover, runtime, settle};
     use crate::app::sidebar::Banner;
     use crate::app::{Conn, Login};
     use crate::net::{Ended, ServerKey};
@@ -531,7 +485,7 @@ mod tests {
     /// T7 0.12.0, whose notes are in `CHANGELOG.md`.
     fn running_0_12(notes_seen: Option<&str>) -> App {
         let settings = Settings { notes_seen: notes_seen.map(str::to_owned), ..Settings::default() };
-        let mut app = App::new(&egui::Context::default(), settings, None, Arc::new(|| {}));
+        let mut app = App::new(settings, None);
         app.version = "0.12.0";
         app
     }
@@ -600,5 +554,158 @@ mod tests {
             assert!(app.whats_new.is_some());
             assert_eq!(app.settings(), &before);
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // In the window
+
+    /// Santi on Friday Night in T7 0.12.0, its notes not seen yet.
+    fn updated(mut app: App) -> App {
+        app.version = "0.12.0";
+        app.settings.notes_seen = None;
+        app
+    }
+
+    /// The same, with Settings open on About.
+    fn about() -> App {
+        updated((harness::named("43-settings-about").make)())
+    }
+
+    /// The window around `app`, its first animations over.
+    fn window(app: App, size: (f32, f32)) -> Rt {
+        let mut rt = runtime(app, size);
+        settle(&mut rt);
+        rt
+    }
+
+    /// Opens the notes with the What's new button on Settings → About.
+    fn open_from_about(rt: &mut Rt, tapped: bool) {
+        if tapped {
+            tap(rt, "settings-whats-new");
+        } else {
+            click(rt, "settings-whats-new");
+        }
+        settle(rt);
+    }
+
+    /// A finger's tap on the element keyed `key`.
+    fn tap(rt: &mut Rt, key: &str) {
+        let (x, y) = harness::center(rt, key);
+        rt.touch(1, TouchPhase::Started, x, y, 0.0);
+        rt.frame(DT);
+        rt.touch(1, TouchPhase::Ended, x, y, 0.05);
+        rt.frame(DT);
+    }
+
+    fn element(rt: &Rt, key: &str) -> Option<ElementInfo> {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key))
+    }
+
+    #[test]
+    fn whats_new_opens_from_the_banner_and_from_about() {
+        let mut rt = window(updated(connected()), LARGE);
+        click(&mut rt, "banner");
+        assert!(rt.state.whats_new.is_some(), "the banner opens it");
+        assert_eq!(rt.state.settings().notes_seen.as_deref(), Some("0.12.0"));
+        assert!(rt.state.banner().is_none());
+        settle(&mut rt);
+        assert!(rt.find("banner").is_none(), "and the banner goes");
+        click(&mut rt, "dialog-whats-new-cancel");
+        assert!(rt.state.whats_new.is_none());
+
+        let mut rt = window(about(), LARGE);
+        open_from_about(&mut rt, false);
+        assert!(rt.state.whats_new.is_some(), "Settings → About opens it");
+        assert_eq!(rt.state.settings().notes_seen.as_deref(), Some("0.12.0"));
+        click(&mut rt, "dialog-whats-new-cancel");
+        assert!(rt.state.whats_new.is_none() && rt.state.settings_dialog.is_some(), "back in Settings");
+    }
+
+    #[test]
+    fn whats_new_holds_still_from_the_first_frame_it_shows() {
+        let opened: fn() -> App = || {
+            let mut app = updated(connected());
+            app.open_whats_new();
+            app
+        };
+        let two_versions = harness::named("79-whats-new-two-versions-small").make;
+        for (name, make, size) in
+            [("large", opened, LARGE), ("small", opened, SMALL), ("two versions", two_versions, SMALL)]
+        {
+            // The runtime has drawn its first frame.
+            let mut rt = runtime(make(), size);
+            let first = rt.state.whats_new.as_ref().map(|dialog| dialog.notes[0].version.clone()).expect("open");
+            let keys = ["dialog-whats-new-cancel", "whats-new-notes", &format!("whats-new-{first}")];
+            let mut frames = Vec::new();
+            for _ in 0..8 {
+                let laid_out: Vec<_> = keys.iter().map(|key| element(&rt, key).map(|e| e.target)).collect();
+                frames.push(laid_out);
+                rt.frame(DT);
+            }
+            for (key, at) in keys.iter().zip(&frames[0]) {
+                assert!(at.is_some(), "{name}: {key} shows from the first frame");
+            }
+            // It opens with an animation, but where everything lands is
+            // known from the first frame: nothing moves once it shows.
+            assert!(frames.windows(2).all(|w| w[0] == w[1]), "{name}: the notes moved: {frames:?}");
+        }
+    }
+
+    #[test]
+    fn all_of_the_banner_opens_the_notes() {
+        let [x, y, w, h] = element(&window(updated(connected()), LARGE), "banner").expect("the banner").target;
+        // Its star at the left end, its text, and the space before the ✕.
+        for (what, at) in [("star", x + 18.0), ("text", x + 70.0), ("space", x + w - 44.0)] {
+            let mut rt = window(updated(connected()), LARGE);
+            let y = y + h / 2.0;
+            rt.pointer_move(at, y);
+            rt.frame(DT);
+            rt.pointer_down(at, y);
+            rt.frame(DT);
+            rt.pointer_up(at, y);
+            rt.frame(DT);
+            assert!(rt.state.whats_new.is_some(), "a click on the banner's {what} opens the notes");
+        }
+    }
+
+    #[test]
+    fn whats_new_tapped_open_in_settings_shows_on_top() {
+        let mut rt = window(updated(connected()), LARGE);
+        tap(&mut rt, "banner");
+        settle(&mut rt);
+        tap(&mut rt, "dialog-whats-new-cancel");
+        assert!(rt.state.whats_new.is_none());
+
+        // Opened from the banner first, the notes would sit below a
+        // Settings opened later, unless only one of the two is drawn.
+        rt.update(|app, _| app.settings_dialog = about().settings_dialog);
+        settle(&mut rt);
+        open_from_about(&mut rt, true);
+        tap(&mut rt, "dialog-whats-new-cancel");
+        assert!(rt.state.whats_new.is_none(), "its Close button is on top and takes the tap");
+        assert!(rt.state.settings_dialog.is_some(), "back in Settings");
+    }
+
+    #[test]
+    fn ignoring_the_banner_keeps_the_offer_and_closing_it_ends_it() {
+        let mut rt = window(updated(connected()), LARGE);
+        hover(&mut rt, "banner");
+        settle(&mut rt);
+        let saved = rt.state.settings().clone();
+        assert_eq!(saved.notes_seen, None, "showing the offer records nothing");
+        let mut next_launch = App::new(saved, None);
+        next_launch.version = "0.12.0";
+        assert!(matches!(next_launch.banner(), Some(Banner::WhatsNew)), "so the next launch offers it again");
+
+        let [.., tall] = element(&rt, "banner").expect("the banner").target;
+        click(&mut rt, "banner-close");
+        assert_eq!(rt.state.settings().notes_seen.as_deref(), Some("0.12.0"));
+        assert!(rt.state.banner().is_none() && rt.state.whats_new.is_none(), "the ✕ ends the offer, notes unopened");
+        // It leaves by closing its slot, not as a ghost over what moved up.
+        rt.frame(DT);
+        let leaving = element(&rt, "banner").filter(|e| e.exiting).expect("the banner animates out");
+        assert!(leaving.rect[3] < tall, "its slot closes as it goes: {:?}", leaving.rect);
+        settle(&mut rt);
+        assert!(element(&rt, "banner").is_none());
     }
 }

@@ -3,7 +3,6 @@ use std::path::Path;
 use std::ptr::null_mut;
 use std::slice;
 
-use egui::{Color32, ColorImage};
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HWND, LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC,
@@ -26,6 +25,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageTimeoutW, WM_GETICON,
 };
 use windows::core::{BSTR, HSTRING, Interface, Owned, PCWSTR, PWSTR, w};
+
+use crate::rgba::{Image, unmultiply};
 
 const ICON_SIZE: i32 = 32;
 const ICON_PIXELS: usize = (ICON_SIZE * ICON_SIZE) as usize;
@@ -60,7 +61,7 @@ impl AppInfo {
             .or_else(|| Path::new(path).file_stem()?.to_str().map(str::to_owned))
     }
 
-    pub fn icon(&self, window: HWND) -> Option<ColorImage> {
+    pub fn icon(&self, window: HWND) -> Option<Image> {
         self.shell_item
             .as_ref()
             .and_then(shell_image)
@@ -263,7 +264,7 @@ fn bitmap_info(width: i32, height: i32) -> BITMAPINFO {
     }
 }
 
-fn shell_image(item: &IShellItem) -> Option<ColorImage> {
+fn shell_image(item: &IShellItem) -> Option<Image> {
     let factory: IShellItemImageFactory = item.cast().ok()?;
     let size = SIZE { cx: ICON_SIZE, cy: ICON_SIZE };
     unsafe {
@@ -285,15 +286,13 @@ fn shell_image(item: &IShellItem) -> Option<ColorImage> {
             return None;
         }
         let has_alpha = bgra.iter().any(|pixel| pixel[3] != 0);
-        let pixels = bgra
-            .into_iter()
-            .map(|[b, g, r, a]| Color32::from_rgba_premultiplied(r, g, b, if has_alpha { a } else { 255 }))
-            .collect();
-        Some(ColorImage::new([width as usize, height as usize], pixels))
+        let pixels =
+            bgra.into_iter().map(|[b, g, r, a]| unmultiply([r, g, b, if has_alpha { a } else { 255 }])).collect();
+        Some(Image { size: [width as usize, height as usize], pixels })
     }
 }
 
-fn render_icon(icon: HICON) -> Option<ColorImage> {
+fn render_icon(icon: HICON) -> Option<Image> {
     unsafe {
         let mut bits = null_mut();
         let info = bitmap_info(ICON_SIZE, ICON_SIZE);
@@ -312,10 +311,10 @@ fn render_icon(icon: HICON) -> Option<ColorImage> {
         let black = draw(0)?.to_vec();
         let white = draw(255)?;
         let pixels = black.into_iter().zip(white).map(|(black, white)| alpha_from_backgrounds(black, *white)).collect();
-        Some(ColorImage::new([ICON_SIZE as usize, ICON_SIZE as usize], pixels))
+        Some(Image { size: [ICON_SIZE as usize, ICON_SIZE as usize], pixels })
     }
 }
 
-fn alpha_from_backgrounds([b, g, r, _]: [u8; 4], [white_b, _, _, _]: [u8; 4]) -> Color32 {
-    Color32::from_rgba_premultiplied(r, g, b, 255 - white_b.saturating_sub(b))
+fn alpha_from_backgrounds([b, g, r, _]: [u8; 4], [white_b, _, _, _]: [u8; 4]) -> [u8; 4] {
+    unmultiply([r, g, b, 255 - white_b.saturating_sub(b)])
 }

@@ -1,65 +1,81 @@
-use std::num::NonZeroU32;
-use std::rc::Rc;
+//! Watching shared screens. A decoder thread per stream hands each picture
+//! straight to Rune, which repaints only the window showing it; the Screens
+//! window lays out up to four streams and reads its own keys.
+
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
-use egui::text::{LayoutJob, TextFormat, TextWrapping};
-use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
-use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
+use rune::{
+    Color, ColorScheme, Cursor, Cx, El, KeyEvent, Pixels, PointerEvent, SharedWindowSpec, SurfaceFit, TextStyle,
+    Transition, Tx, WakeKey, WindowHandle, el, row, text,
+};
+use rune_kit::{IconButton, IconButtonVariant};
 use t7_proto::ClientId;
-use winit::dpi::LogicalSize;
-use winit::event::{ElementState, MouseButton, WindowEvent};
-use winit::event_loop::ActiveEventLoop;
-use winit::window::{CursorIcon, Fullscreen, Theme, WindowId};
 
+use crate::app::{App, widgets};
 use crate::bindings::{Action as KeyAction, Bindings, Chord};
 use crate::icons::{self, Icon};
+use crate::keys::Input;
 use crate::net::ScreenSink;
-use crate::screen::scale::{Area, Scaler};
 use crate::screen::{AccessUnit, Decoder, Picture};
-use crate::theme;
-
-pub type Wake = Arc<dyn Fn() + Send + Sync>;
+use crate::theme::{self, kit};
 
 const QUEUE: usize = 4;
 
-const DOUBLE_CLICK: Duration = Duration::from_millis(500);
+/// The Screens window's key among the app's windows.
+const WINDOW: &str = "screens";
+const SIZE: (f32, f32) = (960.0, 540.0);
+const MIN_SIZE: (f32, f32) = (480.0, 270.0);
 
-const CONTROLS_LINGER: Duration = Duration::from_secs(2);
+/// How long the controls stay after the pointer last moved, in seconds.
+const CONTROLS_LINGER: f64 = 2.0;
+const CONTROLS_HIDE: WakeKey = WakeKey::new(0x5c2e_e115);
 
-const PAD_PT: f32 = 8.0;
-const STRIP_HEIGHT_PT: f32 = 92.0;
+const PAD: f32 = 8.0;
+const STRIP_HEIGHT: f32 = 92.0;
 
-const BACKGROUND: u32 = 0x0010_1010;
-
+/// The newest picture of one stream, as Rune shows it. The decoder thread
+/// replaces it, and only the window showing it repaints.
 #[derive(Default)]
-pub struct Frames(Mutex<Slots>);
-
-#[derive(Default)]
-struct Slots {
-    newest: Option<Picture>,
-    spare: Option<Picture>,
+pub struct Frames {
+    pixels: Pixels,
+    /// Set when the first picture or a new size arrives: the window stops
+    /// waiting for the screen.
+    news: AtomicBool,
 }
 
 impl Frames {
-    fn put(&self, picture: Picture) -> Option<Picture> {
-        let mut slots = self.0.lock().unwrap();
-        slots.newest.replace(picture).or_else(|| slots.spare.take())
+    /// Shows `picture`, built in `rgba`, a buffer kept between pictures.
+    /// True when it is the first picture or a new size.
+    pub(crate) fn show(&self, picture: &Picture, rgba: &mut Vec<u8>) -> bool {
+        let (width, height) = (picture.width, picture.height);
+        let Some(pixels) = picture.pixels.get(..(width * height) as usize) else { return false };
+        rgba.resize(pixels.len() * 4, 0);
+        for (out, &pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(pixels) {
+            *out = (pixel << 8 | 0xFF).to_be_bytes();
+        }
+        let resized = self.pixels.size() != (width, height);
+        *rgba = self.pixels.replace(width, height, std::mem::take(rgba));
+        if resized {
+            self.news.store(true, Relaxed);
+        }
+        resized
     }
 
-    fn take_newest(&self, shown: &mut Option<Picture>) -> bool {
-        let mut slots = self.0.lock().unwrap();
-        let Some(newest) = slots.newest.take() else { return false };
-        slots.spare = shown.replace(newest);
-        true
+    fn arrived(&self) -> bool {
+        self.pixels.size() != (0, 0)
+    }
+
+    /// True once after the first picture or a new size arrived.
+    pub fn take_news(&self) -> bool {
+        self.news.swap(false, Relaxed)
     }
 }
 
 /// Starts decoding a screen on its own thread. The returned sink goes to the
 /// net layer; the thread ends when the sink is dropped.
-pub fn start(wake: Wake) -> Result<(Arc<Frames>, ScreenSink), String> {
+pub fn start(wake: crate::Wake) -> Result<(Arc<Frames>, ScreenSink), String> {
     let decoder = Decoder::new()?;
     let frames = Arc::new(Frames::default());
     let failed = Arc::new(AtomicBool::new(false));
@@ -78,14 +94,18 @@ pub fn start(wake: Wake) -> Result<(Arc<Frames>, ScreenSink), String> {
     Ok((frames, sink))
 }
 
+/// Wakes the UI only when a picture changes what the window lays out; Rune
+/// repaints the window showing the rest on its own.
 fn decode(units: &Receiver<AccessUnit>, mut decoder: Decoder, frames: &Frames, failed: &AtomicBool, wake: &dyn Fn()) {
+    let mut rgba = Vec::new();
     while let Ok(au) = units.recv() {
         match decoder.decode(&au) {
             Ok(Some(picture)) => {
-                if let Some(old) = frames.put(picture) {
-                    decoder.recycle(old);
+                let news = frames.show(&picture, &mut rgba);
+                decoder.recycle(picture);
+                if news {
+                    wake();
                 }
-                wake();
             }
             Ok(None) => {}
             Err(e) => {
@@ -102,14 +122,12 @@ pub struct Stream {
     pub frames: Arc<Frames>,
 }
 
-pub enum Action {
-    Close,
-    Stop(ClientId),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Layout {
+    /// Side by side, two to a row.
+    #[default]
     Grid,
+    /// One large, the others in a strip under it.
     Focus(ClientId),
 }
 
@@ -120,349 +138,100 @@ enum Button {
     Stop,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Target {
-    Nothing,
-    Tile(ClientId),
-    Button(ClientId, Button),
-}
-
-struct Tile {
-    stream: Stream,
-    shown: Option<Picture>,
-    scaler: Scaler,
-    area: Option<Area>,
-    redraw: bool,
-}
-
+/// The Screens window: whether it is open, and how it shows what you watch.
+#[derive(Default)]
 pub struct Window {
-    winit: Rc<winit::window::Window>,
-    input: egui_winit::State,
-    surface: softbuffer::Surface<Rc<winit::window::Window>, Rc<winit::window::Window>>,
-    tiles: Vec<Tile>,
+    handle: Option<WindowHandle>,
     layout: Layout,
-    pointer_px: Option<Pos2>,
-    controls_until: Option<Instant>,
-    pressed: Option<Instant>,
-    cursor: CursorIcon,
-    overlay: Option<Overlay>,
-    stale: bool,
+    /// When the controls hide, on the window's clock; none while hidden.
+    controls_until: Option<f64>,
+    /// The streams it showed when it last looked, to greet one that joins.
+    shown: Vec<ClientId>,
     title: String,
 }
 
 impl Window {
-    pub fn open(event_loop: &ActiveEventLoop, streams: Vec<Stream>) -> Result<Window, String> {
-        let attrs = winit::window::Window::default_attributes()
-            .with_title("T7")
-            .with_window_icon(crate::brand::window_icon())
-            .with_theme(Some(Theme::Dark))
-            .with_inner_size(LogicalSize::new(960.0, 540.0))
-            .with_min_inner_size(LogicalSize::new(480.0, 270.0));
-        let window = Rc::new(event_loop.create_window(attrs).map_err(|e| e.to_string())?);
-        let surface = softbuffer::Context::new(window.clone())
-            .and_then(|cx| softbuffer::Surface::new(&cx, window.clone()))
-            .map_err(|e| e.to_string())?;
-        let mut input = egui_winit::State::new(
-            egui::Context::default(),
-            egui::ViewportId::ROOT,
-            &window,
-            None,
-            Some(Theme::Dark),
-            None,
-        );
-        input.set_clipboard_shortcuts(false);
-        let mut window = Window {
-            winit: window,
-            input,
-            surface,
-            tiles: Vec::new(),
-            layout: Layout::Grid,
-            pointer_px: None,
-            controls_until: None,
-            pressed: None,
-            cursor: CursorIcon::Default,
-            overlay: None,
-            stale: true,
-            title: String::new(),
-        };
-        window.show(streams);
-        Ok(window)
-    }
-
-    pub fn id(&self) -> WindowId {
-        self.winit.id()
-    }
-
-    pub fn show(&mut self, streams: Vec<Stream>) {
-        let same = |t: &Tile, s: &Stream| t.stream.sharer == s.sharer && Arc::ptr_eq(&t.stream.frames, &s.frames);
-        let unchanged = streams.len() == self.tiles.len() && self.tiles.iter().zip(&streams).all(|(t, s)| same(t, s));
-        if unchanged {
-            for (tile, stream) in self.tiles.iter_mut().zip(streams) {
-                if tile.stream.name != stream.name {
-                    tile.stream.name = stream.name;
-                    tile.redraw = true;
-                    self.winit.request_redraw();
-                }
-            }
-        } else {
-            let mut old = std::mem::take(&mut self.tiles);
-            let added = streams.iter().any(|s| !old.iter().any(|t| same(t, s)));
-            self.tiles = streams
-                .into_iter()
-                .map(|stream| match old.iter().position(|t| same(t, &stream)) {
-                    Some(i) => Tile { stream, ..old.swap_remove(i) },
-                    None => Tile { stream, shown: None, scaler: Scaler::default(), area: None, redraw: true },
-                })
-                .collect();
-            if let Layout::Focus(sharer) = self.layout
-                && !self.tiles.iter().any(|t| t.stream.sharer == sharer)
-            {
-                self.layout = Layout::Grid;
-            }
-            self.restale();
-            if added {
-                self.winit.focus_window();
-            }
-        }
-        let title = match self.tiles.as_slice() {
-            [one] => format!("{}'s screen — T7", one.stream.name),
-            _ => "Screens — T7".to_owned(),
-        };
-        if title != self.title {
-            self.winit.set_title(&title);
-            self.title = title;
+    /// Opens the window while anything is watched, and closes it when
+    /// nothing is.
+    pub fn sync(&mut self, watching: bool, tx: &mut Tx) {
+        let open = self.handle.as_ref().is_some_and(|window| !window.is_closed());
+        if watching && !open {
+            *self = Self { handle: Some(tx.open_shared_window(spec())), ..Self::default() };
+        } else if !watching && let Some(window) = self.handle.take() {
+            window.close();
         }
     }
 
-    pub fn wake(&self) {
-        self.winit.request_redraw();
-    }
-
-    pub fn wake_at(&self) -> Option<Instant> {
-        self.controls_until
-    }
-
-    pub fn hide_idle_controls(&mut self, now: Instant) {
-        if self.controls_until.is_some_and(|at| at <= now) {
-            self.controls_until = None;
-            self.redraw_all();
-            self.winit.set_cursor_visible(!self.fullscreen());
-            self.set_cursor();
-        }
-    }
-
-    pub fn event(&mut self, event: &WindowEvent, bindings: &Bindings, capturing: bool) -> Option<Action> {
-        match event {
-            WindowEvent::CloseRequested => return Some(Action::Close),
-            WindowEvent::RedrawRequested => self.paint(),
-            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => self.restale(),
-            WindowEvent::CursorMoved { position, .. } => {
-                self.pointer_moved(Some(pos2(position.x as f32, position.y as f32)));
-            }
-            WindowEvent::CursorLeft { .. } => self.pointer_moved(None),
-            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
-                return self.press();
-            }
-            WindowEvent::KeyboardInput { .. } | WindowEvent::ModifiersChanged(_) | WindowEvent::Focused(_) => {
-                let _ = self.input.on_window_event(&self.winit, event);
-                let events = std::mem::take(&mut self.input.egui_input_mut().events);
-                if !capturing
-                    && matches!(event, WindowEvent::KeyboardInput { event, .. } if !event.repeat)
-                    && let Some(action) = events.iter().find_map(|event| fullscreen_action(bindings, event))
-                {
-                    self.set_fullscreen(action == KeyAction::ToggleFullscreen && !self.fullscreen());
-                }
-            }
-            _ => {}
-        }
-        None
-    }
-
-    fn fullscreen(&self) -> bool {
-        self.winit.fullscreen().is_some()
-    }
-
-    fn set_fullscreen(&mut self, on: bool) {
-        if on != self.fullscreen() {
-            self.winit.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
-            self.restale();
-        }
-    }
-
-    fn set_layout(&mut self, layout: Layout) {
-        if self.layout != layout {
-            self.layout = layout;
-            self.restale();
-        }
-    }
-
-    fn restale(&mut self) {
-        self.stale = true;
-        self.winit.request_redraw();
-    }
-
-    fn redraw_all(&mut self) {
-        self.tiles.iter_mut().for_each(|t| t.redraw = true);
-        self.winit.request_redraw();
-    }
-
-    fn redraw(&mut self, target: Target) {
-        let sharer = match target {
-            Target::Nothing => return,
-            Target::Tile(sharer) | Target::Button(sharer, _) => sharer,
-        };
-        if let Some(tile) = self.tiles.iter_mut().find(|t| t.stream.sharer == sharer) {
-            tile.redraw = true;
-            self.winit.request_redraw();
-        }
-    }
-
-    fn pointer_moved(&mut self, pointer_px: Option<Pos2>) {
-        let (target, shown) = (self.target(), self.controls_until.is_some());
-        self.pointer_px = pointer_px;
-        self.controls_until = pointer_px.map(|_| Instant::now() + CONTROLS_LINGER);
-        if pointer_px.is_some() && !shown {
-            self.winit.set_cursor_visible(true);
-        }
-        if shown != self.controls_until.is_some() {
-            self.redraw_all();
-        } else if target != self.target() {
-            self.redraw(target);
-            self.redraw(self.target());
-        }
-        self.set_cursor();
-    }
-
-    fn press(&mut self) -> Option<Action> {
-        let now = Instant::now();
-        let double = self.pressed.is_some_and(|at| now.duration_since(at) < DOUBLE_CLICK);
-        self.pressed = (!double).then_some(now);
-        match self.target() {
-            Target::Button(sharer, button) => {
-                self.pressed = None;
-                match button {
-                    Button::Stop => return Some(Action::Stop(sharer)),
-                    Button::Fullscreen => self.set_fullscreen(!self.fullscreen()),
-                    Button::ShowAll => self.set_layout(Layout::Grid),
-                }
-            }
-            Target::Tile(sharer) => {
-                if self.tiles.len() > 1 {
-                    self.set_layout(Layout::Focus(sharer));
-                }
-                if double {
-                    self.set_fullscreen(!self.fullscreen());
-                }
-            }
-            Target::Nothing if double => self.set_fullscreen(!self.fullscreen()),
-            Target::Nothing => {}
-        }
-        self.set_cursor();
-        None
-    }
-
-    fn set_cursor(&mut self) {
-        let clickable = match self.target() {
-            Target::Button(..) => true,
-            Target::Tile(sharer) => self.tiles.len() > 1 && self.layout != Layout::Focus(sharer),
-            Target::Nothing => false,
-        };
-        let cursor = if clickable { CursorIcon::Pointer } else { CursorIcon::Default };
-        if cursor != self.cursor {
-            self.cursor = cursor;
-            self.winit.set_cursor(cursor);
-        }
-    }
-
-    fn ppp(&self) -> f32 {
-        self.winit.scale_factor() as f32
-    }
-
-    fn target(&self) -> Target {
-        let Some(pointer_px) = self.pointer_px else { return Target::Nothing };
-        let ppp = self.ppp();
-        let pointer = pointer_px / ppp;
-        let hovered = self.tiles.iter().find_map(|t| {
-            let area = rect_of(t.area?, ppp);
-            area.contains(pointer).then_some((t.stream.sharer, area))
-        });
-        let Some((sharer, area)) = hovered else { return Target::Nothing };
-        let buttons = if self.controls_until.is_some() { buttons(self.layout, self.tiles.len(), sharer) } else { &[] };
-        let hit = buttons.iter().enumerate().find(|&(i, _)| button_rect_from_right(area, i).contains(pointer));
-        hit.map_or(Target::Tile(sharer), |(_, &button)| Target::Button(sharer, button))
-    }
-
-    fn paint(&mut self) {
-        let size = self.winit.inner_size();
-        let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
-        if let Err(e) = self.surface.resize(w, h) {
-            return tracing::error!("cannot resize the screens window: {e}");
-        }
-        let (width, height) = (size.width as usize, size.height as usize);
-        let stale = std::mem::take(&mut self.stale);
-        if stale {
-            let focus = match self.layout {
-                Layout::Focus(sharer) => self.tiles.iter().position(|t| t.stream.sharer == sharer),
-                Layout::Grid => None,
-            };
-            let strip = if self.fullscreen() { Strip::Hidden } else { Strip::Shown };
-            let areas = arrange((width, height), self.ppp(), self.tiles.len(), focus, strip);
-            for (tile, area) in self.tiles.iter_mut().zip(areas) {
-                tile.area = area;
-            }
-        }
-        let look = self.look();
-        for tile in &mut self.tiles {
-            tile.redraw |= tile.stream.frames.take_newest(&mut tile.shown);
-        }
-
-        let mut buffer = match self.surface.buffer_mut() {
-            Ok(buffer) => buffer,
-            Err(e) => return tracing::error!("cannot map the screens window: {e}"),
-        };
-        let stale = stale || buffer.age() == 0;
-        if stale {
-            buffer.fill(BACKGROUND);
-            self.tiles.iter_mut().for_each(|t| t.redraw = true);
-        }
-        let mut damage = Vec::new();
-        for tile in self.tiles.iter_mut().filter(|t| t.redraw) {
-            let Some(area) = tile.area else { continue };
-            match &tile.shown {
-                Some(picture) => tile.scaler.draw(picture, &mut buffer, width, area),
-                None => area.clear(&mut buffer, width),
-            }
-            damage.push(damage_rect(area));
-        }
-        let dressed = |t: &Tile| t.redraw && t.area.is_some() && (look.controls || t.shown.is_none());
-        if self.tiles.iter().any(dressed) {
-            let overlay = self.overlay.get_or_insert_with(Overlay::new);
-            overlay.paint(&mut buffer, (width, height), look.ppp, |p| {
-                self.tiles.iter().filter(|t| dressed(t)).for_each(|tile| dress(p, tile, look));
-            });
-        }
-        self.tiles.iter_mut().for_each(|t| t.redraw = false);
-
-        let system_repaint = damage.is_empty();
-        let presented = if stale || system_repaint { buffer.present() } else { buffer.present_with_damage(&damage) };
-        if let Err(e) = presented {
-            tracing::error!("cannot present the screens window: {e}");
-        }
-    }
-
-    fn look(&self) -> Look {
-        Look {
-            layout: self.layout,
-            count: self.tiles.len(),
-            controls: self.controls_until.is_some(),
-            fullscreen: self.fullscreen(),
-            target: self.target(),
-            ppp: self.ppp(),
+    fn pointer_moved(&mut self, tx: &mut Tx) {
+        let until = tx.clock() + CONTROLS_LINGER;
+        let shown = self.controls_until.replace(until).is_some();
+        tx.wake_at_key(CONTROLS_HIDE, until);
+        if shown {
+            tx.live_only();
         }
     }
 }
 
-fn fullscreen_action(bindings: &Bindings, event: &egui::Event) -> Option<KeyAction> {
+fn spec() -> SharedWindowSpec<App> {
+    SharedWindowSpec::new(WINDOW, "Screens — T7", SIZE, view)
+        .min_size(MIN_SIZE)
+        .color_scheme(ColorScheme::Dark)
+        .poll(poll)
+        .on_key_capture(key_down)
+        .on_close(|app: &mut App, _: &mut Tx| app.stop_watching_all())
+}
+
+/// The window's own look at the app whenever it wakes: it comes forward for
+/// a screen that joins and animates it in, shows all again when the one it
+/// showed large leaves, keeps its title, lays out a picture that arrived, and
+/// hides the controls once the pointer rests.
+fn poll(app: &mut App, _now: f64, tx: &mut Tx) -> bool {
+    let streams = app.screens();
+    let title = match streams.as_slice() {
+        [one] => format!("{}'s screen — T7", one.name),
+        _ => "Screens — T7".to_owned(),
+    };
+    let news = streams.iter().fold(false, |news, s| s.frames.take_news() | news);
+    let window = app.screens_window_mut();
+    let sharers: Vec<ClientId> = streams.iter().map(|s| s.sharer).collect();
+    if sharers != window.shown {
+        if sharers.iter().any(|s| !window.shown.contains(s)) {
+            tx.focus_window(WINDOW);
+        }
+        if let Layout::Focus(focused) = window.layout
+            && !sharers.contains(&focused)
+        {
+            window.layout = Layout::Grid;
+        }
+        window.shown = sharers;
+        tx.animated();
+    }
+    if title != window.title {
+        tx.set_title(title.clone());
+        window.title = title;
+    }
+    let idle = window.controls_until.is_some_and(|until| until <= tx.clock());
+    if idle {
+        window.controls_until = None;
+    }
+    idle || news
+}
+
+fn key_down(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
+    let input = crate::shell::input::key(event, true, tx);
+    let Some(action) = input.and_then(|input| fullscreen_action(&app.settings().bindings, input)) else {
+        return false;
+    };
+    if action == KeyAction::ToggleFullscreen {
+        tx.toggle_full_screen();
+    } else {
+        tx.set_full_screen(false);
+    }
+    tx.live_only();
+    true
+}
+
+fn fullscreen_action(bindings: &Bindings, event: Input) -> Option<KeyAction> {
     let (chord, false) = Chord::from_press(event)? else { return None };
     [KeyAction::ToggleFullscreen, KeyAction::ExitFullscreen]
         .into_iter()
@@ -474,11 +243,104 @@ struct Look {
     layout: Layout,
     count: usize,
     controls: bool,
-    fullscreen: bool,
-    target: Target,
-    ppp: f32,
+    full_screen: bool,
 }
 
+fn view(app: &App, cx: &mut Cx<App>) -> El {
+    let streams = app.screens();
+    let window = app.screens_window();
+    let full_screen = cx.is_full_screen();
+    let controls = window.controls_until.is_some();
+    let focus = match window.layout {
+        Layout::Focus(sharer) => streams.iter().position(|s| s.sharer == sharer),
+        Layout::Grid => None,
+    };
+    let strip = if full_screen { Strip::Hidden } else { Strip::Shown };
+    let areas = arrange(cx.window_size(), streams.len(), focus, strip);
+    let layout = if focus.is_some() { window.layout } else { Layout::Grid };
+    let look = Look { layout, count: streams.len(), controls, full_screen };
+    let tiles = streams.iter().zip(areas).filter_map(|(stream, area)| Some(tile(stream, area?, look)));
+    let root = el()
+        .key("screens")
+        .w_full()
+        .h_full()
+        .fill(kit().c.page)
+        .children(tiles)
+        .on_pointer_move_local(|app: &mut App, _: PointerEvent, tx: &mut Tx| {
+            app.screens_window_mut().pointer_moved(tx);
+        })
+        .on_hover_change(|app: &mut App, inside: bool, tx: &mut Tx| {
+            let window = app.screens_window_mut();
+            if inside || window.controls_until.take().is_none() {
+                tx.live_only();
+            }
+        });
+    if full_screen && !controls { root.cursor(Cursor::Hidden) } else { root }
+}
+
+/// One screen at `area`: its picture as large as fits, and while the
+/// pointer moves, who shares it and what you can do with it.
+fn tile(stream: &Stream, area: Area, look: Look) -> El {
+    let sharer = stream.sharer;
+    let c = &kit().c;
+    let mut tile = el()
+        .key(format!("screen-{sharer}"))
+        .absolute(area.x, area.y)
+        .size(area.width, area.height)
+        .fill(Color::BLACK)
+        .center()
+        .hover_group()
+        .pixels_fit(&stream.frames.pixels, SurfaceFit::Fit)
+        .transition(Transition::scale(0.96).combined(Transition::opacity()))
+        .on_double_press(|_: &mut App, tx: &mut Tx| {
+            tx.toggle_full_screen();
+            tx.live_only();
+        });
+    if area.x > 0.0 || area.y > 0.0 {
+        tile = tile.radius(theme::RADIUS).clip_rounded(theme::RADIUS);
+    }
+    if look.count > 1 && look.layout != Layout::Focus(sharer) {
+        tile = tile
+            .cursor(Cursor::Pointer)
+            .on_press(move |app: &mut App| app.screens_window_mut().layout = Layout::Focus(sharer));
+    }
+    if !stream.frames.arrived() {
+        let waiting = format!("Waiting for {}'s screen…", stream.name);
+        let font = if area.height < 2.0 * STRIP_HEIGHT { theme::text().small } else { theme::text().body };
+        tile = tile.child(text(waiting).font(font).color(c.text_muted).align(rune::Align::Center).wrap().px(PAD));
+    }
+    if look.controls {
+        tile = tile.child(name_tag(&stream.name, area)).children(buttons_group(sharer, look));
+    }
+    tile
+}
+
+/// Translucent black behind the controls, so they read over any picture.
+fn control_fill() -> Color {
+    Color::srgb(0x0f0f0f).alpha(0.92)
+}
+
+fn name_tag(name: &str, area: Area) -> El {
+    let small = area.height < 2.0 * STRIP_HEIGHT;
+    let (inset, avatar, height, size) = if small { (6.0, 16.0, 22.0, 12.0) } else { (10.0, 20.0, 28.0, 12.5) };
+    let c = &kit().c;
+    row()
+        .absolute(inset, inset)
+        .max_w(area.width - 2.0 * inset)
+        .h(height)
+        .pl((height - avatar) / 2.0)
+        .pr(10.0)
+        .gap(6.0)
+        .items_center()
+        .radius(8.0)
+        .fill(control_fill())
+        .border(1.0, c.border_strong)
+        .transition(Transition::opacity())
+        .child(widgets::avatar(name, avatar))
+        .child(text(name.to_owned()).font(TextStyle::new(size, 400.0)).color(c.text_base).truncate().shrink())
+}
+
+/// The buttons a tile shows, rightmost first.
 fn buttons(layout: Layout, count: usize, sharer: ClientId) -> &'static [Button] {
     match layout {
         _ if count == 1 => &[Button::Stop, Button::Fullscreen],
@@ -488,59 +350,60 @@ fn buttons(layout: Layout, count: usize, sharer: ClientId) -> &'static [Button] 
     }
 }
 
-fn dress(p: &egui::Painter, tile: &Tile, look: Look) {
-    let Some(area) = tile.area else { return };
-    let rect = rect_of(area, look.ppp);
-    let p = p.with_clip_rect(rect);
-    let (sharer, name) = (tile.stream.sharer, &tile.stream.name);
-    if tile.shown.is_none() {
-        let wait = format!("Waiting for {name}'s screen…");
-        p.text(rect.center(), Align2::CENTER_CENTER, wait, FontId::proportional(13.5), theme::TEXT_DIM);
+fn buttons_group(sharer: ClientId, look: Look) -> Option<El> {
+    let shown = buttons(look.layout, look.count, sharer);
+    if shown.is_empty() {
+        return None;
     }
-    if !look.controls {
-        return;
-    }
-    name_tag(&p, rect, name, rect.height() < 2.0 * STRIP_HEIGHT_PT);
-
-    let hovered = matches!(look.target, Target::Tile(s) | Target::Button(s, _) if s == sharer);
-    let buttons = buttons(look.layout, look.count, sharer);
-    if buttons.is_empty() || (look.layout == Layout::Grid && look.count > 1 && !hovered) {
-        return;
-    }
-    let group = button_rect_from_right(rect, 0).union(button_rect_from_right(rect, buttons.len() - 1)).expand(6.0);
-    p.rect(group, CornerRadius::same(8), CONTROL_BG, Stroke::new(1.0, theme::BORDER_STRONG), StrokeKind::Inside);
-    for (i, &button) in buttons.iter().enumerate() {
-        let at = button_rect_from_right(rect, i);
-        let lit = look.target == Target::Button(sharer, button);
-        if lit {
-            p.rect_filled(at, CornerRadius::same(6), theme::SURFACE_HOVER);
-        }
-        let color = if lit { theme::TEXT } else { theme::TEXT_DIM };
-        let glyph = Rect::from_center_size(at.center(), vec2(16.0, 16.0));
-        match button {
-            Button::Stop => icons::paint(&p, glyph, Icon::Cross, color),
-            Button::Fullscreen => paint_fullscreen(&p, glyph, look.fullscreen, color),
-            Button::ShowAll => paint_grid(&p, glyph, color),
-        }
-        if lit {
-            let tip = match button {
-                Button::Stop => "Stop watching",
-                Button::Fullscreen if look.fullscreen => "Exit full screen",
-                Button::Fullscreen => "Full screen",
-                Button::ShowAll => "Show all",
-            };
-            let galley = p.layout_no_wrap(tip.to_owned(), FontId::proportional(12.5), theme::TEXT);
-            let tag = Rect::from_min_size(
-                pos2(group.right() - galley.size().x - 16.0, group.bottom() + 6.0),
-                galley.size() + vec2(16.0, 8.0),
-            );
-            p.rect(tag, CornerRadius::same(6), CONTROL_BG, Stroke::new(1.0, theme::BORDER_STRONG), StrokeKind::Inside);
-            p.galley(tag.min + vec2(8.0, 4.0), galley, theme::TEXT);
-        }
-    }
+    let group = row()
+        .pin(None, Some(10.0), Some(10.0), None)
+        .padding(4.0)
+        .gap(4.0)
+        .radius(8.0)
+        .fill(control_fill())
+        .border(1.0, kit().c.border_strong)
+        .transition(Transition::opacity())
+        .children(shown.iter().rev().map(|&button| control(sharer, button, look.full_screen)));
+    // Side by side, only the screen under the pointer offers its buttons.
+    Some(if look.layout == Layout::Grid && look.count > 1 { group.group_opacity(0.0, 1.0) } else { group })
 }
 
-const CONTROL_BG: Color32 = Color32::from_rgba_premultiplied(15, 15, 15, 235);
+fn control(sharer: ClientId, button: Button, full_screen: bool) -> El {
+    let (label, key) = match button {
+        Button::Stop => ("Stop watching", format!("screen-{sharer}-stop")),
+        Button::Fullscreen if full_screen => ("Exit full screen", format!("screen-{sharer}-full-screen")),
+        Button::Fullscreen => ("Full screen", format!("screen-{sharer}-full-screen")),
+        Button::ShowAll => ("Show all", "screens-show-all".to_owned()),
+    };
+    IconButton::from_el_with(move |ink| match button {
+        Button::Stop => icons::icon(Icon::Cross, 16.0, ink),
+        Button::Fullscreen if full_screen => icons::icon(Icon::ExitFullScreen, 16.0, ink),
+        Button::Fullscreen => icons::icon(Icon::FullScreen, 16.0, ink),
+        Button::ShowAll => icons::icon(Icon::Grid, 16.0, ink),
+    })
+    .variant(IconButtonVariant::Ghost)
+    .label(label)
+    .help(label)
+    .on_press(move |app: &mut App, tx: &mut Tx| match button {
+        Button::Stop => app.stop_watching(sharer),
+        Button::Fullscreen => {
+            tx.toggle_full_screen();
+            tx.live_only();
+        }
+        Button::ShowAll => app.screens_window_mut().layout = Layout::Grid,
+    })
+    .build(kit())
+    .key(key)
+}
+
+/// A rectangle in the window, in points.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Area {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Strip {
@@ -548,216 +411,145 @@ enum Strip {
     Hidden,
 }
 
-fn arrange(size: (usize, usize), ppp: f32, count: usize, focus: Option<usize>, strip: Strip) -> Vec<Option<Area>> {
+/// Where each of `count` screens goes in a window of `size` points; none
+/// for a screen the layout leaves out. Every screen gets a rectangle of its
+/// own, so a change of layout moves and resizes them on springs.
+fn arrange(size: (f32, f32), count: usize, focus: Option<usize>, strip: Strip) -> Vec<Option<Area>> {
     let (width, height) = size;
+    let whole = Area { x: 0.0, y: 0.0, width, height };
     if count <= 1 {
-        return vec![Some(Area::whole(width, height)); count];
+        return vec![Some(whole); count];
     }
-    let px = |points: f32| (points * ppp).round() as usize;
-    let (pad, strip_h) = (px(PAD_PT), px(STRIP_HEIGHT_PT));
-    let (inner_w, inner_h) = (width.saturating_sub(2 * pad), height.saturating_sub(2 * pad));
+    let (inner_w, inner_h) = ((width - 2.0 * PAD).max(0.0), (height - 2.0 * PAD).max(0.0));
     let area = |x, y, width, height| Some(Area { x, y, width, height });
     match focus {
-        Some(focused) if strip == Strip::Hidden || inner_h < 3 * strip_h => {
-            (0..count).map(|i| if i == focused { area(0, 0, width, height) } else { None }).collect()
+        Some(focused) if strip == Strip::Hidden || inner_h < 3.0 * STRIP_HEIGHT => {
+            (0..count).map(|i| (i == focused).then_some(whole)).collect()
         }
         Some(focused) => {
-            let others = count - 1;
-            let thumb_w = (strip_h * 16 / 9).min(inner_w.saturating_sub(pad * (others - 1)) / others);
-            let strip_y = height - pad - strip_h;
-            let mut x = pad;
+            let others = (count - 1) as f32;
+            let thumb_w = (STRIP_HEIGHT * 16.0 / 9.0).floor().min((inner_w - PAD * (others - 1.0)) / others);
+            let strip_y = height - PAD - STRIP_HEIGHT;
+            let mut x = PAD;
             (0..count)
                 .map(|i| {
                     if i == focused {
-                        return area(pad, pad, inner_w, inner_h - pad - strip_h);
+                        return area(PAD, PAD, inner_w, inner_h - PAD - STRIP_HEIGHT);
                     }
                     let at = x;
-                    x += thumb_w + pad;
-                    area(at, strip_y, thumb_w, strip_h)
+                    x += thumb_w + PAD;
+                    area(at, strip_y, thumb_w, STRIP_HEIGHT)
                 })
                 .collect()
         }
         None => {
-            let (cols, rows) = (2, count.div_ceil(2));
-            let cell_w = inner_w.saturating_sub(pad) / cols;
-            let cell_h = inner_h.saturating_sub(pad * (rows - 1)) / rows;
+            let rows = count.div_ceil(2);
+            let cell_w = (inner_w - PAD) / 2.0;
+            let cell_h = (inner_h - PAD * (rows - 1) as f32) / rows as f32;
             (0..count)
                 .map(|i| {
-                    let (row, col) = (i / cols, i % cols);
-                    let in_row = (count - row * cols).min(cols);
-                    let indent = (inner_w - (in_row * cell_w + (in_row - 1) * pad)) / 2;
-                    area(pad + indent + col * (cell_w + pad), pad + row * (cell_h + pad), cell_w, cell_h)
+                    let (row, col) = (i / 2, (i % 2) as f32);
+                    let in_row = (count - row * 2).min(2) as f32;
+                    let indent = (inner_w - (in_row * cell_w + (in_row - 1.0) * PAD)) / 2.0;
+                    area(PAD + indent + col * (cell_w + PAD), PAD + row as f32 * (cell_h + PAD), cell_w, cell_h)
                 })
                 .collect()
         }
     }
 }
 
-fn rect_of(area: Area, ppp: f32) -> Rect {
-    Rect::from_min_size(pos2(area.x as f32, area.y as f32), vec2(area.width as f32, area.height as f32)) / ppp
-}
-
-fn damage_rect(area: Area) -> softbuffer::Rect {
-    let one = NonZeroU32::MIN;
-    softbuffer::Rect {
-        x: area.x as u32,
-        y: area.y as u32,
-        width: NonZeroU32::new(area.width as u32).unwrap_or(one),
-        height: NonZeroU32::new(area.height as u32).unwrap_or(one),
-    }
-}
-
-fn button_rect_from_right(tile: Rect, i: usize) -> Rect {
-    let right = tile.right() - 16.0 - i as f32 * 36.0;
-    Rect::from_min_max(pos2(right - 30.0, tile.top() + 16.0), pos2(right, tile.top() + 46.0))
-}
-
-fn name_tag(p: &egui::Painter, tile: Rect, name: &str, small: bool) {
-    let (inset, avatar, pad_l, pad_r, height, size) =
-        if small { (6.0, 16.0, 4.0, 8.0, 22.0, 12.0) } else { (10.0, 20.0, 6.0, 10.0, 28.0, 12.5) };
-    let max_text = tile.width() - 2.0 * inset - pad_l - avatar - 6.0 - pad_r;
-    let mut job =
-        LayoutJob::single_section(name.to_owned(), TextFormat::simple(FontId::proportional(size), theme::TEXT));
-    job.wrap = TextWrapping::truncate_at_width(max_text.max(0.0));
-    let galley = p.layout_job(job);
-    let tag = Rect::from_min_size(
-        tile.min + vec2(inset, inset),
-        vec2(pad_l + avatar + 6.0 + galley.size().x + pad_r, height),
-    );
-    p.rect(tag, CornerRadius::same(8), CONTROL_BG, Stroke::new(1.0, theme::BORDER_STRONG), StrokeKind::Inside);
-    let center = pos2(tag.left() + pad_l + avatar / 2.0, tag.center().y);
-    p.circle_filled(center, avatar / 2.0, theme::avatar_color(name));
-    let initial: String = name.chars().next().map_or_default(|c| c.to_uppercase().collect());
-    p.text(center, Align2::CENTER_CENTER, initial, FontId::proportional(avatar * 0.55), Color32::WHITE);
-    let text_at = pos2(center.x + avatar / 2.0 + 6.0, tag.center().y - galley.size().y / 2.0);
-    p.galley(text_at, galley, theme::TEXT);
-}
-
-fn paint_fullscreen(p: &egui::Painter, rect: Rect, inward: bool, color: Color32) {
-    let stroke = Stroke::new(1.6, color);
-    let arm = rect.width() * 0.35;
-    for (corner, dx, dy) in [
-        (rect.left_top(), 1.0, 1.0),
-        (rect.right_top(), -1.0, 1.0),
-        (rect.left_bottom(), 1.0, -1.0),
-        (rect.right_bottom(), -1.0, -1.0),
-    ] {
-        let elbow = if inward { corner + vec2(dx, dy) * arm } else { corner };
-        let (h, v) = if inward { (vec2(-dx, 0.0), vec2(0.0, -dy)) } else { (vec2(dx, 0.0), vec2(0.0, dy)) };
-        p.line_segment([elbow, elbow + h * arm], stroke);
-        p.line_segment([elbow, elbow + v * arm], stroke);
-    }
-}
-
-fn paint_grid(p: &egui::Painter, rect: Rect, color: Color32) {
-    let gap = rect.width() * 0.14;
-    let cell = (rect.width() - gap) / 2.0;
-    for (col, row) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
-        let min = rect.min + vec2(col, row) * (cell + gap);
-        p.rect_stroke(
-            Rect::from_min_size(min, vec2(cell, cell)),
-            CornerRadius::same(2),
-            Stroke::new(1.5, color),
-            StrokeKind::Inside,
-        );
-    }
-}
-
-struct Overlay {
-    ctx: egui::Context,
-    renderer: EguiSoftwareRender,
-}
-
-impl Overlay {
-    fn new() -> Overlay {
-        let renderer = EguiSoftwareRender::new(ColorFieldOrder::Bgra).with_caching(false);
-        Overlay { ctx: egui::Context::default(), renderer }
-    }
-
-    fn paint(&mut self, buffer: &mut [u32], size: (usize, usize), ppp: f32, draw: impl Fn(&egui::Painter)) {
-        let (width, height) = size;
-        let mut input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width as f32, height as f32) / ppp)),
-            ..Default::default()
-        };
-        input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
-        let mut out = self.ctx.run_pass(input, |ctx| draw(&ctx.layer_painter(egui::LayerId::background())));
-        let prims = self.ctx.tessellate(out.shapes, out.pixels_per_point);
-        let px: &mut [[u8; 4]] = bytemuck::cast_slice_mut(buffer);
-        let mut target = BufferMutRef::new(px, width, height);
-        self.renderer.render(&mut target, &prims, &out.textures_delta, out.pixels_per_point);
-        out.textures_delta.clear();
-    }
+/// The Screens window on its own, with its poll and keys, to drive headless.
+#[cfg(test)]
+pub(crate) fn alone(app: App) -> rune::App<App> {
+    let mut spec = rune::AppSpec::without_init("Screens", SIZE, view);
+    spec.poll = Some(poll);
+    rune::App::new(spec).with_state(app).on_key_capture(key_down)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys::{Key, Mods};
 
     #[test]
     fn fullscreen_actions_follow_the_live_profile_bindings() {
         let mut bindings = Bindings::default();
         let mut hold = None;
-        let down = |key| egui::Event::Key {
-            key,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        };
-        assert_eq!(fullscreen_action(&bindings, &down(egui::Key::F11)), Some(KeyAction::ToggleFullscreen));
-        assert_eq!(fullscreen_action(&bindings, &down(egui::Key::Escape)), Some(KeyAction::ExitFullscreen));
-        let f6 = down(egui::Key::F6);
-        let binding = crate::bindings::Binding::Chord(Chord::from_press(&f6).unwrap().0);
+        let down = |key| Input::Key { key, physical: key, pressed: true, repeat: false, mods: Mods::NONE };
+        assert_eq!(fullscreen_action(&bindings, down(Key::F11)), Some(KeyAction::ToggleFullscreen));
+        assert_eq!(fullscreen_action(&bindings, down(Key::Escape)), Some(KeyAction::ExitFullscreen));
+        let f6 = down(Key::F6);
+        let binding = crate::bindings::Binding::Chord(Chord::from_press(f6).unwrap().0);
         bindings.set(KeyAction::ExitFullscreen, &mut hold, Some(binding)).unwrap();
-        assert_eq!(fullscreen_action(&bindings, &down(egui::Key::Escape)), None);
-        assert_eq!(fullscreen_action(&bindings, &f6), Some(KeyAction::ExitFullscreen));
+        assert_eq!(fullscreen_action(&bindings, down(Key::Escape)), None);
+        assert_eq!(fullscreen_action(&bindings, f6), Some(KeyAction::ExitFullscreen));
     }
 
-    fn area(x: usize, y: usize, width: usize, height: usize) -> Area {
+    fn area(x: f32, y: f32, width: f32, height: f32) -> Area {
         Area { x, y, width, height }
     }
 
     #[test]
     fn one_screen_fills_the_window() {
-        assert_eq!(arrange((960, 540), 1.0, 1, None, Strip::Shown), [Some(area(0, 0, 960, 540))]);
-        assert_eq!(arrange((960, 540), 1.0, 1, Some(0), Strip::Shown), [Some(area(0, 0, 960, 540))]);
+        assert_eq!(arrange((960.0, 540.0), 1, None, Strip::Shown), [Some(area(0.0, 0.0, 960.0, 540.0))]);
+        assert_eq!(arrange((960.0, 540.0), 1, Some(0), Strip::Shown), [Some(area(0.0, 0.0, 960.0, 540.0))]);
     }
 
     #[test]
     fn two_sit_side_by_side_and_three_or_four_in_two_rows() {
         assert_eq!(
-            arrange((960, 540), 1.0, 2, None, Strip::Shown),
-            [Some(area(8, 8, 468, 524)), Some(area(484, 8, 468, 524))]
+            arrange((960.0, 540.0), 2, None, Strip::Shown),
+            [Some(area(8.0, 8.0, 468.0, 524.0)), Some(area(484.0, 8.0, 468.0, 524.0))]
         );
-        let three = arrange((960, 540), 1.0, 3, None, Strip::Shown);
+        let three = arrange((960.0, 540.0), 3, None, Strip::Shown);
         assert_eq!(
             three,
-            [Some(area(8, 8, 468, 258)), Some(area(484, 8, 468, 258)), Some(area(246, 274, 468, 258))],
+            [
+                Some(area(8.0, 8.0, 468.0, 258.0)),
+                Some(area(484.0, 8.0, 468.0, 258.0)),
+                Some(area(246.0, 274.0, 468.0, 258.0))
+            ],
             "last one centered"
         );
-        let four = arrange((1920, 1080), 2.0, 4, None, Strip::Shown);
-        assert_eq!(four[3], Some(area(968, 548, 936, 516)), "in pixels at 200%");
+        let four = arrange((960.0, 540.0), 4, None, Strip::Shown);
+        assert_eq!(four[3], Some(area(484.0, 274.0, 468.0, 258.0)));
     }
 
     #[test]
     fn a_focused_screen_fills_the_window_above_a_strip_of_the_others() {
-        let focused = arrange((960, 540), 1.0, 3, Some(1), Strip::Shown);
-        assert_eq!(focused, [Some(area(8, 440, 163, 92)), Some(area(8, 8, 944, 424)), Some(area(179, 440, 163, 92))]);
-        let full = arrange((1920, 1080), 1.0, 3, Some(2), Strip::Hidden);
-        assert_eq!(full, [None, None, Some(area(0, 0, 1920, 1080))], "full screen shows only the focused one");
-        let low = arrange((960, 270), 1.0, 2, Some(0), Strip::Shown);
-        assert_eq!(low, [Some(area(0, 0, 960, 270)), None], "no room for the strip");
+        let focused = arrange((960.0, 540.0), 3, Some(1), Strip::Shown);
+        assert_eq!(
+            focused,
+            [
+                Some(area(8.0, 440.0, 163.0, 92.0)),
+                Some(area(8.0, 8.0, 944.0, 424.0)),
+                Some(area(179.0, 440.0, 163.0, 92.0))
+            ]
+        );
+        let full = arrange((1920.0, 1080.0), 3, Some(2), Strip::Hidden);
+        assert_eq!(full, [None, None, Some(area(0.0, 0.0, 1920.0, 1080.0))], "full screen shows only the focused one");
+        let low = arrange((960.0, 270.0), 2, Some(0), Strip::Shown);
+        assert_eq!(low, [Some(area(0.0, 0.0, 960.0, 270.0)), None], "no room for the strip");
     }
 
     #[test]
-    fn a_new_picture_replaces_the_one_shown() {
+    fn pictures_reach_rune_as_rgba_and_only_a_new_size_is_news() {
         let frames = Frames::default();
-        let mut shown = None;
-        assert!(!frames.take_newest(&mut shown), "nothing yet");
-        frames.put(Picture { width: 1, ..Picture::default() });
-        assert!(frames.take_newest(&mut shown));
-        assert_eq!(shown.as_ref().map(|p| p.width), Some(1));
-        assert!(!frames.take_newest(&mut shown), "already shown");
+        let mut rgba = Vec::new();
+        assert!(!frames.arrived() && !frames.take_news(), "nothing yet");
+        let picture = |width, pixel| Picture { width, height: 1, pixels: vec![pixel; width as usize] };
+        assert!(frames.show(&picture(2, 0x0012_3456), &mut rgba), "the first picture");
+        assert!(frames.arrived() && frames.take_news() && !frames.take_news(), "news once");
+        assert!(!frames.show(&picture(2, 0x00ab_cdef), &mut rgba), "same size: Rune repaints, the view stays");
+        assert_eq!(
+            frames.pixels.to_rgba().map(|(.., rgba)| rgba),
+            Some(vec![0xab, 0xcd, 0xef, 0xFF, 0xab, 0xcd, 0xef, 0xFF])
+        );
+        assert!(frames.show(&picture(3, 0), &mut rgba) && frames.take_news(), "a new size");
+        assert!(
+            !frames.show(&Picture { width: 4, height: 4, pixels: vec![0; 3] }, &mut rgba),
+            "short pictures are dropped"
+        );
+        assert_eq!(frames.pixels.size(), (3, 1));
     }
 }

@@ -1,11 +1,12 @@
-//! Tiny vector icons (outline style) painted directly — no font or image
-//! assets needed and razor sharp at any DPI. Coordinates use a 24×24 grid.
+//! Tiny vector icons (outline style) drawn as Rune shapes: no font or image
+//! assets, sharp at any scale. Coordinates use a 24×24 grid that the shape's
+//! view box stretches to the element's size.
 
 use std::f32::consts::PI;
 
-use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, pos2};
+use rune::{Color, El, LineCap, Shape, canvas};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
     Speaker,
     Mic,
@@ -47,24 +48,39 @@ pub enum Icon {
     Kick,
     Ban,
     Warning,
+    /// Four corners pointing out: fill the screen.
+    FullScreen,
+    /// Four corners pointing in: back from full screen.
+    ExitFullScreen,
+    /// Four squares: every screen side by side.
+    Grid,
+    /// A solid triangle pointing right: play a video.
+    Play,
 }
 
-struct Pen<'a> {
-    p: &'a Painter,
-    rect: Rect,
-    stroke: Stroke,
+/// The icon as an element `size` points square, drawn in `color`.
+pub fn icon(icon: Icon, size: f32, color: Color) -> El {
+    canvas(shape(icon, color, (size / 24.0 * 2.0).clamp(1.2, 2.2))).size(size, size)
 }
 
-impl Pen<'_> {
-    fn pt(&self, x: f32, y: f32) -> Pos2 {
-        let s = self.rect.width() / 24.0;
-        pos2(self.rect.left() + x * s, self.rect.top() + y * s)
-    }
+/// The icon's strokes on the 24×24 grid, `width` points wide whatever the size.
+pub fn shape(icon: Icon, color: Color, width: f32) -> Shape {
+    let mut pen = Pen { shape: Shape::new().view_box(24.0, 24.0), width, color };
+    draw(&mut pen, icon);
+    pen.shape
+}
 
-    fn poly(&self, pts: &[(f32, f32)], closed: bool) {
-        let pts: Vec<Pos2> = pts.iter().map(|&(x, y)| self.pt(x, y)).collect();
-        let shape = if closed { Shape::closed_line(pts, self.stroke) } else { Shape::line(pts, self.stroke) };
-        self.p.add(shape);
+struct Pen {
+    shape: Shape,
+    width: f32,
+    color: Color,
+}
+
+impl Pen {
+    fn poly(&mut self, pts: &[(f32, f32)], closed: bool) {
+        let points: Vec<[f32; 2]> = pts.iter().map(|&(x, y)| [x, y]).collect();
+        let shape = std::mem::take(&mut self.shape);
+        self.shape = shape.stroke_with(points, closed, self.width, LineCap::Round, self.color);
     }
 
     fn arc_points(cx: f32, cy: f32, r: f32, from_deg: f32, to_deg: f32) -> Vec<(f32, f32)> {
@@ -77,16 +93,32 @@ impl Pen<'_> {
             .collect()
     }
 
-    fn arc(&self, cx: f32, cy: f32, r: f32, from_deg: f32, to_deg: f32) {
+    fn ellipse_points(cx: f32, cy: f32, rx: f32, ry: f32) -> Vec<(f32, f32)> {
+        (0..36)
+            .map(|i| {
+                let a = i as f32 * 10.0 * PI / 180.0;
+                (cx + rx * a.cos(), cy + ry * a.sin())
+            })
+            .collect()
+    }
+
+    fn arc(&mut self, cx: f32, cy: f32, r: f32, from_deg: f32, to_deg: f32) {
         self.poly(&Self::arc_points(cx, cy, r, from_deg, to_deg), false);
     }
 
-    fn line(&self, a: (f32, f32), b: (f32, f32)) {
+    /// A solid shape, for the rare icon that isn't drawn in lines.
+    fn solid(&mut self, pts: &[(f32, f32)]) {
+        let points: Vec<[f32; 2]> = pts.iter().map(|&(x, y)| [x, y]).collect();
+        let shape = std::mem::take(&mut self.shape);
+        self.shape = shape.fill(points, self.color);
+    }
+
+    fn line(&mut self, a: (f32, f32), b: (f32, f32)) {
         self.poly(&[a, b], false);
     }
 
     /// Rounded rectangle outline.
-    fn rrect(&self, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) {
+    fn rrect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) {
         let mut pts = Vec::new();
         pts.extend(Self::arc_points(x1 - r, y0 + r, r, -90.0, 0.0));
         pts.extend(Self::arc_points(x1 - r, y1 - r, r, 0.0, 90.0));
@@ -96,9 +128,7 @@ impl Pen<'_> {
     }
 }
 
-pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
-    let width = (rect.width() / 24.0 * 2.0).clamp(1.2, 2.2);
-    let pen = Pen { p, rect, stroke: Stroke::new(width, color) };
+fn draw(pen: &mut Pen, icon: Icon) {
     match icon {
         Icon::Speaker => {
             pen.poly(&[(3.0, 9.0), (7.0, 9.0), (12.0, 5.0), (12.0, 19.0), (7.0, 15.0), (3.0, 15.0)], true);
@@ -184,10 +214,8 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             pen.line((3.0, 9.0), (21.0, 9.0));
         }
         Icon::Globe => {
-            let center = rect.center();
-            let scale = rect.width() / 24.0;
-            p.circle_stroke(center, 9.0 * scale, pen.stroke);
-            p.add(Shape::ellipse_stroke(center, egui::vec2(4.0, 9.0) * scale, pen.stroke));
+            pen.poly(&Pen::arc_points(12.0, 12.0, 9.0, 0.0, 360.0), true);
+            pen.poly(&Pen::ellipse_points(12.0, 12.0, 4.0, 9.0), true);
             pen.line((3.0, 12.0), (21.0, 12.0));
         }
         Icon::Screen | Icon::ScreenStop => {
@@ -272,6 +300,27 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             pen.line((12.0, 9.5), (12.0, 14.0));
             pen.line((12.0, 16.8), (12.0, 17.2));
         }
+        Icon::FullScreen | Icon::ExitFullScreen => {
+            let (near, far, arm) = (3.5, 20.5, 6.0);
+            for (x, y, dx, dy) in
+                [(near, near, 1.0, 1.0), (far, near, -1.0, 1.0), (near, far, 1.0, -1.0), (far, far, -1.0, -1.0)]
+            {
+                if icon == Icon::ExitFullScreen {
+                    let (ex, ey) = (x + dx * arm, y + dy * arm);
+                    pen.poly(&[(x, ey), (ex, ey), (ex, y)], false);
+                } else {
+                    pen.poly(&[(x, y + dy * arm), (x, y), (x + dx * arm, y)], false);
+                }
+            }
+        }
+        Icon::Play => pen.solid(&[(7.0, 4.0), (20.0, 12.0), (7.0, 20.0)]),
+        Icon::Grid => {
+            let (start, cell, gap) = (4.0, 7.0, 2.0);
+            for (col, row) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+                let (x, y) = (start + col * (cell + gap), start + row * (cell + gap));
+                pen.poly(&[(x, y), (x + cell, y), (x + cell, y + cell), (x, y + cell)], true);
+            }
+        }
         Icon::Crown => pen
             .poly(&[(3.0, 18.5), (3.0, 7.5), (8.0, 12.0), (12.0, 5.0), (16.0, 12.0), (21.0, 7.5), (21.0, 18.5)], true),
         Icon::Moon => {
@@ -280,5 +329,39 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             pts.extend(Pen::arc_points(16.5, 7.5, 6.36, 225.0, 45.0));
             pen.poly(&pts, true);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::tooling::headless::HeadlessStepperConfig;
+    use rune::{AppSpec, Cx, row};
+
+    use super::*;
+
+    const SIZE: (f32, f32) = (64.0, 32.0);
+
+    struct Page;
+
+    /// The share icon at half opacity, as a greyed-out button shows it.
+    fn greyed_out(_: &Page, _: &mut Cx<Page>) -> El {
+        let icon = icon(Icon::Screen, 16.0, Color::WHITE);
+        row().w_full().h_full().fill(Color::BLACK).center().child(row().child(icon).layer_opacity(0.5))
+    }
+
+    #[test]
+    fn a_greyed_out_icon_is_no_brighter_where_its_lines_cross() {
+        let config = HeadlessStepperConfig { size: Some(SIZE), scale: 2.0, ..Default::default() };
+        let app = rune::App::new(AppSpec::new("Icon", SIZE, || Page, greyed_out));
+        let mut stepper = match app.headless_stepper(config) {
+            Ok(stepper) => stepper,
+            // CI's Linux machine has no GPU, not even a software one.
+            Err(e) if cfg!(target_os = "linux") => return eprintln!("not checked: {e}"),
+            Err(e) => panic!("no headless GPU: {e}"),
+        };
+        stepper.step_frames(3).expect("frames");
+        let frame = stepper.read_rgba_buffer().expect("the frame");
+        let brightest = frame.bytes.as_chunks::<4>().0.iter().map(|pixel| pixel[0]).max().expect("pixels");
+        assert!((120..=136).contains(&brightest), "half of white is about 128, but a pixel is {brightest}");
     }
 }

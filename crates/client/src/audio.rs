@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use t7_proto::ClientId;
 use t7_proto::voice::{FRAME_SAMPLES, MAX_OPUS_PAYLOAD, SAMPLE_RATE};
 
+use crate::Wake;
 use crate::dsp::{self, Cleanup, Processor};
 use crate::resample::Resampler;
 use crate::sounds::{Effects, Sound};
@@ -178,10 +179,10 @@ impl Shared {
         self.error.lock().unwrap().take()
     }
 
-    fn report(&self, ctx: &egui::Context, msg: String) {
+    fn report(&self, repaint: &Wake, msg: String) {
         tracing::warn!("{msg}");
         *self.error.lock().unwrap() = Some(msg);
-        ctx.request_repaint();
+        repaint();
     }
 }
 
@@ -199,12 +200,12 @@ pub struct Playback {
     /// Per-person volume set by the listener (1.0 when absent).
     volumes: Mutex<HashMap<ClientId, f32>>,
     effects: Mutex<Effects>,
-    ctx: egui::Context,
+    repaint: Wake,
 }
 
 impl Playback {
-    pub fn new(ctx: egui::Context) -> Arc<Self> {
-        Arc::new(Self { speakers: Mutex::default(), volumes: Mutex::default(), effects: Mutex::default(), ctx })
+    pub fn new(repaint: Wake) -> Arc<Self> {
+        Arc::new(Self { speakers: Mutex::default(), volumes: Mutex::default(), effects: Mutex::default(), repaint })
     }
 
     /// Decodes one received frame (called on the network thread).
@@ -263,7 +264,7 @@ impl Playback {
         let was_silent = now.duration_since(speaker.last_heard) > SPEAKING_FOR;
         speaker.last_heard = now;
         if was_silent {
-            self.ctx.request_repaint(); // talking indicator on
+            (self.repaint)(); // talking indicator on
         }
     }
 
@@ -343,14 +344,14 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn start(shared: &Arc<Shared>, playback: &Arc<Playback>, sink: VoiceSink, ctx: &egui::Context) -> Self {
+    pub fn start(shared: &Arc<Shared>, playback: &Arc<Playback>, sink: VoiceSink, repaint: &Wake) -> Self {
         let settings = shared.settings.lock().unwrap().clone();
         let host = cpal::default_host();
-        let input = open_input(&host, settings.input_device.as_deref(), shared, sink, ctx)
-            .map_err(|e| shared.report(ctx, format!("Microphone unavailable: {e}")))
+        let input = open_input(&host, settings.input_device.as_deref(), shared, sink, repaint)
+            .map_err(|e| shared.report(repaint, format!("Microphone unavailable: {e}")))
             .ok();
-        let output = open_output(&host, settings.output_device.as_deref(), shared, playback, ctx)
-            .map_err(|e| shared.report(ctx, format!("Speakers unavailable: {e}")))
+        let output = open_output(&host, settings.output_device.as_deref(), shared, playback, repaint)
+            .map_err(|e| shared.report(repaint, format!("Speakers unavailable: {e}")))
             .ok();
         Self { _input: input, _output: output }
     }
@@ -386,7 +387,7 @@ fn open_input(
     wanted: Option<&str>,
     shared: &Arc<Shared>,
     sink: VoiceSink,
-    ctx: &egui::Context,
+    repaint: &Wake,
 ) -> Result<cpal::Stream, String> {
     let device = find_device(host.input_devices(), host.default_input_device(), wanted)?;
     let supported = device.default_input_config().map_err(|e| e.to_string())?;
@@ -395,8 +396,8 @@ fn open_input(
     let (tx, rx) = mpsc::channel::<Vec<f32>>();
 
     let err_shared = shared.clone();
-    let err_ctx = ctx.clone();
-    let on_error = move |e: cpal::Error| report_stream_error(&err_shared, &err_ctx, "Microphone", &e);
+    let err_repaint = repaint.clone();
+    let on_error = move |e: cpal::Error| report_stream_error(&err_shared, &err_repaint, "Microphone", &e);
     let stream = match supported.sample_format() {
         SampleFormat::F32 => build_input::<f32>(&device, &config, channels, tx, on_error),
         SampleFormat::I16 => build_input::<i16>(&device, &config, channels, tx, on_error),
@@ -407,11 +408,11 @@ fn open_input(
     stream.play().map_err(|e| e.to_string())?;
 
     let shared = shared.clone();
-    let ctx = ctx.clone();
+    let repaint = repaint.clone();
     let rate = config.sample_rate;
     std::thread::Builder::new()
         .name("t7-capture".into())
-        .spawn(move || capture_worker(rx, rate, &shared, &sink, &ctx))
+        .spawn(move || capture_worker(rx, rate, &shared, &sink, &repaint))
         .map_err(|e| e.to_string())?;
     Ok(stream)
 }
@@ -446,11 +447,11 @@ where
 /// Resamples captured audio to 48 kHz, cleans it up (echo, noise, gain),
 /// gates it and encodes 20 ms frames. Ends when the input stream (and with it
 /// the sender) is dropped.
-fn capture_worker(rx: mpsc::Receiver<Vec<f32>>, rate: u32, shared: &Shared, sink: &VoiceSink, ctx: &egui::Context) {
+fn capture_worker(rx: mpsc::Receiver<Vec<f32>>, rate: u32, shared: &Shared, sink: &VoiceSink, repaint: &Wake) {
     let mut encoder =
         match opus1::OpusEncoder::new(opus1::SampleRate::Hz48000, opus1::Channels::Mono, opus1::Application::Voip) {
             Ok(e) => e,
-            Err(e) => return shared.report(ctx, format!("Voice encoder failed: {e:?}")),
+            Err(e) => return shared.report(repaint, format!("Voice encoder failed: {e:?}")),
         };
     encoder.set_bitrate(opus1::Bitrate::BitsPerSecond(BITRATE));
     encoder.set_signal(opus1::Signal::Voice);
@@ -519,7 +520,7 @@ fn capture_worker(rx: mpsc::Receiver<Vec<f32>>, rate: u32, shared: &Shared, sink
             let open = wants && !shared.muted.load(Ordering::Relaxed) && !shared.deafened.load(Ordering::Relaxed);
             let was_open = shared.transmitting.swap(open, Ordering::Relaxed);
             if was_open != open {
-                ctx.request_repaint();
+                repaint();
             }
 
             if open {
@@ -540,7 +541,7 @@ fn capture_worker(rx: mpsc::Receiver<Vec<f32>>, rate: u32, shared: &Shared, sink
         }
     }
     shared.transmitting.store(false, Ordering::Relaxed);
-    ctx.request_repaint();
+    repaint();
 }
 
 /// Hands the canceller everything the speakers played since the last call.
@@ -560,14 +561,14 @@ fn open_output(
     wanted: Option<&str>,
     shared: &Arc<Shared>,
     playback: &Arc<Playback>,
-    ctx: &egui::Context,
+    repaint: &Wake,
 ) -> Result<cpal::Stream, String> {
     let device = find_device(host.output_devices(), host.default_output_device(), wanted)?;
     let supported = device.default_output_config().map_err(|e| e.to_string())?;
     let config = supported.config();
     let err_shared = shared.clone();
-    let err_ctx = ctx.clone();
-    let on_error = move |e: cpal::Error| report_stream_error(&err_shared, &err_ctx, "Speaker", &e);
+    let err_repaint = repaint.clone();
+    let on_error = move |e: cpal::Error| report_stream_error(&err_shared, &err_repaint, "Speaker", &e);
     let args = (&device, &config, shared.clone(), playback.clone());
     let stream = match supported.sample_format() {
         SampleFormat::F32 => build_output::<f32>(args, on_error),
@@ -635,11 +636,11 @@ where
 
 /// A glitch (buffer under/overrun) recovers by itself, typically once as a
 /// stream starts; only real failures, like an unplugged device, reach the user.
-fn report_stream_error(shared: &Shared, ctx: &egui::Context, what: &str, e: &cpal::Error) {
+fn report_stream_error(shared: &Shared, repaint: &Wake, what: &str, e: &cpal::Error) {
     if e.kind() == cpal::ErrorKind::Xrun {
         tracing::debug!("{what} glitch: {e}");
     } else {
-        shared.report(ctx, format!("{what} error: {e}"));
+        shared.report(repaint, format!("{what} error: {e}"));
     }
 }
 
@@ -649,7 +650,27 @@ fn key_down_global(vk: u16) -> bool {
     unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(i32::from(vk)) as u16 & 0x8000 != 0 }
 }
 
-#[cfg(not(windows))]
+/// A middle or side mouse button, wherever the pointer is. Rune reports these
+/// buttons' presses in the window but not their releases. Keys are left to the
+/// window on a Mac, as they always were.
+#[cfg(target_os = "macos")]
+fn key_down_global(vk: u16) -> bool {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
+    }
+    const COMBINED_SESSION_STATE: i32 = 0;
+    let button = match vk {
+        0x04 => 2,
+        0x05 => 3,
+        0x06 => 4,
+        _ => return false,
+    };
+    // SAFETY: a read of the session's button state, with no pointers.
+    unsafe { CGEventSourceButtonState(COMBINED_SESSION_STATE, button) }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn key_down_global(_vk: u16) -> bool {
     false
 }
@@ -657,6 +678,16 @@ fn key_down_global(_vk: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Mac's button state links and reads; a key's is left to the window.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_mac_reads_mouse_buttons_but_not_keys() {
+        assert!(!key_down_global(0x41), "a key is never read here");
+        for vk in [0x04, 0x05, 0x06] {
+            assert!(!key_down_global(vk), "no mouse button is held during the tests");
+        }
+    }
 
     #[test]
     fn capture_suspends_push_to_talk_until_the_key_is_released() {
@@ -699,7 +730,7 @@ mod tests {
 
     #[test]
     fn primes_then_plays_and_conceals_loss() {
-        let p = Playback::new(egui::Context::default());
+        let p = Playback::new(Arc::new(|| {}));
         let packets = encoded_tone(10);
         p.push(7, 0, &packets[0]);
         p.push(7, 1, &packets[1]);
@@ -718,7 +749,7 @@ mod tests {
 
     #[test]
     fn mixes_speakers_and_ignores_garbage() {
-        let p = Playback::new(egui::Context::default());
+        let p = Playback::new(Arc::new(|| {}));
         let packets = encoded_tone(4);
         for (seq, pkt) in packets.iter().enumerate() {
             p.push(1, seq as u32, pkt);
@@ -729,7 +760,7 @@ mod tests {
         speaking.sort_unstable();
         assert!(speaking.starts_with(&[1, 2]));
         let both = mix_frames(&p, 3);
-        let p1 = Playback::new(egui::Context::default());
+        let p1 = Playback::new(Arc::new(|| {}));
         for (seq, pkt) in packets.iter().enumerate() {
             p1.push(1, seq as u32, pkt);
         }
@@ -741,7 +772,7 @@ mod tests {
 
     #[test]
     fn sound_off_silences_voices_but_not_notifications() {
-        let p = Playback::new(egui::Context::default());
+        let p = Playback::new(Arc::new(|| {}));
         for (seq, pkt) in encoded_tone(5).iter().enumerate() {
             p.push(1, seq as u32, pkt);
         }
@@ -749,7 +780,7 @@ mod tests {
         let mut deafened = vec![0.0; 3 * FRAME_SAMPLES];
         p.mix(&mut deafened, 0.0);
 
-        let chime_only = Playback::new(egui::Context::default());
+        let chime_only = Playback::new(Arc::new(|| {}));
         chime_only.play_chime(Sound::Poke, 1.0);
         let mut expected = vec![0.0; 3 * FRAME_SAMPLES];
         chime_only.mix(&mut expected, 1.0);
@@ -761,7 +792,7 @@ mod tests {
     fn per_person_volume_scales_only_that_person() {
         let packets = encoded_tone(5);
         let run = |volume: f32| {
-            let p = Playback::new(egui::Context::default());
+            let p = Playback::new(Arc::new(|| {}));
             for (seq, pkt) in packets.iter().enumerate() {
                 p.push(1, seq as u32, pkt);
                 p.push(2, seq as u32, pkt);

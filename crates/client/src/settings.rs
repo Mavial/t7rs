@@ -329,18 +329,100 @@ mod tests {
         assert_eq!(toml::from_str::<Settings>(&text).unwrap(), s);
     }
 
+    /// Written by T7 0.12.0: push-to-talk on mouse button 4, a modifier
+    /// chord, the Mac-only control flag, an unbound action and punctuation keys.
+    const SAVED_BINDINGS: &str = r#"nickname = "Mira"
+recent = []
+screen_quality = "1080p60"
+notes_seen = "0.12.0"
+
+[status]
+muted = false
+deafened = false
+away = false
+
+[audio]
+mode = "PushToTalk"
+threshold_db = -45.0
+input_gain_db = 0.0
+output_volume = 1.0
+sounds = true
+sounds_volume = 0.6
+
+[audio.ptt_key]
+vk = 5
+
+[audio.cleanup]
+noise_suppression = true
+echo_cancellation = true
+auto_gain = true
+
+[bindings.toggle_mic]
+kind = "key"
+command = true
+control = false
+alt = false
+shift = true
+key = "F6"
+
+[bindings.toggle_away]
+kind = "key"
+command = true
+control = false
+alt = true
+shift = false
+key = "Backtick"
+
+[bindings.open_settings]
+kind = "key"
+command = false
+control = true
+alt = false
+shift = true
+key = "PageDown"
+
+[bindings.send_chat]
+kind = "unbound"
+
+[bindings.code_indent]
+kind = "key"
+command = false
+control = false
+alt = true
+shift = false
+key = "OpenBracket"
+
+[bindings.toggle_fullscreen]
+kind = "key"
+command = false
+control = false
+alt = false
+shift = false
+key = "F"
+
+[background]
+toggle_mic = true
+toggle_sound = false
+
+[user_volumes]
+
+[server_certs]
+
+[folded]
+"#;
+
+    #[test]
+    fn saved_key_bindings_load_and_save_back_unchanged() {
+        let loaded: Settings = toml::from_str(SAVED_BINDINGS).unwrap();
+        assert_eq!(toml::to_string(&loaded).unwrap(), SAVED_BINDINGS);
+    }
+
     #[test]
     fn key_binding_overrides_preserve_legacy_push_to_talk() {
         use crate::bindings::{Action, Binding, Chord};
+        use crate::keys::{Key, Mods};
         let mut s: Settings = toml::from_str("nickname = 'Mira'\n[audio.ptt_key]\nvk = 86\n").unwrap();
-        let key = egui::Event::Key {
-            key: egui::Key::F6,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        };
-        let remapped = Chord::from_press(&key).unwrap().0;
+        let remapped = Chord { mods: Mods::NONE, key: Key::F6 };
         s.bindings.set(Action::ToggleMic, &mut s.audio.ptt_key, Some(Binding::Chord(remapped))).unwrap();
         s.bindings.set(Action::SendChat, &mut s.audio.ptt_key, None).unwrap();
 
@@ -349,7 +431,7 @@ mod tests {
         assert_eq!(loaded.audio.ptt_key.unwrap().vk, 86);
         assert_eq!(loaded.bindings.chord(Action::ToggleMic), Some(remapped));
         assert_eq!(loaded.bindings.chord(Action::SendChat), None);
-        assert_eq!(loaded.bindings.chord(Action::CodeNewline).unwrap().key, egui::Key::Enter);
+        assert_eq!(loaded.bindings.chord(Action::CodeNewline).unwrap().key, Key::Enter);
         assert_eq!(loaded.nickname, "Mira");
         assert!(loaded.background.is_default());
         assert!(!saved.contains("background"), "an untouched profile keeps its file as it was");

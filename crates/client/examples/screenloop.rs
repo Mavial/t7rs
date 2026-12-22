@@ -1,23 +1,20 @@
 //!     cargo run --release --example screenloop -- [SECONDS] [--monitor N | --window TITLE] [--quality 720p30|1080p30|1080p60] [--at X,Y]
 //!     cargo run --release --example screenloop -- --decode-bench [SECONDS]
 
+#[path = "../src/rgba.rs"]
+#[allow(dead_code, reason = "screen sharing only needs it for app icons on Windows")]
+mod rgba;
 #[path = "../src/screen/mod.rs"]
 #[allow(dead_code, reason = "the example has no network, so no use for the packet half")]
 mod screen;
 
-use std::num::NonZeroU32;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use screen::scale::{Area, Scaler};
+use rune::{App, AppSpec, Cx, El, Pixels, SurfaceFit, Tx, Waker, el};
 use screen::{AccessUnit, Decoder, Picture, Quality, Share, Source};
-use winit::application::ApplicationHandler;
-use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
-use winit::window::{Window, WindowId};
 
 struct Args {
     seconds: u64,
@@ -93,18 +90,12 @@ struct Second {
     shown: u32,
 }
 
-enum Event {
-    Redraw,
-    Exit,
-}
-
 fn share_loop(monitor: Source, args: &Args) {
-    let event_loop = EventLoop::<Event>::with_user_event().build().expect("event loop");
-    let proxy = event_loop.create_proxy();
     let second = Arc::new(Mutex::new(Second::default()));
-    let newest: Arc<Mutex<Option<Picture>>> = Arc::default();
+    let pixels = Pixels::from_rgba(1, 1, vec![0; 4]);
+    let waker: Arc<OnceLock<Waker>> = Arc::default();
+    let exit = Arc::new(AtomicBool::new(false));
     let (units, unit_rx) = mpsc::channel::<(AccessUnit, Instant)>();
-    let (recycle, recycled) = mpsc::channel::<Picture>();
 
     let share = {
         let second = second.clone();
@@ -131,13 +122,10 @@ fn share_loop(monitor: Source, args: &Args) {
     println!("encoder: {}", share.encoder());
 
     let decoding = std::thread::spawn({
-        let (share, second, newest, proxy) = (Arc::downgrade(&share), second.clone(), newest.clone(), proxy.clone());
+        let (share, second, pixels) = (Arc::downgrade(&share), second.clone(), pixels.clone());
         move || {
             let mut decoder = Decoder::new().expect("decoder");
             while let Ok((au, sent)) = unit_rx.recv() {
-                while let Ok(picture) = recycled.try_recv() {
-                    decoder.recycle(picture);
-                }
                 let start = Instant::now();
                 let picture = decoder.decode(&au);
                 let took = start.elapsed();
@@ -154,10 +142,9 @@ fn share_loop(monitor: Source, args: &Args) {
                     None
                 });
                 if let Some(picture) = picture {
-                    if let Some(old) = newest.lock().unwrap().replace(picture) {
-                        decoder.recycle(old);
-                    }
-                    let _ = proxy.send_event(Event::Redraw);
+                    pixels.set(picture.width, picture.height, rgba(&picture));
+                    second.lock().unwrap().shown += 1;
+                    decoder.recycle(picture);
                 }
             }
         }
@@ -165,15 +152,38 @@ fn share_loop(monitor: Source, args: &Args) {
 
     let reporting = std::thread::spawn({
         let (share, second, seconds) = (share.clone(), second.clone(), args.seconds);
-        move || report(&share, &second, seconds, &proxy)
+        let (waker, exit) = (waker.clone(), exit.clone());
+        move || {
+            report(&share, &second, seconds);
+            exit.store(true, Ordering::Relaxed);
+            if let Some(wake) = waker.get() {
+                wake();
+            }
+        }
     });
 
-    let mut viewer =
-        Viewer { window: None, surface: None, scaler: Scaler::default(), newest, recycle, at: args.at, second };
-    event_loop.run_app(&mut viewer).expect("event loop");
+    let at = args.at;
+    let mut spec = AppSpec::without_init("screenloop", (960.0, 540.0), view);
+    spec.setup = Some(|viewer: &mut Viewer, waker| {
+        let _ = viewer.waker.set(waker);
+    });
+    spec.poll = Some(|viewer: &mut Viewer, _, tx: &mut Tx| {
+        if viewer.exit.load(Ordering::Relaxed) {
+            tx.quit();
+        }
+        false
+    });
+    App::new(spec)
+        .with_state(Viewer { pixels, waker, exit })
+        .on_window(move |window: &rune::WindowHandle| {
+            if let Some(at) = at {
+                window.set_position(at);
+            }
+        })
+        .try_run()
+        .expect("window");
     reporting.join().unwrap();
     let ended = share.ended();
-    drop(viewer);
     let stop = Instant::now();
     let mut share = share;
     while let Err(shared) = Arc::try_unwrap(share) {
@@ -184,7 +194,19 @@ fn share_loop(monitor: Source, args: &Args) {
     println!("ended early: {ended}; stopped in {:?}", stop.elapsed());
 }
 
-fn report(share: &Share, second: &Mutex<Second>, seconds: u64, proxy: &EventLoopProxy<Event>) {
+/// A decoded picture as straight RGBA bytes.
+fn rgba(picture: &Picture) -> Vec<u8> {
+    picture
+        .pixels
+        .iter()
+        .flat_map(|&p| {
+            let [_, r, g, b] = p.to_be_bytes();
+            [r, g, b, 255]
+        })
+        .collect()
+}
+
+fn report(share: &Share, second: &Mutex<Second>, seconds: u64) {
     let start = Instant::now();
     let mut cpu = process_cpu();
     for t in 1..=seconds {
@@ -220,69 +242,17 @@ fn report(share: &Share, second: &Mutex<Second>, seconds: u64, proxy: &EventLoop
             break;
         }
     }
-    let _ = proxy.send_event(Event::Exit);
 }
 
+/// The window's state: the newest decoded picture, and when to quit.
 struct Viewer {
-    window: Option<Rc<Window>>,
-    surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
-    scaler: Scaler,
-    newest: Arc<Mutex<Option<Picture>>>,
-    recycle: mpsc::Sender<Picture>,
-    at: Option<(i32, i32)>,
-    second: Arc<Mutex<Second>>,
+    pixels: Pixels,
+    waker: Arc<OnceLock<Waker>>,
+    exit: Arc<AtomicBool>,
 }
 
-impl ApplicationHandler<Event> for Viewer {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
-            return;
-        }
-        let mut attrs =
-            Window::default_attributes().with_title("screenloop").with_inner_size(PhysicalSize::new(960, 540));
-        if let Some((x, y)) = self.at {
-            attrs = attrs.with_position(PhysicalPosition::new(x, y));
-        }
-        let window = Rc::new(event_loop.create_window(attrs).expect("window"));
-        let context = softbuffer::Context::new(window.clone()).expect("softbuffer");
-        self.surface = Some(softbuffer::Surface::new(&context, window.clone()).expect("softbuffer"));
-        self.window = Some(window);
-    }
-
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Event) {
-        match event {
-            Event::Redraw => {
-                if let Some(w) = &self.window {
-                    w.request_redraw();
-                }
-            }
-            Event::Exit => event_loop.exit(),
-        }
-    }
-
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
-        match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::RedrawRequested => self.draw(),
-            _ => {}
-        }
-    }
-}
-
-impl Viewer {
-    fn draw(&mut self) {
-        let (Some(window), Some(surface)) = (&self.window, &mut self.surface) else { return };
-        let Some(picture) = self.newest.lock().unwrap().take() else { return };
-        let size = window.inner_size();
-        let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
-        surface.resize(w, h).expect("resize");
-        let mut buffer = surface.buffer_mut().expect("buffer");
-        let (w, h) = (size.width as usize, size.height as usize);
-        self.scaler.draw(&picture, &mut buffer, w, Area::whole(w, h));
-        buffer.present().expect("present");
-        self.second.lock().unwrap().shown += 1;
-        let _ = self.recycle.send(picture);
-    }
+fn view(viewer: &Viewer, _: &mut Cx<Viewer>) -> El {
+    el().w_full().h_full().pixels_fit(&viewer.pixels, SurfaceFit::Fit)
 }
 
 fn decode_bench(monitor: Source, seconds: u64) {
@@ -374,7 +344,7 @@ fn process_cpu() -> Duration {
         fn GetCurrentProcess() -> isize;
         fn QueryProcessCycleTime(process: isize, cycles: *mut u64) -> i32;
     }
-    static HZ: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    static HZ: OnceLock<f64> = OnceLock::new();
     let hz = *HZ.get_or_init(|| {
         let (start, cycles) = (Instant::now(), unsafe { std::arch::x86_64::_rdtsc() });
         std::thread::sleep(Duration::from_millis(200));

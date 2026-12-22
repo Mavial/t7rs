@@ -1,32 +1,30 @@
-use egui::text::{LayoutJob, TextFormat};
-use egui::{Align, Align2, CornerRadius, FontId, Layout, Margin, RichText, Sense, Stroke, vec2};
+//! Pokes, kicks and bans: the poke form and the card that shows pokes, and the
+//! dialogs that kick or ban someone.
+
+use rune::{Edge, El, Span, Spring, Transition, Tx, col, rich, row, text};
+use rune_kit::{ControlSize, SegmentedControl, TextInput};
 use t7_proto::model::ServerView;
 use t7_proto::{C2S, ChannelId, ClientId, MAX_REASON_LEN};
 
 use super::chat::LineKind;
-use super::key_bindings::modal_closed;
-use super::sidebar::HEADER_H;
-use super::widgets::{
-    described_switch, dialog_footer, field, icon_button, paint_avatar, person_header, placeholder, section, text_input,
-};
+use super::root::{DialogKind, Ui};
+use super::widgets;
 use super::{App, Lost, default_channel_name};
 use crate::bindings::Action;
 use crate::icons::Icon;
 use crate::sounds::Sound;
-use crate::theme;
-use crate::theme::Btn;
+use crate::theme::{self, RADIUS, kit, space};
 
 pub(super) struct PokeForm {
-    target: ClientId,
-    name: String,
-    message: String,
-    focus_requested: bool,
+    pub(super) target: ClientId,
+    pub(super) name: String,
+    pub(super) message: rune::TextEdit,
 }
 
 /// The moderation dialog on screen, if any.
 pub(super) enum Moderation {
-    Kick { target: ClientId, name: String, from_server: bool, reason: String, focused: bool },
-    Ban { target: ClientId, name: String, reason: String, length: Option<u64>, include_ip: bool, focused: bool },
+    Kick { target: ClientId, name: String, from_server: bool, reason: rune::TextEdit },
+    Ban { target: ClientId, name: String, reason: rune::TextEdit, length: Option<u64>, include_ip: bool },
 }
 
 impl Moderation {
@@ -39,19 +37,19 @@ impl Moderation {
     }
 }
 
-struct BanLength {
-    duration_secs: Option<u64>,
-    label: &'static str,
+pub(super) struct BanLength {
+    pub(super) duration_secs: Option<u64>,
+    pub(super) label: &'static str,
 }
 
-const BAN_LENGTHS: [BanLength; 4] = [
+pub(super) const BAN_LENGTHS: [BanLength; 4] = [
     BanLength { duration_secs: Some(3600), label: "1 hour" },
     BanLength { duration_secs: Some(86_400), label: "1 day" },
     BanLength { duration_secs: Some(7 * 86_400), label: "1 week" },
     BanLength { duration_secs: None, label: "Permanent" },
 ];
 
-fn ban_button(length: Option<u64>) -> String {
+pub(super) fn ban_button(length: Option<u64>) -> String {
     match BAN_LENGTHS.iter().find(|l| l.duration_secs == length) {
         Some(BanLength { duration_secs: Some(_), label }) => format!("Ban for {label}"),
         _ => "Ban permanently".to_owned(),
@@ -67,19 +65,21 @@ pub(super) struct PokeAlert {
 
 const POKES_SHOWN: usize = 3;
 
-struct CardTitle {
-    newest_poker: String,
-    rest: String,
+pub(super) struct CardTitle {
+    pub(super) newest_poker: String,
+    pub(super) rest: String,
 }
 
-fn card_title(pokes: &[PokeAlert]) -> CardTitle {
+pub(super) fn card_title<'a>(pokes: impl DoubleEndedIterator<Item = &'a PokeAlert>) -> CardTitle {
     let mut names: Vec<&str> = Vec::new();
-    for p in pokes.iter().rev() {
+    let mut count = 0;
+    for p in pokes.rev() {
+        count += 1;
         if !names.contains(&p.name.as_str()) {
             names.push(&p.name);
         }
     }
-    let rest = match (names.len(), pokes.len()) {
+    let rest = match (names.len(), count) {
         (1, 1) => " poked you".to_owned(),
         (1, n) => format!(" poked you {n} times"),
         (2, _) => format!(" and {} poked you", names[1]),
@@ -88,25 +88,17 @@ fn card_title(pokes: &[PokeAlert]) -> CardTitle {
     CardTitle { newest_poker: names[0].to_owned(), rest }
 }
 
-fn channel_to_join(view: &ServerView, poker: ClientId) -> Option<(ChannelId, String)> {
+pub(super) fn channel_to_join(view: &ServerView, poker: ClientId) -> Option<(ChannelId, String)> {
     let channel = view.clients.get(&poker)?.channel;
     let name = &view.channels.get(&channel)?.name;
     (view.my_channel() != Some(channel)).then(|| (channel, name.clone()))
 }
 
-enum CardAction {
+/// What the poke card's buttons do; each one also clears the card.
+pub(super) enum CardAction {
     Dismiss,
     Reply(ClientId),
     Join(ChannelId),
-}
-
-fn reason_field(ui: &mut egui::Ui, reason: &mut String, focused: &mut bool) {
-    let edit = text_input(reason).hint_text(placeholder("Optional, they see it")).char_limit(MAX_REASON_LEN);
-    let edit = field(ui, "Reason", edit);
-    if !*focused {
-        edit.request_focus();
-        *focused = true;
-    }
 }
 
 impl App {
@@ -158,60 +150,46 @@ impl App {
     pub(super) fn open_kick(&mut self, target: ClientId, from_server: bool) {
         let Some(name) = self.view.as_ref().and_then(|v| v.nickname(target)) else { return };
         let name = name.to_owned();
-        self.moderation = Some(Moderation::Kick { target, name, from_server, reason: String::new(), focused: false });
+        let reason = widgets::with_caret(rune::TextEdit::default());
+        self.moderation = Some(Moderation::Kick { target, name, from_server, reason });
     }
 
     pub(super) fn open_ban(&mut self, target: ClientId) {
         let Some(name) = self.view.as_ref().and_then(|v| v.nickname(target)) else { return };
         let name = name.to_owned();
         let length = BAN_LENGTHS[1].duration_secs;
-        self.moderation =
-            Some(Moderation::Ban { target, name, reason: String::new(), length, include_ip: true, focused: false });
+        let reason = widgets::with_caret(rune::TextEdit::default());
+        self.moderation = Some(Moderation::Ban { target, name, reason, length, include_ip: true });
     }
 
     pub(super) fn open_poke(&mut self, target: ClientId) {
         let Some(name) = self.view.as_ref().and_then(|v| v.nickname(target)) else { return };
-        self.poke_form =
-            Some(PokeForm { target, name: name.to_owned(), message: String::new(), focus_requested: false });
+        let message = widgets::with_caret(rune::TextEdit::default());
+        self.poke_form = Some(PokeForm { target, name: name.to_owned(), message });
     }
 
-    pub(super) fn poke_dialog(&mut self, ctx: &egui::Context) {
-        let Some(form) = &mut self.poke_form else { return };
-        let enter = self.pressed.remove(&Action::SendPoke);
-        let (mut send, mut cancel) = (false, false);
-        let modal = theme::modal("poke").show(ctx, |ui| {
-            ui.set_width(400.0);
-            person_header(ui, &form.name, &format!("Poke {}", form.name), "They get a notification and a sound.");
-            let edit =
-                text_input(&mut form.message).hint_text(placeholder("Optional")).char_limit(t7_proto::MAX_POKE_LEN);
-            let edit = field(ui, "Message", edit);
-            if !form.focus_requested {
-                edit.request_focus();
-                form.focus_requested = true;
+    /// Sends the poke being written.
+    pub(super) fn send_poke(&mut self) {
+        let Some(form) = self.poke_form.take() else { return };
+        self.net.send(C2S::Poke { target: form.target, message: form.message.text.trim().to_owned() });
+        self.push(0, LineKind::System, format!("You poked {}", form.name));
+    }
+
+    /// Kicks or bans as the open moderation dialog says.
+    pub(super) fn submit_moderation(&mut self) {
+        let Some(dialog) = self.moderation.take() else { return };
+        self.net.send(match dialog {
+            Moderation::Kick { target, from_server, reason, .. } => {
+                C2S::Kick { target, from_server, reason: reason.text.trim().to_owned() }
             }
-            if enter {
-                send = true;
+            Moderation::Ban { target, reason, length, include_ip, .. } => {
+                C2S::Ban { target, duration_secs: length, reason: reason.text.trim().to_owned(), include_ip }
             }
-            dialog_footer(ui, |ui| {
-                if ui.add(Btn::primary("Poke")).clicked() {
-                    send = true;
-                }
-                if ui.add(Btn::secondary("Cancel")).clicked() {
-                    cancel = true;
-                }
-            });
         });
-        if send {
-            let form = self.poke_form.take().expect("open");
-            self.net.send(C2S::Poke { target: form.target, message: form.message.trim().to_owned() });
-            self.push(0, LineKind::System, format!("You poked {}", form.name));
-        } else if cancel || modal_closed(&modal, self.pressed.contains(&Action::DismissDialog)) {
-            self.poke_form = None;
-        }
     }
 
-    pub(super) fn moderation_dialog(&mut self, ctx: &egui::Context) {
-        // A dialog about someone who has left closes by itself.
+    /// Closes a moderation dialog about someone who has left; true when one closed.
+    pub(super) fn close_stale_moderation(&mut self) -> bool {
         let online = |id: &ClientId| self.view.as_ref().is_some_and(|v| v.clients.contains_key(id));
         let gone = match &self.moderation {
             Some(Moderation::Kick { target, .. } | Moderation::Ban { target, .. }) => !online(target),
@@ -220,150 +198,11 @@ impl App {
         if gone {
             self.moderation = None;
         }
-        let (Some(dialog), Some(view)) = (&mut self.moderation, &self.view) else { return };
-        let default_name = default_channel_name(view);
-        let mut send: Option<C2S> = None;
-        let mut cancel = false;
-        let enter = self.pressed.remove(&dialog.submit_action());
-        let modal = theme::modal("moderation").show(ctx, |ui| {
-            ui.set_width(440.0);
-            match dialog {
-                Moderation::Kick { target, name, from_server, reason, focused } => {
-                    let (title, note) = if *from_server {
-                        (format!("Kick {name} from the server"), "They can connect again right away.".to_owned())
-                    } else {
-                        let channel = view.clients.get(target).and_then(|c| view.channels.get(&c.channel));
-                        let place = channel.map_or_else(|| "the channel".to_owned(), |c| c.name.clone());
-                        (
-                            format!("Kick {name} from {place}"),
-                            format!(
-                                "They move to {default_name}, or to the first open channel if it's full or locked."
-                            ),
-                        )
-                    };
-                    person_header(ui, name, &title, &note);
-                    reason_field(ui, reason, focused);
-                    dialog_footer(ui, |ui| {
-                        if ui.add(Btn::danger("Kick")).clicked() || enter {
-                            let reason = reason.trim().to_owned();
-                            send = Some(C2S::Kick { target: *target, from_server: *from_server, reason });
-                        }
-                        if ui.add(Btn::secondary("Cancel")).clicked() {
-                            cancel = true;
-                        }
-                    });
-                }
-                Moderation::Ban { target, name, reason, length, include_ip, focused } => {
-                    person_header(
-                        ui,
-                        name,
-                        &format!("Ban {name}"),
-                        "They are kicked off the server and can't connect again until the ban ends.",
-                    );
-                    reason_field(ui, reason, focused);
-                    section(ui, "Length");
-                    let lengths = BAN_LENGTHS.map(|l| (l.duration_secs, l.label));
-                    theme::segmented(ui, length, &lengths);
-                    ui.add_space(14.0);
-                    described_switch(
-                        ui,
-                        include_ip,
-                        "Also ban their IP address",
-                        "Stops them making a new identity. Can also block others on the same network.",
-                    );
-                    dialog_footer(ui, |ui| {
-                        if ui.add(Btn::danger(&ban_button(*length))).clicked() || enter {
-                            let reason = reason.trim().to_owned();
-                            send = Some(C2S::Ban {
-                                target: *target,
-                                duration_secs: *length,
-                                reason,
-                                include_ip: *include_ip,
-                            });
-                        }
-                        if ui.add(Btn::secondary("Cancel")).clicked() {
-                            cancel = true;
-                        }
-                    });
-                }
-            }
-        });
-        if let Some(msg) = send {
-            self.net.send(msg);
-            self.moderation = None;
-        } else if cancel || modal_closed(&modal, self.pressed.contains(&Action::DismissDialog)) {
-            self.moderation = None;
-        }
+        gone
     }
 
-    pub(super) fn poke_card(&mut self, ctx: &egui::Context) {
-        let pokes = &*self.pokes.make_contiguous();
-        let Some(newest) = pokes.last() else { return };
-        let online = self.view.as_ref().is_some_and(|v| v.clients.contains_key(&newest.from));
-        let join = self.view.as_ref().and_then(|v| channel_to_join(v, newest.from));
-        let title = card_title(pokes);
-        let several = pokes.len() > 1;
-        let mut action = None;
-        let frame = egui::Frame::new()
-            .fill(theme::PANEL)
-            .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::same(14))
-            .shadow(ctx.global_style().visuals.popup_shadow);
-        egui::Area::new(egui::Id::unique("poke-card"))
-            .order(egui::Order::Middle)
-            .anchor(Align2::RIGHT_TOP, vec2(-16.0, HEADER_H + 12.0))
-            .fade_in(false)
-            .show(ctx, |ui| {
-                frame.show(ui, |ui| {
-                    ui.set_width(300.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        let (rect, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
-                        paint_avatar(ui.painter(), rect.center(), 14.0, &newest.name);
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            ui.set_width(ui.available_width() - 40.0);
-                            let mut job = LayoutJob::default();
-                            let fmt =
-                                |color| TextFormat { font_id: FontId::proportional(13.5), color, ..Default::default() };
-                            job.append(&title.newest_poker, 0.0, fmt(theme::TEXT));
-                            job.append(&title.rest, 0.0, fmt(theme::TEXT_DIM));
-                            ui.label(job);
-                            ui.label(RichText::new(&newest.time).size(11.5).color(theme::TEXT_FAINT));
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                            if icon_button(ui, Icon::Cross, "Dismiss").clicked() {
-                                action = Some(CardAction::Dismiss);
-                            }
-                        });
-                    });
-                    let shown = pokes.iter().rev().take(POKES_SHOWN);
-                    for poke in shown.filter(|p| several || !p.message.is_empty()) {
-                        ui.add_space(6.0);
-                        poke_line(ui, poke, several);
-                    }
-                    let older = pokes.len().saturating_sub(POKES_SHOWN);
-                    if older > 0 {
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(format!("and {older} earlier")).size(11.5).color(theme::TEXT_FAINT));
-                    }
-                    if online {
-                        ui.add_space(10.0);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if let Some((channel, name)) = &join
-                                && ui.add(Btn::primary(&format!("Join {name}")).small()).clicked()
-                            {
-                                action = Some(CardAction::Join(*channel));
-                            }
-                            if ui.add(Btn::secondary("Reply").small()).clicked() {
-                                action = Some(CardAction::Reply(newest.from));
-                            }
-                        });
-                    }
-                });
-            });
-        let Some(action) = action else { return };
+    /// Clears the poke card and does what its button said.
+    pub(super) fn answer_pokes(&mut self, action: CardAction) {
         self.pokes.clear();
         match action {
             CardAction::Dismiss => {}
@@ -373,25 +212,261 @@ impl App {
     }
 }
 
-fn poke_line(ui: &mut egui::Ui, poke: &PokeAlert, named: bool) {
-    egui::Frame::new()
-        .fill(theme::SURFACE)
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(10, 7))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 2.0;
-            if named {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(RichText::new(&poke.name).size(12.5).color(theme::TEXT));
-                    ui.label(RichText::new(&poke.time).size(11.5).color(theme::TEXT_FAINT));
-                });
-            }
-            if !poke.message.is_empty() {
-                ui.label(RichText::new(&poke.message).color(theme::TEXT));
-            }
+/// Who a moderation dialog is about: their avatar and name, and where
+/// they are now, so the action can't land on the wrong person.
+fn who(app: &App, target: ClientId, name: &str) -> El {
+    let place = app.view.as_ref().and_then(|v| v.clients.get(&target)).map(|c| app.channel_name(c.channel));
+    row().gap(space::MD).items_center().child(widgets::avatar(name, 28.0)).child(
+        col()
+            .gap(space::XXS)
+            .child(text(name.to_owned()).font(theme::text().strong).color(kit().c.text_base))
+            .children(place.map(|place| widgets::hint(format!("In {place}")))),
+    )
+}
+
+/// A field that edits the open moderation dialog's reason.
+fn reason_field(reason: &rune::TextEdit) -> El {
+    let input = TextInput::new(reason)
+        .placeholder("Optional, they see it")
+        .max_len(MAX_REASON_LEN)
+        .width(None)
+        .on_edit_opt(|app: &mut App| match &mut app.moderation {
+            Some(Moderation::Kick { reason, .. } | Moderation::Ban { reason, .. }) => Some(reason),
+            None => None,
+        })
+        .build(kit())
+        .key("dialog-moderation-reason");
+    widgets::field("Reason", input)
+}
+
+/// Poking someone: an optional message, then the poke.
+pub(super) fn poke_dialog(app: &App, ui: &mut Ui) {
+    let Some(form) = &app.poke_form else { return };
+    let kind = DialogKind::Poke;
+    let message = TextInput::new(&form.message)
+        .placeholder("Optional")
+        .max_len(t7_proto::MAX_POKE_LEN)
+        .width(None)
+        .on_edit_opt(|app: &mut App| app.poke_form.as_mut().map(|form| &mut form.message))
+        .build(kit())
+        .key("dialog-poke-message");
+    widgets::dialog(kind, &format!("Poke {}", form.name))
+        .description("They get a notification and a sound.")
+        .child(
+            col()
+                .w_full()
+                .gap(space::LG)
+                .child(who(app, form.target, &form.name))
+                .child(widgets::field("Message", message)),
+        )
+        .footer(widgets::footer([widgets::cancel(kind), widgets::submit(kind, "Poke", true)]))
+        .build(kit(), ui.layer);
+}
+
+/// Kicking someone from their channel or the server, or banning them.
+pub(super) fn moderation_dialog(app: &App, ui: &mut Ui) {
+    let (Some(dialog), Some(view)) = (&app.moderation, &app.view) else { return };
+    let kind = DialogKind::Moderation;
+    let danger = |label: &str| {
+        widgets::danger(label)
+            .on_press(move |app: &mut App| app.submit(kind))
+            .build(kit())
+            .key(format!("{}-submit", kind.key()))
+    };
+    let (title, note, body, button) = match dialog {
+        Moderation::Kick { target, name, from_server, reason, .. } => {
+            let (title, note) = if *from_server {
+                (format!("Kick {name} from the server"), "They can connect again right away.".to_owned())
+            } else {
+                let channel = view.clients.get(target).and_then(|c| view.channels.get(&c.channel));
+                let place = channel.map_or_else(|| "the channel".to_owned(), |c| c.name.clone());
+                let default = default_channel_name(view);
+                let note = format!("They move to {default}, or to the first open channel if it's full or locked.");
+                (format!("Kick {name} from {place}"), note)
+            };
+            let body = col().w_full().gap(space::LG).child(who(app, *target, name)).child(reason_field(reason));
+            (title, note, body, danger("Kick"))
+        }
+        Moderation::Ban { target, name, reason, length, include_ip, .. } => {
+            let labels = BAN_LENGTHS.map(|l| l.label);
+            let picked = BAN_LENGTHS.iter().position(|l| l.duration_secs == *length);
+            let lengths = SegmentedControl::new(&labels, picked)
+                .key("dialog-moderation-length")
+                .label("Length")
+                .width(None)
+                .on_pick(|app: &mut App, i: usize, _: &mut Tx| {
+                    if let Some(Moderation::Ban { length, .. }) = &mut app.moderation {
+                        *length = BAN_LENGTHS[i].duration_secs;
+                    }
+                })
+                .build(kit());
+            let ip = widgets::switch_row(
+                "dialog-moderation-ip",
+                "Also ban their IP address",
+                Some("Stops them making a new identity. Can also block others on the same network."),
+                *include_ip,
+                true,
+                |app: &mut App| {
+                    if let Some(Moderation::Ban { include_ip, .. }) = &mut app.moderation {
+                        *include_ip = !*include_ip;
+                    }
+                },
+            );
+            let body = col()
+                .w_full()
+                .gap(space::LG)
+                .child(who(app, *target, name))
+                .child(reason_field(reason))
+                .child(col().w_full().gap(space::SM).child(widgets::section("Length").mt(0.0)).child(lengths))
+                .child(ip);
+            let note = "They are kicked off the server and can't connect again until the ban ends.";
+            (format!("Ban {name}"), note.to_owned(), body, danger(&ban_button(*length)))
+        }
+    };
+    widgets::dialog(kind, &title)
+        .description(note)
+        .child(body)
+        .footer(widgets::footer([widgets::cancel(kind), button]))
+        .build(kit(), ui.layer);
+}
+
+/// Where the poke card sits: under the pane's header, at the right.
+const CARD_TOP: f32 = 64.0;
+const CARD_W: f32 = 300.0;
+
+/// The card for pokes that came in, at the top right, over the window but
+/// not modal. It slides in when the first poke lands; each later one drops
+/// into the stack and the avatar pops, so a second poke is as hard to miss
+/// as the first. It stays until dismissed or answered.
+pub(super) fn poke_cards(app: &App, ui: &mut Ui) {
+    let pokes = &app.pokes;
+    let Some(newest) = pokes.back() else { return };
+    let k = kit();
+    let c = &k.c;
+    let view = app.view.as_ref();
+    let online = view.is_some_and(|v| v.clients.contains_key(&newest.from));
+    let join = view.and_then(|v| channel_to_join(v, newest.from));
+    let title = card_title(pokes.iter());
+    let several = pokes.len() > 1;
+
+    let heading = format!("{}{}", title.newest_poker, title.rest);
+    let split = title.newest_poker.len();
+    let headline = rich(
+        heading,
+        vec![
+            Span::new(0, split).color(c.text_base).weight(500.0),
+            Span::new(split, split + title.rest.len()).color(c.text_muted),
+        ],
+    )
+    .font(theme::text().body)
+    .wrap()
+    .key(format!("poke-title-{}", pokes.len()))
+    .transition(Transition::opacity());
+    // A new poke remounts the avatar, which pops in: the card asks to be looked at again.
+    let avatar = widgets::avatar(&newest.name, 28.0)
+        .key(format!("poke-avatar-{}", pokes.len()))
+        .transition(Transition::scale(0.6).allow_small_scale())
+        .motion(Spring::new(0.4, 0.45));
+    let dismiss = widgets::icon_button(Icon::Cross, "Dismiss")
+        .on_press(|app: &mut App| app.answer_pokes(CardAction::Dismiss))
+        .build(k)
+        .key("poke-dismiss");
+    let top = row()
+        .w_full()
+        .gap(10.0)
+        .items_start()
+        .child(avatar)
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .child(headline)
+                .child(text(newest.time.clone()).font(theme::text().small).color(c.text_faint)),
+        )
+        .child(dismiss);
+
+    let first_shown = pokes.len().saturating_sub(POKES_SHOWN);
+    let lines = pokes
+        .iter()
+        .enumerate()
+        .skip(first_shown)
+        .rev()
+        .filter(|(_, p)| several || !p.message.is_empty())
+        .map(|(i, p)| poke_line(p, several).key(format!("poke-line-{i}")));
+    let older = first_shown;
+    let earlier = (older > 0).then(|| {
+        text(format!("and {older} earlier")).font(theme::text().small).color(c.text_faint).key("poke-earlier")
+    });
+
+    let actions = online.then(|| {
+        let reply = widgets::secondary("Reply")
+            .control_size(ControlSize::Small)
+            .on_press({
+                let from = newest.from;
+                move |app: &mut App| app.answer_pokes(CardAction::Reply(from))
+            })
+            .build(k)
+            .key("poke-reply");
+        let join = join.as_ref().map(|(channel, name)| {
+            let channel = *channel;
+            widgets::primary(&format!("Join {name}"))
+                .control_size(ControlSize::Small)
+                .on_press(move |app: &mut App| app.answer_pokes(CardAction::Join(channel)))
+                .build(k)
+                .key("poke-join")
         });
+        row().w_full().gap(space::MD).justify_end().mt(space::XS).child(reply).children(join)
+    });
+
+    let card = col()
+        .key("poke-card")
+        .w(CARD_W)
+        .pin(None, Some(CARD_TOP), Some(space::XL), None)
+        .padding(14.0)
+        .gap(space::SM)
+        .radius(10.0)
+        .fill(c.bg_base)
+        .border(1.0, c.border_strong)
+        .role("alert")
+        .label(heading_label(&title))
+        .child(top)
+        .children(lines)
+        .children(earlier)
+        .children(actions)
+        .transition(Transition::move_edge(Edge::Trailing).combined(Transition::opacity()))
+        .motion(Spring::new(0.42, 0.22));
+    ui.layer.push(k.elevate(card, &k.elevation.overlay));
+}
+
+fn heading_label(title: &CardTitle) -> String {
+    format!("{}{}", title.newest_poker, title.rest)
+}
+
+/// One poke in the card: who and when (when there are several), and what they said.
+fn poke_line(poke: &PokeAlert, named: bool) -> El {
+    let c = &kit().c;
+    let who = named.then(|| {
+        row()
+            .gap(space::SM)
+            .items_center()
+            .child(
+                text(poke.name.clone()).font(rune::TextStyle { size: 12.5, ..theme::text().body }).color(c.text_base),
+            )
+            .child(text(poke.time.clone()).font(theme::text().small).color(c.text_faint))
+    });
+    let said = (!poke.message.is_empty())
+        .then(|| text(poke.message.clone()).font(theme::text().body).color(c.text_base).wrap());
+    col()
+        .w_full()
+        .px(10.0)
+        .py(7.0)
+        .gap(space::XXS)
+        .radius(RADIUS)
+        .fill(c.layer_01)
+        .children(who)
+        .children(said)
+        .transition(Transition::offset(0.0, -10.0).combined(Transition::opacity()))
 }
 
 #[cfg(test)]
@@ -403,9 +478,28 @@ mod tests {
     }
 
     #[test]
+    fn a_second_poke_stacks_on_the_card_and_reply_opens_a_private_chat() {
+        use super::super::harness::{LARGE, click, connected, runtime, settle, shows};
+        let mut rt = runtime(connected(), LARGE);
+        settle(&mut rt);
+        rt.state.on_poked(4, "come help in Ranked".into());
+        settle(&mut rt);
+        assert!(shows(&rt, "Ola poked you") && shows(&rt, "come help in Ranked"));
+        rt.state.on_poked(2, "we're starting!".into());
+        settle(&mut rt);
+        assert!(shows(&rt, "Marta and Ola poked you"), "the newest poker leads the one card");
+        assert!(shows(&rt, "we're starting!") && shows(&rt, "come help in Ranked"), "both pokes stay on it");
+        click(&mut rt, "poke-reply");
+        settle(&mut rt);
+        assert!(rt.state.pokes.is_empty(), "answering clears the card");
+        let tab = &rt.state.tabs[rt.state.active_tab];
+        assert_eq!(tab.peer, Some(t7_proto::Identity([2; 32])), "Reply talks to the newest poker, Marta");
+    }
+
+    #[test]
     fn the_card_names_the_newest_poker_and_counts_the_rest() {
         let title = |pokes: &[PokeAlert]| {
-            let title = card_title(pokes);
+            let title = card_title(pokes.iter());
             title.newest_poker + &title.rest
         };
         assert_eq!(title(&[poke(2, "Marta")]), "Marta poked you");
@@ -419,5 +513,22 @@ mod tests {
     fn the_ban_button_says_how_long() {
         assert_eq!(ban_button(Some(86_400)), "Ban for 1 day");
         assert_eq!(ban_button(None), "Ban permanently");
+    }
+
+    #[test]
+    fn kicking_or_poking_opens_with_the_caret_in_the_text_field() {
+        use super::super::harness::{LARGE, connected, runtime, settle, type_text};
+        let mut rt = runtime(connected(), LARGE);
+        settle(&mut rt);
+        rt.state.open_kick(4, false);
+        settle(&mut rt);
+        type_text(&mut rt, "afk");
+        let Some(Moderation::Kick { reason, .. }) = &rt.state.moderation else { panic!("the kick is open") };
+        assert_eq!(reason.text, "afk", "typing right away gives the reason");
+        rt.state.moderation = None;
+        rt.state.open_poke(4);
+        settle(&mut rt);
+        type_text(&mut rt, "hey");
+        assert_eq!(rt.state.poke_form.as_ref().expect("the poke is open").message.text, "hey");
     }
 }

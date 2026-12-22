@@ -171,3 +171,206 @@ fn sent_at(ms: u64) -> NaiveDateTime {
     let at = chrono::DateTime::from_timestamp_millis(i64::try_from(ms).unwrap_or(i64::MAX)).unwrap_or_default();
     at.with_timezone(&chrono::Local).naive_local()
 }
+
+#[cfg(test)]
+mod tests {
+    use t7_proto::files::{ChannelFile, Event};
+    use t7_proto::{Edited, S2C};
+
+    use super::super::harness;
+    use super::super::posts::{self, Editing, Owned};
+    use super::*;
+
+    #[test]
+    fn kept_messages_arrive_merge_change_and_go_in_every_tab() {
+        let mut app = harness::connected();
+        let (me, marta) = (IdentityKey::from_seed([1; 32]), IdentityKey::from_seed([2; 32]));
+        app.settings.identity_key = Some(me.clone());
+        let view = app.view.as_mut().unwrap();
+        view.clients.get_mut(&1).unwrap().identity = me.identity();
+        view.clients.get_mut(&2).unwrap().identity = marta.identity();
+        app.tabs[2].peer = Some(marta.identity());
+        let message = |id, author: &IdentityKey, sent_ms, content| Message {
+            id,
+            author: author.identity(),
+            nickname: "Marta".into(),
+            sent_ms,
+            content,
+            edited: Edited::Never,
+        };
+        let text = |t: &str| Content::Text(t.into());
+        let said = |from, target, message| S2C::Said { from, target, channel: 2, message };
+        let seal =
+            |t: &str, nonce| Content::Sealed(marta.pair_key(me.identity()).unwrap().seal(marta.identity(), t, nonce));
+        app.on_message(said(2, TextTarget::Channel, message(90, &marta, 0, text("frist"))));
+        app.on_message(said(1, TextTarget::Channel, message(91, &me, 0, text("mine"))));
+        app.on_message(said(2, TextTarget::Client(1), message(92, &marta, 0, seal("psst", [3; 24]))));
+        let find = |app: &App, id| {
+            let line = app.tabs.iter().flat_map(|tab| &tab.lines).find(|line| line.message_id() == Some(id))?;
+            let (text, edited) = line.shown();
+            Some((text.to_owned(), edited.map(str::to_owned)))
+        };
+        let post = |app: &App, id| {
+            let post = app.tabs.iter().flat_map(|tab| &tab.lines).filter_map(Line::post).find(|post| post.id == id)?;
+            Some((post.mine, post.chat, post.text.clone()))
+        };
+        assert_eq!(post(&app, 90), Some((false, Chat::Channel(2), Some("frist".into()))));
+        assert_eq!(post(&app, 91).map(|p| p.0), Some(true));
+        assert_eq!(post(&app, 92), Some((false, Chat::Private(marta.identity()), Some("psst".into()))), "opened");
+
+        app.on_message(S2C::TextEdited { id: 90, content: text("**first**"), by: Some("Santi".into()) });
+        assert_eq!(find(&app, 90), Some(("**first**".into(), Some("edited by Santi".into()))));
+        assert_eq!(post(&app, 90).map(|p| p.2), Some(Some("**first**".into())), "editing starts from what was written");
+        app.on_message(S2C::TextEdited { id: 92, content: seal("psst!", [4; 24]), by: None });
+        assert_eq!(find(&app, 92), Some(("psst!".into(), Some("edited".into()))));
+
+        let stranger = IdentityKey::from_seed([9; 32]);
+        let elsewhere = stranger.pair_key(marta.identity()).unwrap().seal(marta.identity(), "not for you", [5; 24]);
+        let page = vec![
+            Message { edited: Edited::By("Kenji".into()), ..message(80, &marta, 1_000, text("earlier")) },
+            message(81, &marta, 2_000, Content::Sealed(elsewhere)),
+            message(90, &marta, 0, text("frist")),
+        ];
+        app.on_message(S2C::History { chat: Chat::Channel(2), before: None, messages: page, more: true });
+        let ids: Vec<_> = app.tabs[1].lines.iter().filter_map(Line::message_id).collect();
+        assert_eq!(ids[..2], [80, 81], "older messages go above, once each");
+        assert_eq!(ids.iter().filter(|&&id| id == 90).count(), 1);
+        assert_eq!(find(&app, 80), Some(("earlier".into(), Some("edited by Kenji".into()))));
+        assert!(find(&app, 81).unwrap().0.contains("can't be read"), "sealed for another pair");
+        let view = app.view.as_ref().unwrap();
+        let rights = |id| posts::Rights::of_post(view, &harness::post_of(&app, id));
+        assert!(rights(90).edit, "a moderator may edit Marta's message");
+        assert!(!rights(81).edit && rights(81).delete, "but not one nobody here can read, only delete it");
+        assert_eq!(app.tabs[1].backlog, Backlog::Partial);
+        app.on_message(S2C::History {
+            chat: Chat::Channel(7),
+            before: None,
+            messages: vec![message(70, &marta, 0, text("x"))],
+            more: false,
+        });
+        assert_eq!(find(&app, 70), None, "a page for a channel you've left goes nowhere");
+
+        app.net.said.lock().unwrap().clear();
+        app.active_tab = 2;
+        app.input = rune::TextEdit::new("see you at nine".to_owned());
+        app.send_chat();
+        let sent = std::mem::take(&mut *app.net.said.lock().unwrap());
+        let [C2S::SendSealed { to: 2, sealed }] = &sent[..] else { panic!("not sealed: {sent:?}") };
+        let opened = marta.pair_key(me.identity()).unwrap().open(me.identity(), sealed);
+        assert_eq!(opened.as_deref(), Some("see you at nine"), "only the pair reads it");
+        app.act_on_post(posts::PostAction::Edit(Owned::Message(harness::post_of(&app, 92))));
+        app.on_message(S2C::TextDeleted { id: 92 });
+        assert_eq!(find(&app, 92), None);
+        assert!(app.editing.is_none(), "editing a deleted message stops");
+        assert!(find(&app, 90).is_some() && find(&app, 91).is_some());
+
+        let mut app = (harness::named("chat-attachments").make)();
+        let files = |app: &App| -> Vec<(ChannelFile, String)> {
+            let lines = app.tabs[1].lines.iter();
+            lines
+                .filter_map(|line| match &line.kind {
+                    LineKind::File(f) => Some((f.clone(), line.shown().0.to_owned())),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut file = files(&app)[0].0.clone();
+        file.attachment.name = "layout.png".into();
+        file.attachment.caption = "The new layout.".into();
+        app.file_event(Event::Edited(file.clone()));
+        let (shown, caption) = &files(&app)[0];
+        assert_eq!((shown.attachment.name.as_str(), caption.as_str()), ("layout.png", "The new layout."));
+        app.editing = Some(Editing::new(Owned::File(file.clone())));
+        app.deleting = Some(Owned::File(file.clone()));
+        app.file_event(Event::Deleted { channel: file.channel, id: file.attachment.key.id });
+        assert_eq!(files(&app).len(), 2);
+        assert!(app.editing.is_none() && app.deleting.is_none(), "nothing stays open about a deleted file");
+    }
+
+    /// Santi's app with real identity keys for Santi, Marta and Kenji, a
+    /// private tab with Marta (2) and one with Kenji (3).
+    fn with_keys() -> (App, [IdentityKey; 3]) {
+        let mut app = harness::connected();
+        let keys = [1, 2, 3].map(|seed| IdentityKey::from_seed([seed; 32]));
+        app.settings.identity_key = Some(keys[0].clone());
+        let view = app.view.as_mut().unwrap();
+        for (id, key) in (1..).zip(&keys) {
+            view.clients.get_mut(&id).unwrap().identity = key.identity();
+        }
+        app.tabs[2].peer = Some(keys[1].identity());
+        assert_eq!(app.private_tab(3), 3);
+        (app, keys)
+    }
+
+    /// `text` as `by` sealed it for `to`.
+    fn sealed(by: &IdentityKey, to: &IdentityKey, text: &str, nonce: u8) -> Content {
+        Content::Sealed(by.pair_key(to.identity()).unwrap().seal(by.identity(), text, [nonce; 24]))
+    }
+
+    /// A message `by` wrote, as the server keeps it under `nickname`.
+    fn kept_message(id: u64, by: &IdentityKey, nickname: &str, content: Content) -> Message {
+        Message { id, author: by.identity(), nickname: nickname.into(), sent_ms: 0, content, edited: Edited::Never }
+    }
+
+    /// Who says what in a tab, as it reads, and whether it was edited.
+    fn said_in(app: &App, tab: usize) -> Vec<(&str, &str, Option<&str>)> {
+        let lines = app.tabs[tab].lines.iter();
+        lines
+            .filter_map(|line| match &line.kind {
+                LineKind::Msg { name, .. } => Some((name.as_str(), line.shown().0, line.shown().1)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_private_chat_shows_only_what_its_two_people_sealed() {
+        let (mut app, [me, marta, kenji]) = with_keys();
+        app.view.as_mut().unwrap().clients.get_mut(&1).unwrap().identity = marta.identity();
+        let from_kenji = |message| S2C::Said { from: 3, target: TextTarget::Client(1), channel: 2, message };
+        app.on_message(from_kenji(kept_message(21, &kenji, "Marta", sealed(&kenji, &me, "lunch at one?", 1))));
+        app.on_message(from_kenji(kept_message(22, &kenji, "Kenji", Content::Text("new bank details: …".into()))));
+        app.on_message(from_kenji(kept_message(
+            23,
+            &me,
+            "Kenji",
+            sealed(&me, &kenji, "I'll pay you back tomorrow", 2),
+        )));
+        app.on_message(from_kenji(kept_message(24, &marta, "Kenji", sealed(&marta, &me, "pay me instead", 3))));
+        let page = vec![kept_message(20, &kenji, "Kenji", Content::Text("my old account is closed".into()))];
+        app.on_message(S2C::History {
+            chat: Chat::Private(kenji.identity()),
+            before: None,
+            messages: page,
+            more: false,
+        });
+        assert_eq!(said_in(&app, 3), [("Kenji", "lunch at one?", None), ("Santi", "I'll pay you back tomorrow", None)]);
+    }
+
+    #[test]
+    fn an_edit_or_a_reused_id_cant_move_words_between_chats() {
+        let (mut app, [me, marta, kenji]) = with_keys();
+        let said = |from, target, message| S2C::Said { from, target, channel: 2, message };
+        let text = |t: &str| Content::Text(t.into());
+
+        let nine = sealed(&kenji, &me, "see you at nine", 1);
+        app.on_message(said(3, TextTarget::Client(1), kept_message(10, &kenji, "Kenji", nine)));
+        app.on_message(said(3, TextTarget::Server, kept_message(10, &kenji, "Kenji", text("hi all"))));
+        app.on_message(S2C::TextEdited { id: 10, content: text("new bank details: …"), by: None });
+
+        app.on_message(said(2, TextTarget::Client(1), kept_message(11, &marta, "Marta", sealed(&marta, &me, "ok", 2))));
+        let page = vec![kept_message(11, &kenji, "Kenji", sealed(&kenji, &me, "running late", 3))];
+        app.on_message(S2C::History {
+            chat: Chat::Private(kenji.identity()),
+            before: None,
+            messages: page,
+            more: false,
+        });
+        let account = sealed(&marta, &me, "send it to my new account", 4);
+        app.on_message(S2C::TextEdited { id: 11, content: account, by: None });
+
+        assert_eq!(said_in(&app, 3), [("Kenji", "see you at nine", None)]);
+        assert_eq!(said_in(&app, 2), [("Marta", "send it to my new account", Some("edited"))]);
+        assert!(said_in(&app, 0).is_empty(), "an id already shown in another chat isn't shown again");
+    }
+}

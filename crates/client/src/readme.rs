@@ -1,5 +1,6 @@
 use crate::bindings::{Action, Bindings};
 use crate::image_preview::{MAX_DIMENSION, MAX_ENCODED};
+use crate::keys::shortcut_label;
 use crate::update::CHECK_EVERY;
 
 const README: &str = include_str!("../../../README.md");
@@ -18,12 +19,10 @@ fn numbers() {
 
 #[test]
 fn default_shortcuts() {
-    let ctx = egui::Context::default();
-    ctx.set_os(egui::os::OperatingSystem::Windows);
     let bindings = Bindings::default();
     let key = |action: Action| {
-        let label = bindings.get(action, None).expect("bound by default").label(&ctx);
-        label.replace("Comma", ",").replace("Escape", "Esc")
+        let chord = bindings.chord(action).expect("bound by default");
+        shortcut_label(chord.mods, chord.key, false).replace("Comma", ",").replace("Escape", "Esc")
     };
     says(&format!("`{}`, the + next to T7", key(Action::OpenConnect)));
     says(&format!("`{}` / `{}`", key(Action::ToggleMic), key(Action::ToggleSound)));

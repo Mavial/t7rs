@@ -1,13 +1,12 @@
 //! When a server needs a newer T7: find a release that speaks its protocol,
 //! fetch it, and restart into it, connecting to that server.
 
-use egui::RichText;
+use rune_kit::Loader;
 
 use super::App;
-use super::key_bindings::modal_closed;
-use super::widgets::dialog_footer;
-use crate::bindings::Action;
-use crate::theme::{self, Btn};
+use super::root::{DialogKind, Ui};
+use super::widgets;
+use crate::theme::kit;
 use crate::update::Status;
 
 /// A server refused this build as too old.
@@ -44,70 +43,80 @@ fn offer(enabled: bool, status: Status, min_protocol: u16) -> Offer {
     }
 }
 
-impl App {
-    pub(super) fn outdated_dialog(&mut self, ctx: &egui::Context) {
-        let Some(outdated) = &self.outdated else { return };
-        let offer = offer(self.updater.enabled(), self.updater.status(), outdated.min_protocol);
-        let title = format!("{} needs a newer T7", outdated.address);
-        let (mut restart, mut retry, mut close) = (false, false, false);
-        let modal = theme::modal("outdated").show(ctx, |ui| {
-            ui.set_width(420.0);
-            ui.label(RichText::new(title).size(16.0).color(theme::TEXT));
-            ui.add_space(6.0);
-            let text = match &offer {
-                Offer::Manual => {
-                    "This build of T7 doesn't update itself. Install a newer one, then connect again.".into()
-                }
-                Offer::Looking => "Looking for a newer version…".into(),
-                Offer::Downloading(version) => format!("Downloading T7 {version}…"),
-                Offer::Restart(version) => format!("T7 {version} is ready. T7 restarts with it and joins this server."),
-                Offer::NoRelease => "No released version of T7 can join this server yet. \
-                                     It may run a build that hasn't been released."
-                    .into(),
-                Offer::Failed(e) => capitalized(e),
-            };
-            ui.horizontal_wrapped(|ui| {
-                if matches!(offer, Offer::Looking | Offer::Downloading(_)) {
-                    ui.add(egui::Spinner::new().size(13.0).color(theme::ACCENT_TEXT));
-                }
-                ui.label(RichText::new(text).size(12.5).color(theme::TEXT_DIM));
-            });
-            dialog_footer(ui, |ui| match &offer {
-                Offer::Restart(_) => {
-                    restart = ui.add(Btn::primary("Restart and connect")).clicked();
-                    close = ui.add(Btn::secondary("Not now")).clicked();
-                }
-                Offer::Failed(_) => {
-                    retry = ui.add(Btn::primary("Try again")).clicked();
-                    close = ui.add(Btn::secondary("Close")).clicked();
-                }
-                _ => close = ui.add(Btn::secondary("Close")).clicked(),
-            });
-        });
-        if restart {
-            let address = self.outdated.take().expect("dialog open").address;
-            self.restart_to_update(Some(&address));
-        } else if retry {
-            self.updater.check_now();
-        } else if close || modal_closed(&modal, self.pressed.contains(&Action::DismissDialog)) {
-            self.outdated = None;
-        }
-    }
-}
-
 fn capitalized(text: &str) -> String {
     let mut chars = text.chars();
     chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
 }
 
+impl Offer {
+    /// What the dialog says about it.
+    fn text(&self) -> String {
+        match self {
+            Self::Manual => "This build of T7 doesn't update itself. Install a newer one, then connect again.".into(),
+            Self::Looking => "Looking for a newer version…".into(),
+            Self::Downloading(version) => format!("Downloading T7 {version}…"),
+            Self::Restart(version) => format!("T7 {version} is ready. T7 restarts with it and joins this server."),
+            Self::NoRelease => {
+                "No released version of T7 can join this server yet. It may run a build that hasn't been released."
+                    .into()
+            }
+            Self::Failed(e) => capitalized(e),
+        }
+    }
+
+    /// Still on its way: the dialog spins while it is.
+    fn working(&self) -> bool {
+        matches!(self, Self::Looking | Self::Downloading(_))
+    }
+}
+
+/// The server needs a newer T7: T7 looks for one that can join it, fetches
+/// it, and offers to restart into it. The line under the title follows
+/// along, so the dialog grows no buttons until there is something to do.
+pub(super) fn outdated_dialog(app: &App, ui: &mut Ui) {
+    let Some(outdated) = &app.outdated else { return };
+    let kind = DialogKind::Outdated;
+    let k = kit();
+    let offer = offer(app.updater.enabled(), app.updater.status(), outdated.min_protocol);
+    let working = offer
+        .working()
+        .then(|| Loader::new().size(14.0).color(k.c.text_accent).essential(true).build(k).key("outdated-working"));
+    let line = widgets::note(working, 14.0, offer.text()).key("outdated-status");
+    let close = |label: &str| {
+        widgets::secondary(label)
+            .on_press(move |app: &mut App| app.dismiss(kind))
+            .build(k)
+            .key(format!("{}-cancel", kind.key()))
+    };
+    let main = |label: &str, press: fn(&mut App)| {
+        widgets::primary(label).on_press(press).build(k).key(format!("{}-submit", kind.key()))
+    };
+    let buttons = match &offer {
+        Offer::Restart(_) => vec![close("Not now"), main("Restart and connect", App::restart_into_update)],
+        Offer::Failed(_) => vec![close("Close"), main("Try again", |app| app.updater.check_now())],
+        _ => vec![close("Close")],
+    };
+    widgets::dialog(kind, &format!("{} needs a newer T7", outdated.address))
+        .child(line)
+        .footer(widgets::footer(buttons))
+        .build(k, ui.layer);
+}
+
+impl App {
+    /// Restarts into the update that can join the server that asked for it.
+    fn restart_into_update(&mut self) {
+        if let Some(outdated) = self.outdated.take() {
+            self.restart_to_update(Some(&outdated.address));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use t7_proto::PROTOCOL_VERSION;
 
     use super::*;
-    use crate::app::{Conn, Login};
+    use crate::app::{App, Conn, Login};
     use crate::net::Ended;
     use crate::settings::Settings;
     use crate::update::{Release, Updater};
@@ -129,8 +138,7 @@ mod tests {
 
     #[test]
     fn a_server_that_needs_a_newer_t7_starts_the_search() {
-        let ctx = egui::Context::default();
-        let mut app = App::new(&ctx, Settings::default(), None, Arc::new(|| {}));
+        let mut app = App::new(Settings::default(), None);
         app.updater = Updater::showing(Status::UpToDate);
         app.conn = Conn::Connecting(Login { address: "friday.example.com".into(), password: String::new() });
         app.on_closed(Ended::Outdated { min_protocol: PROTOCOL_VERSION + 1 });

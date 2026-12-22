@@ -1,34 +1,34 @@
 //! The T7 mark: the in-app logo and the window icon.
 
-use egui::{Color32, CornerRadius, Rect, Stroke, pos2};
-
 include!("brand_mark.rs");
 
-pub fn paint(p: &egui::Painter, rect: Rect) {
-    let unit = rect.width() / GRID as f32;
-    let at = |(x, y): (u8, u8)| pos2(rect.left() + f32::from(x) * unit, rect.top() + f32::from(y) * unit);
-    for k in MARK {
-        let rgb = k.rgb();
-        let color = Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
-        match *k {
-            Shape::Rect { x, y, w, h, radius, .. } => {
-                let shape = Rect::from_min_max(at((x, y)), at((x + w, y + h)));
-                let radius = (f32::from(radius) * unit).round().min(255.0) as u8;
-                p.rect_filled(shape, CornerRadius::same(radius), color);
-            }
-            Shape::Line { a, b, width, .. } => {
-                let (a, b, w) = (at(a), at(b), f32::from(width) * unit);
-                p.line_segment([a, b], Stroke::new(w, color));
-                p.circle_filled(a, w / 2.0, color);
-                p.circle_filled(b, w / 2.0, color);
-            }
-        }
-    }
+/// The mark as an element `size` points square.
+pub fn logo(size: f32) -> rune::El {
+    rune::canvas_with(|[w, _], _| drawn(w / GRID as f32)).size(size, size)
 }
 
-pub fn window_icon() -> Option<winit::window::Icon> {
-    const SIZE: u32 = 64;
-    winit::window::Icon::from_rgba(rasterize(SIZE), SIZE, SIZE).ok()
+/// The mark as a PNG `size` pixels square, for the window icon.
+pub fn png(size: u32) -> Vec<u8> {
+    let image = image::RgbaImage::from_raw(size, size, rasterize(size)).expect("one RGBA pixel per grid square");
+    let mut out = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut out, image::ImageFormat::Png).expect("PNG encodes in memory");
+    out.into_inner()
+}
+
+/// The mark drawn in points, `unit` points per grid step.
+fn drawn(unit: f32) -> rune::Shape {
+    MARK.iter().fold(rune::Shape::new(), |shape, k| {
+        let color = rune::Color::srgb(k.rgb());
+        let at = |v: u8| f32::from(v) * unit;
+        match *k {
+            Shape::Rect { x, y, w, h, radius, .. } => {
+                shape.rounded_rect([at(x), at(y), at(w), at(h)], at(radius), color)
+            }
+            Shape::Line { a, b, width, .. } => {
+                shape.line([at(a.0), at(a.1)], [at(b.0), at(b.1)], at(width), rune::LineCap::Round, color)
+            }
+        }
+    })
 }
 
 #[cfg(test)]
