@@ -116,3 +116,41 @@ pub fn describe_duration(secs: u64) -> String {
     };
     format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
 }
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+
+    #[test]
+    fn ipv4_mapped_ipv6_bans_match_both_forms() {
+        let v4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+        let mapped = IpAddr::V6(Ipv4Addr::new(192, 0, 2, 10).to_ipv6_mapped());
+        let other_v4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11));
+        let (banned, stranger) = (Identity([1; 32]), Identity([2; 32]));
+
+        for stored in [mapped, v4] {
+            let mut bans = Bans::default();
+            let entry = bans
+                .add(
+                    NewBan {
+                        identity: banned,
+                        ip: Some(stored),
+                        nickname: "mallory".into(),
+                        reason: String::new(),
+                        banned_by: "admin".into(),
+                        duration_secs: None,
+                    },
+                    100,
+                )
+                .clone();
+            assert_eq!(entry.ip, Some(v4), "stored from {stored}");
+            assert!(covers(&entry, stranger, v4), "stored from {stored} covers {v4}");
+            assert!(covers(&entry, stranger, mapped), "stored from {stored} covers {mapped}");
+            assert!(bans.find(stranger, v4, 100).is_some(), "stored from {stored} blocks {v4}");
+            assert!(bans.find(stranger, mapped, 100).is_some(), "stored from {stored} blocks {mapped}");
+            assert!(bans.find(stranger, other_v4, 100).is_none(), "stored from {stored} spares {other_v4}");
+        }
+    }
+}

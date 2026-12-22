@@ -313,4 +313,32 @@ mod tests {
             assert_eq!(input.text, format!("{before}{pasted}{after}"), "{html} into {draft:?}");
         }
     }
+
+    #[test]
+    fn rich_paste_escapes_fences_styles_and_enforces_limits() {
+        let paste = |html: &str| super::rich_paste(&ClipboardContent::new("plain").with_html(html));
+
+        assert_eq!(super::rich_paste(&ClipboardContent::new("plain")), None);
+        assert_eq!(paste(r#"<pre>let s = "```";</pre>"#).as_deref(), Some("````\nlet s = \"```\";\n````"));
+        assert_eq!(paste("<pre>a<br>b</pre>").as_deref(), Some("```\na\nb\n```"));
+        assert_eq!(
+            paste(r#"<pre><code class="language-rust">fn main() {}</code></pre>"#).as_deref(),
+            Some("```rust\nfn main() {}\n```")
+        );
+        assert_eq!(
+            paste(r#"<span style="font-weight: 600">six</span> <span style="font-weight: 500">five</span>"#).as_deref(),
+            Some("**six** five")
+        );
+        assert_eq!(
+            paste(r#"<span style="font-weight: bold; font-style: oblique">both</span>"#).as_deref(),
+            Some("***both***")
+        );
+        assert_eq!(paste(r#"<p>a<span style="font-weight: bold"> hi </span>b</p>"#).as_deref(), Some("a **hi** b"));
+
+        let oversized = format!("<p>{}</p>", "a".repeat(256 * 1024));
+        assert_eq!(paste(&oversized), None);
+
+        let deep = format!("{}x{}", "<div>".repeat(70), "</div>".repeat(70));
+        assert_eq!(paste(&deep), None);
+    }
 }

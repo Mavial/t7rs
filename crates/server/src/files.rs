@@ -444,3 +444,75 @@ pub fn storage_error(error: impl std::fmt::Display) -> String {
     tracing::warn!("file storage: {error}");
     "The server could not read or write the file".into()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file_id(n: u8) -> FileId {
+        let mut id = [0; 16];
+        id[15] = n;
+        id
+    }
+
+    fn publish(store: &mut Store, channel_key: &str, posted_ms: u64, n: u8, name: &str) {
+        let staged = tempfile::tempdir_in(store.root()).unwrap();
+        let record = Record {
+            channel_key: channel_key.to_owned(),
+            temporary_channel: false,
+            attachment: Attachment {
+                key: Cursor { posted_ms, id: file_id(n) },
+                author: Identity([n; 32]),
+                nickname: "alice".to_owned(),
+                name: name.to_owned(),
+                size: 1,
+                caption: String::new(),
+            },
+        };
+        store.publish(record, staged).unwrap();
+    }
+
+    #[test]
+    fn pages_order_filter_and_advance_cursors() {
+        let mut store = Store::open(None, MAX_LIMIT, HashSet::new()).unwrap();
+        // Older files that must never produce a phantom `next` cursor for an open-only or filtered listing.
+        publish(&mut store, "hidden", 1, 1, "report-secret.txt");
+        publish(&mut store, "open", 2, 2, "notes-oldest.txt");
+
+        // 25 matching files in "open": two share `posted_ms = 500` so `FileId` breaks the tie.
+        publish(&mut store, "open", 500, 10, "report-tie-low.txt");
+        publish(&mut store, "open", 500, 11, "report-tie-high.txt");
+        for i in 0..23u8 {
+            publish(&mut store, "open", 100 + u64::from(i), 20 + i, &format!("report-{i:02}.txt"));
+        }
+        publish(&mut store, "open", 900, 99, "notes-newest.txt");
+
+        let open = HashMap::from([("open", (1, "Lobby"))]);
+
+        // Unfiltered listing across 27 visible files: newest-first, tie-broken by FileId, exclusive `before`.
+        let (page1, next1) = store.page(&open, None, "");
+        assert_eq!(page1.len(), PAGE_SIZE);
+        let p1_ids: Vec<u8> = page1.iter().map(|f| f.attachment.key.id[15]).collect();
+        let mut expected_all: Vec<u8> = vec![99, 11, 10];
+        expected_all.extend((20..43u8).rev());
+        expected_all.push(2);
+        assert_eq!(p1_ids, expected_all[..PAGE_SIZE]);
+        assert_eq!(next1, Some(page1.last().unwrap().attachment.key));
+
+        let (page2, next2) = store.page(&open, next1, "");
+        let p2_ids: Vec<u8> = page2.iter().map(|f| f.attachment.key.id[15]).collect();
+        assert_eq!(p2_ids, expected_all[PAGE_SIZE..]);
+        assert_eq!(next2, None, "inaccessible older files must not yield a next cursor");
+
+        // Filtered listing across 25 matching files: 24 then 1, with `next == None` despite older non-matching file.
+        let (f1, fnext1) = store.page(&open, None, "  REPORT  ");
+        assert_eq!(f1.len(), PAGE_SIZE);
+        assert_eq!(f1[0].attachment.key.id[15], 11);
+        assert_eq!(f1[1].attachment.key.id[15], 10);
+        assert_eq!(fnext1, Some(f1.last().unwrap().attachment.key));
+
+        let (f2, fnext2) = store.page(&open, fnext1, "  REPORT  ");
+        assert_eq!(f2.iter().map(|f| f.attachment.key.id[15]).collect::<Vec<_>>(), [20]);
+        assert_eq!(fnext2, None, "non-matching older files must not yield a next cursor");
+    }
+}

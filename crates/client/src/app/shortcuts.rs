@@ -596,4 +596,36 @@ mod tests {
         assert!(!harness::shows(&reader, "ranked at nine? or ten"), "and it leaves the reader's chat");
         server.abort();
     }
+
+    #[test]
+    fn outdent_removes_one_level_and_clamps_caret() {
+        for (before, after) in
+            [("a", "a"), (" a", "a"), ("  a", "a"), ("   a", "a"), ("    a", "a"), ("     a", " a"), ("\t  a", "  a")]
+        {
+            let mut edit = rune::TextEdit::new(before);
+            edit.set_caret(before.len());
+            outdent(&mut edit);
+            assert_eq!(edit.text, after, "outdent({before:?})");
+            assert_eq!(edit.focus, after.len(), "caret after outdent({before:?})");
+        }
+
+        let mut multi = rune::TextEdit::new("    top\n    mid\n    bot");
+        multi.set_caret("    top\n    mi".len());
+        outdent(&mut multi);
+        assert_eq!(multi.text, "    top\nmid\n    bot");
+        assert_eq!(multi.focus, "    top\nmi".len());
+
+        let mut emoji = rune::TextEdit::new("🐈\n    hello");
+        let line_start = "🐈\n".len();
+        emoji.set_caret(line_start + 2);
+        outdent(&mut emoji);
+        assert_eq!(emoji.text, "🐈\nhello");
+        assert_eq!(emoji.focus, line_start);
+
+        let mut selected = rune::TextEdit::new("    hello world");
+        selected.set_selection(6, 10);
+        outdent(&mut selected);
+        assert_eq!(selected.text, "heworld");
+        assert_eq!(selected.focus, 2);
+    }
 }
