@@ -97,11 +97,33 @@ pub(super) fn danger(label: &str) -> Button {
 /// A round avatar: the person's colour and initial.
 pub(crate) fn avatar(name: &str, size: f32) -> El {
     let initial: String = name.chars().next().map_or_default(|c| c.to_uppercase().collect());
-    el().size(size, size)
+    let (style, top) = initial_style(size);
+    col()
+        .size(size, size)
         .radius(size / 2.0)
         .fill(theme::avatar_color(name))
-        .center()
-        .child(text(initial).font(rune::TextStyle::new(size * 0.55, 600.0)).color(theme::on_accent()))
+        .items_center()
+        .child(text(initial).font(style).color(theme::on_accent()).mt(top))
+}
+
+/// How an avatar `size` points wide sets its initial, and how far down.
+///
+/// Rune centres a line's box, not its letters, and rounds the font's ascent
+/// and the space around it to whole pixels, which left some sizes a pixel
+/// high. So the ascent is a whole number of points here, with no space to
+/// round, and the capitals' height is centred. Every initial shares one
+/// baseline: É's accent and Q's tail don't move them.
+fn initial_style(size: f32) -> (rune::TextStyle, f32) {
+    let style = rune::TextStyle::new(size * 0.55, 600.0);
+    let (ascent, descent) = text::primary_extents(style).unwrap_or((0.97, 0.24));
+    let baseline = (style.size * ascent).round();
+    let em = baseline / ascent;
+    // Room for the descent as 1x and 2x round it, and less than 2 pixels over,
+    // which would move the baseline.
+    let below = ((em * descent * 2.0).round() / 2.0).ceil();
+    let style = rune::TextStyle::new(em, 600.0).lh(baseline + below);
+    let capitals = text::ink("H", style).map_or(em * 0.73, |ink| ink.bounds[3]);
+    (style, f32::midpoint(size, capitals) - baseline)
 }
 
 /// An avatar with the green ring a talking person gets. The ring hugs the
