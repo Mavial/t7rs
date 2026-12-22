@@ -444,36 +444,3 @@ pub fn storage_error(error: impl std::fmt::Display) -> String {
     tracing::warn!("file storage: {error}");
     "The server could not read or write the file".into()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn missing_channels_hide_permanent_files_and_clean_up_temporary_rooms() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut store = Store::open(Some(dir.path()), 1, HashSet::new()).unwrap();
-        for (id, temporary_channel) in [(1, false), (2, true)] {
-            let attachment = Attachment {
-                key: Cursor { posted_ms: 0, id: [id; 16] },
-                author: Identity([0; 32]),
-                nickname: "Sam".into(),
-                name: "notes.txt".into(),
-                size: 1,
-                caption: String::new(),
-            };
-            let record = Record { channel_key: "original".into(), temporary_channel, attachment };
-            let staged = tempfile::tempdir_in(store.root()).unwrap();
-            fs::write(staged.path().join(CONTENT), [42]).unwrap();
-            fs::write(staged.path().join(RECORD), toml::to_string(&record).unwrap()).unwrap();
-            store.publish(record, staged).unwrap();
-        }
-        drop(store);
-        let missing = Store::open(Some(dir.path()), 1, HashSet::new()).unwrap();
-        assert!(missing.get([1; 16]).is_none());
-        assert!(missing.content([1; 16]).exists());
-        assert!(!missing.directory([2; 16]).exists());
-        let restored = Store::open(Some(dir.path()), 1, HashSet::from(["original"])).unwrap();
-        assert_eq!(restored.get([1; 16]).unwrap().attachment.name, "notes.txt");
-    }
-}

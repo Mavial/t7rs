@@ -38,7 +38,7 @@ pub async fn handle(stream: TcpStream, addr: SocketAddr, acceptor: TlsAcceptor, 
     let hello = timeout_at(deadline, read_frame::<_, C2S>(&mut reader, &mut scratch)).await;
     // By protocol first: another protocol's Hello may not decode here.
     if let Ok(Ok(C2S::Hello { .. }) | Err(FrameError::Decode(_))) = &hello
-        && let Some(refusal) = hello_protocol(&scratch).and_then(|p| refusal(p, MIN_PROTOCOL_VERSION))
+        && let Some(refusal) = hello_protocol(&scratch).and_then(refusal)
     {
         return refuse(reader, addr, refusal).await;
     }
@@ -114,16 +114,15 @@ async fn starts_with_tls(stream: &TcpStream) -> std::io::Result<bool> {
     }
 }
 
-/// What to tell a client of protocol `client` that this server can't serve,
-/// if it accepts clients from protocol `min` on.
-fn refusal(client: u16, min: u16) -> Option<S2C> {
+/// What to tell a client of protocol `client` that this server can't serve.
+fn refusal(client: u16) -> Option<S2C> {
     let mismatch = format!("protocol mismatch (server {PROTOCOL_VERSION}, client {client})");
     if client > PROTOCOL_VERSION {
         Some(S2C::Rejected { reason: format!("{mismatch}; this server needs an update") })
-    } else if client >= min {
+    } else if client >= MIN_PROTOCOL_VERSION {
         None
     } else if client >= UPDATE_REQUIRED_SINCE {
-        Some(S2C::UpdateRequired { min_protocol: min })
+        Some(S2C::UpdateRequired { min_protocol: MIN_PROTOCOL_VERSION })
     } else {
         Some(S2C::Rejected { reason: format!("{mismatch}; please update your T7") })
     }
@@ -163,21 +162,4 @@ async fn write_loop(write: impl AsyncWrite + Unpin, mut rx: mpsc::Receiver<Frame
         }
     }
     let _ = w.shutdown().await;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn each_protocol_hears_why_it_is_refused() {
-        assert_eq!(refusal(PROTOCOL_VERSION, MIN_PROTOCOL_VERSION), None);
-        let Some(S2C::Rejected { reason }) = refusal(PROTOCOL_VERSION + 1, MIN_PROTOCOL_VERSION) else { panic!() };
-        assert!(reason.contains("this server needs an update"), "{reason}");
-        // Once the minimum rises past a client that knows the typed refusal.
-        let min = UPDATE_REQUIRED_SINCE + 1;
-        assert_eq!(refusal(UPDATE_REQUIRED_SINCE, min), Some(S2C::UpdateRequired { min_protocol: min }));
-        let Some(S2C::Rejected { reason }) = refusal(UPDATE_REQUIRED_SINCE - 1, min) else { panic!() };
-        assert!(reason.contains("please update your T7"), "{reason}");
-    }
 }

@@ -99,7 +99,10 @@ async fn round_trip_password_and_restart_after_channel_reorder() {
     write_frame(&mut stream, &Upload::Chunk(bytes[CHUNK_BYTES..].to_vec())).await.unwrap();
     write_frame(&mut stream, &Upload::Finish).await.unwrap();
     assert!(matches!(reply(&mut stream).await, Reply::Done));
-    let posted = list(&mut sender, "rEPlAy").await.pop().unwrap();
+    let posted = list(&mut sender, "").await.pop().unwrap();
+    for (query, found) in [("rEPlAy", true), ("SEND", true), (" studio ", true), ("lobby", false), ("replays", false)] {
+        assert_eq!(list(&mut sender, query).await.contains(&posted), found, "by name, sender or channel: {query}");
+    }
     assert_eq!(posted.attachment.caption, "A file in chat");
     assert_eq!(posted.attachment.author, key("sender").identity());
     let file = posted.attachment.key.id;
@@ -273,4 +276,56 @@ async fn uploaders_and_admins_edit_and_delete_files() {
     })
     .await
     .expect("the deleted file stayed on disk");
+}
+
+/// How many files the server keeps.
+fn stored(dir: &Path) -> usize {
+    std::fs::read_dir(dir.join("files")).unwrap().filter(|e| e.as_ref().unwrap().path().is_dir()).count()
+}
+
+#[tokio::test]
+async fn files_wait_for_a_channel_taken_off_the_list_but_not_for_a_temporary_one() {
+    let dir = data_dir("attachment-missing-channel");
+    let (addr, task) = start_in(LEGACY, Some(dir.to_path_buf())).await;
+    let (admin, _, channels) = claim(addr, &dir, HOME).await;
+    let hangout = id_of(&channels, "Hangout");
+    let (mut sender, welcome) = TestClient::connect(addr, "sender", None).await;
+    let sender_id = welcomed_id(&welcome);
+    let (_, ticket) = subscribe(&mut sender).await;
+    let post = async |channel, name| {
+        let mut stream = open(addr, "sender", sender_id, ticket, upload(channel, name, 1)).await;
+        assert!(matches!(reply(&mut stream).await, Reply::Ready { size: 1 }));
+        write_frame(&mut stream, &Upload::Chunk(vec![42])).await.unwrap();
+        write_frame(&mut stream, &Upload::Finish).await.unwrap();
+        assert!(matches!(reply(&mut stream).await, Reply::Done));
+    };
+    let room =
+        C2S::CreateChannel { parent: None, settings: settings("Room"), temporary: true, kind: ChannelKind::Voice };
+    sender.send(room).await;
+    let room = id_of(&sender.channels().await, "Room");
+    post(room, "room.txt").await;
+    // Whoever stays in the room keeps it until the server stops.
+    let (mut keeper, welcome) = TestClient::connect(addr, "keeper", None).await;
+    join(&mut keeper, welcomed_id(&welcome), room, None).await;
+    join(&mut sender, sender_id, hangout, None).await;
+    post(hangout, "notes.txt").await;
+    assert_eq!(stored(&dir), 2);
+    task.abort();
+    let _ = task.await;
+
+    let file = dir.join("channels.toml");
+    let whole = std::fs::read_to_string(&file).unwrap();
+    let (before, _) = whole.split_once("[[channels]]\nname = \"Hangout\"").expect("it is saved, as the last one");
+    for (channels, listed) in [(before, 0), (&whole, 1)] {
+        std::fs::write(&file, channels).unwrap();
+        let (addr, task) = start_in(LEGACY, Some(dir.to_path_buf())).await;
+        let (mut admin, _) = TestClient::connect(addr, "admin", None).await;
+        subscribe(&mut admin).await;
+        let names: Vec<String> = list(&mut admin, "").await.into_iter().map(|f| f.attachment.name).collect();
+        assert_eq!(names, vec!["notes.txt"; listed]);
+        assert_eq!(stored(&dir), 1, "the room's file went with the room, the channel's waits for it");
+        task.abort();
+        let _ = task.await;
+    }
+    drop((admin, sender, keeper));
 }

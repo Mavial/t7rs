@@ -177,89 +177,137 @@ impl Axis {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn picture(width: u32, height: u32, pixel: impl Fn(u32, u32) -> u32) -> Picture {
-        let pixels = (0..height).flat_map(|y| (0..width).map(move |x| (x, y))).map(|(x, y)| pixel(x, y)).collect();
-        Picture { width, height, pixels }
+    /// How much of source pixel `j` lands in drawn pixel `i`, for every `j`
+    /// that does, when `src` pixels are drawn over `dst`: the share it covers
+    /// when shrinking, and all of the one under its middle when enlarging.
+    fn covers(src: usize, dst: usize, i: usize) -> Vec<(usize, f64)> {
+        if src <= dst {
+            return vec![((2 * i + 1) * src / (2 * dst), 1.0)];
+        }
+        let shared = |j: usize| ((i + 1) * src).min((j + 1) * dst).saturating_sub((i * src).max(j * dst));
+        (0..src).map(|j| (j, shared(j) as f64 / src as f64)).filter(|c| c.1 > 0.0).collect()
     }
 
-    fn draw(p: &Picture, width: usize, height: usize) -> Vec<u32> {
-        let mut out = vec![0xDEAD_BEEF; width * height];
-        Scaler::default().draw(p, &mut out, width, Area::whole(width, height));
-        out
+    /// `picture` as large as fits in a window, centred with black around it,
+    /// worked out one pixel and one channel at a time: red, green and blue,
+    /// and how far off the fast way may be.
+    pub(crate) fn drawn_slowly(picture: &Picture, width: usize, height: usize) -> Vec<([f64; 3], f64)> {
+        let (pw, ph) = (picture.width as usize, picture.height as usize);
+        let rounded = |a: usize, b: usize| ((2 * a + b) / (2 * b)).max(1);
+        let fills_width = width * ph <= height * pw;
+        let (wide, high) =
+            if fills_width { (width, rounded(width * ph, pw)) } else { (rounded(height * pw, ph), height) };
+        let (left, top) = ((width - wide) / 2, (height - high) / 2);
+        let pixel = |x: usize, y: usize| {
+            if !(left..left + wide).contains(&x) || !(top..top + high).contains(&y) {
+                return ([0.0; 3], 0.0);
+            }
+            let (across, down) = (covers(pw, wide, x - left), covers(ph, high, y - top));
+            let mut rgb = [0.0; 3];
+            for &(row, share) in &down {
+                for &(column, part) in &across {
+                    let bgr = picture.pixels[row * pw + column].to_le_bytes();
+                    for (sum, channel) in rgb.iter_mut().zip([bgr[2], bgr[1], bgr[0]]) {
+                        *sum += share * part * f64::from(channel);
+                    }
+                }
+            }
+            // Shares are kept in 256ths, so each pixel mixed in may add its rounding.
+            let mixed = [across.len(), down.len()].into_iter().filter(|&n| n > 1).sum::<usize>();
+            // A middle right between two pixels may take either.
+            let between = |src: usize, dst: usize, i: usize| src <= dst && ((2 * i + 1) * src).is_multiple_of(2 * dst);
+            let either = between(pw, wide, x - left) || between(ph, high, y - top);
+            (
+                rgb,
+                if either {
+                    255.0
+                } else if mixed == 0 {
+                    0.0
+                } else {
+                    1.0 + mixed as f64
+                },
+            )
+        };
+        (0..height).flat_map(|y| (0..width).map(move |x| (x, y))).map(|(x, y)| pixel(x, y)).collect()
     }
 
+    pub(crate) fn some_picture(rng: &mut fastrand::Rng) -> Picture {
+        let (width, height) = (rng.u32(1..40), rng.u32(1..40));
+        let (kind, color) = (rng.u8(..4), rng.u32(..=0x00FF_FFFF));
+        let pixel = |i: u32| match kind {
+            0 => color,
+            // One-pixel lines: they must not vanish.
+            1 => {
+                if (i % width).is_multiple_of(3) {
+                    0x00FF_FFFF
+                } else {
+                    0
+                }
+            }
+            _ => rng.u32(..=0x00FF_FFFF),
+        };
+        Picture { width, height, pixels: (0..width * height).map(pixel).collect() }
+    }
+
+    /// Pictures of any size drawn into any part of a buffer, one after the
+    /// other with one scaler: what the slow way draws, and nothing outside.
     #[test]
-    fn a_picture_the_size_of_the_window_is_copied() {
-        let p = picture(4, 3, |x, y| x * 0x10 + y * 0x1000);
-        assert_eq!(draw(&p, 4, 3), p.pixels);
-    }
-
-    #[test]
-    fn a_wide_picture_is_centered_with_black_above_and_below() {
-        let out = draw(&picture(4, 2, |_, _| 0x00FF_8040), 2, 3);
-        assert_eq!(out, [0, 0, 0x00FF_8040, 0x00FF_8040, 0, 0]);
-        let out = draw(&picture(1, 2, |_, _| 0x0012_3456), 3, 2);
-        assert_eq!(out, [0, 0x0012_3456, 0, 0, 0x0012_3456, 0]);
-    }
-
-    #[test]
-    fn one_color_stays_that_color_at_any_size() {
-        let p = picture(1920, 1080, |_, _| 0x00C8_6432);
-        let sizes = [
-            (1280, 720, 0, 1280),
-            (853, 480, 0, 853),
-            (333, 187, 0, 332),
-            (2560, 1440, 0, 2560),
-            (3000, 1000, 611, 1778),
-        ];
-        for (w, h, left, inner) in sizes {
-            let row = [vec![0; left], vec![0x00C8_6432; inner], vec![0; w - left - inner]].concat();
-            assert!(draw(&p, w, h).chunks(w).all(|r| r == row), "{w}x{h}");
+    fn pictures_are_drawn_as_the_slow_way_does() {
+        const UNTOUCHED: u32 = 0xDEAD_BEEF;
+        let mut rng = fastrand::Rng::with_seed(1);
+        let mut scaler = Scaler::default();
+        let mut picture = some_picture(&mut rng);
+        let mut size = (10, 10);
+        for case in 0..1500 {
+            if rng.u8(..3) > 0 {
+                picture = some_picture(&mut rng);
+            }
+            if rng.u8(..3) > 0 {
+                size = (rng.usize(0..40), rng.usize(0..40));
+            }
+            let (width, height) = size;
+            let area = Area { x: rng.usize(..5), y: rng.usize(..5), width, height };
+            let stride = area.x + width + rng.usize(..5);
+            let mut out = vec![UNTOUCHED; stride * (area.y + height + 2)];
+            // A picture without its pixels, or without any, is a black one.
+            let broken = case % 50 == 0;
+            let shown = if broken { Picture { pixels: vec![1], ..picture } } else { picture.clone() };
+            scaler.draw(&shown, &mut out, stride, area);
+            let black = broken && shown.width * shown.height > 1;
+            let expected = if width * height == 0 { vec![] } else { drawn_slowly(&picture, width, height) };
+            for (i, &got) in out.iter().enumerate() {
+                let (x, y) = ((i % stride).wrapping_sub(area.x), (i / stride).wrapping_sub(area.y));
+                if x >= width || y >= height {
+                    assert_eq!(got, UNTOUCHED, "case {case}: drew outside {area:?}");
+                    continue;
+                }
+                if broken {
+                    assert!(!black || got == 0, "case {case}: {got:06x} for a picture without pixels");
+                    continue;
+                }
+                let (rgb, off) = expected[y * width + x];
+                let [blue, green, red, zero] = got.to_le_bytes();
+                let far = [red, green, blue]
+                    .into_iter()
+                    .zip(rgb)
+                    .any(|(got, want)| (f64::from(got) - want).abs() > off + 1e-6);
+                assert!(!far && zero == 0, "case {case}, {area:?}: {got:06x} at {x}, {y}, not {rgb:?}");
+            }
         }
     }
 
+    /// One colour stays that colour, to the last bit, at the sizes screens have.
     #[test]
-    fn drawing_into_an_area_leaves_the_rest_of_the_buffer_alone() {
-        const X: u32 = 0xDEAD_BEEF;
-        let mut out = vec![X; 5 * 4];
-        let area = Area { x: 1, y: 1, width: 3, height: 2 };
-        Scaler::default().draw(&picture(2, 2, |x, y| 1 + x + 2 * y), &mut out, 5, area);
-        #[rustfmt::skip]
-        assert_eq!(out, [
-            X, X, X, X, X,
-            X, 1, 2, 0, X,
-            X, 3, 4, 0, X,
-            X, X, X, X, X,
-        ]);
-        let mut out = vec![X; 4 * 3];
-        Scaler::default().draw(&picture(4, 1, |_, _| 7), &mut out, 4, Area { x: 2, y: 0, width: 2, height: 3 });
-        assert_eq!(out, [X, X, 0, 0, X, X, 7, 7, X, X, 0, 0], "black above and below, inside the area");
-    }
-
-    #[test]
-    fn a_window_with_no_area_draws_nothing() {
-        let p = picture(4, 3, |_, _| 0x00FF_FFFF);
-        assert_eq!(draw(&p, 0, 3), [0; 0]);
-        assert_eq!(draw(&p, 4, 0), [0; 0]);
-    }
-
-    #[test]
-    fn enlarging_repeats_pixels() {
-        let p = picture(2, 1, |x, _| x + 1);
-        assert_eq!(draw(&p, 4, 2), [1, 1, 2, 2, 1, 1, 2, 2]);
-        assert_eq!(draw(&p, 6, 2), [0, 1, 1, 2, 2, 0, 0, 1, 1, 2, 2, 0]);
-    }
-
-    #[test]
-    fn a_one_pixel_line_shrunk_stays_visible() {
-        // White one-pixel columns every 3 pixels, shrunk to a third: every
-        // output column covers one, so all come out a third of white.
-        let p = picture(300, 3, |x, _| if x % 3 == 1 { 0x00FF_FFFF } else { 0 });
-        let out = draw(&p, 100, 1);
-        let gray = |px: u32| px.to_le_bytes()[..3].iter().all(|c| (0x54..=0x56).contains(c));
-        assert!(out.iter().all(|&px| px == out[0] && gray(px)), "{:x?}", &out[..4]);
+    fn one_colour_stays_that_colour() {
+        let picture = Picture { width: 1920, height: 1080, pixels: vec![0x00C8_6432; 1920 * 1080] };
+        for (width, height) in [(1280, 720), (853, 480), (333, 187), (2560, 1440)] {
+            let mut out = vec![0; width * height];
+            Scaler::default().draw(&picture, &mut out, width, Area::whole(width, height));
+            let bars = out.iter().filter(|&&p| p != 0x00C8_6432).count();
+            assert!(bars <= height && out.iter().all(|p| [0, 0x00C8_6432].contains(p)), "{width}x{height}: {bars}");
+        }
     }
 }

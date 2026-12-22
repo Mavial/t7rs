@@ -829,39 +829,135 @@ mod tests {
     use super::*;
 
     #[test]
-    fn saving_sends_only_the_roles_whose_settings_changed() {
-        let view = Perms::of(&[Perm::View]);
-        let saved = [
-            Override::denying(RoleId::EVERYONE, view),
-            Override::allowing(RoleId::MODERATOR, view),
-            Override::allowing(RoleId::ADMIN, view),
-        ];
-        let mut form = ChannelForm {
-            editing: Some(4),
-            parent: None,
-            kind: ChannelKind::Voice,
-            tab: FormTab::Permissions,
-            name: rune::TextEdit::new("Staff"),
-            topic: rune::TextEdit::default(),
-            limited: false,
-            limit: 5,
-            had_password: false,
-            protected: false,
-            password: rune::TextEdit::default(),
-            temporary: false,
-            overrides: saved.to_vec(),
-            permissions_role: RoleId::EVERYONE,
-            limit_field: NumberFieldState::empty(),
-            role_menu: false,
+    fn saving_permissions_sends_only_the_roles_that_changed() {
+        use super::super::harness::{Rt, SMALL, click, click_segment, connected, runtime, sent, settle, shows};
+        const STAFF: ChannelId = 7;
+        let edit = || {
+            let mut app = connected();
+            app.open_edit_channel(STAFF);
+            let mut rt = runtime(app, (SMALL.0, 1100.0));
+            settle(&mut rt);
+            click_segment(&mut rt, "channel-form-tab", 1, 2);
+            settle(&mut rt);
+            sent(&rt);
+            rt
         };
-        assert_eq!(form.override_changes(4, &saved), []);
-        assert_eq!(form.changed_settings(&saved), 0);
-        let dj = Override::allowing(RoleId(7), Perms::of(&[Perm::Speak]));
-        form.overrides = vec![saved[0], saved[2], dj];
-        let set = |o: Override| C2S::SetOverride { channel: 4, role: o.role, allow: o.allow(), deny: o.deny() };
-        let cleared = Override::inheriting(RoleId::MODERATOR);
-        assert_eq!(form.override_changes(4, &saved), [set(cleared), set(dj)]);
-        assert_eq!(form.changed_settings(&saved), 2);
+        // Everyone may not see Staff, and moderators may.
+        let set = |rt: &mut Rt, role: RoleId, perm: Perm, segment: usize| {
+            rt.update(move |app: &mut App, _| form_mut(app).expect("the form").permissions_role = role);
+            settle(rt);
+            click_segment(rt, &format!("perm-{}", perm.key()), segment, 3);
+            settle(rt);
+        };
+        let (deny, inherit, allow) = (0, 1, 2);
+        let overrides = |rt: &Rt| -> Vec<C2S> {
+            sent(rt).into_iter().filter(|said| matches!(said, C2S::SetOverride { .. })).collect()
+        };
+
+        let mut rt = edit();
+        set(&mut rt, RoleId::MODERATOR, Perm::View, inherit);
+        assert!(shows(&rt, "1 change"));
+        set(&mut rt, RoleId::ADMIN, Perm::Speak, allow);
+        set(&mut rt, RoleId::ADMIN, Perm::Join, deny);
+        assert!(shows(&rt, "3 changes"));
+        click(&mut rt, "dialog-channel-submit");
+        let (speak, join) = (Perms::of(&[Perm::Speak]), Perms::of(&[Perm::Join]));
+        let mut said = overrides(&rt);
+        said.sort_by_key(|said| matches!(said, C2S::SetOverride { role: RoleId::ADMIN, .. }));
+        assert_eq!(
+            said,
+            [
+                C2S::SetOverride {
+                    channel: STAFF,
+                    role: RoleId::MODERATOR,
+                    allow: Perms::default(),
+                    deny: Perms::default()
+                },
+                C2S::SetOverride { channel: STAFF, role: RoleId::ADMIN, allow: speak, deny: join },
+            ],
+            "Everyone's setting is as it was, so it isn't sent"
+        );
+
+        let mut rt = edit();
+        set(&mut rt, RoleId::EVERYONE, Perm::View, allow);
+        set(&mut rt, RoleId::EVERYONE, Perm::View, deny);
+        assert!(!shows(&rt, "1 change"), "put back");
+        click(&mut rt, "dialog-channel-submit");
+        assert_eq!(overrides(&rt), []);
+    }
+
+    #[test]
+    fn a_dash_says_what_it_gives_with_the_changes_so_far() {
+        use super::super::harness::{Rt, SMALL, click_segment, connected, runtime, settle};
+        // Everyone may not see Staff, and moderators may.
+        let mut app = connected();
+        app.open_edit_channel(7);
+        let mut rt = runtime(app, (SMALL.0, 1100.0));
+        settle(&mut rt);
+        click_segment(&mut rt, "channel-form-tab", 1, 2);
+        let mut view_of = |role: RoleId, segment: usize| {
+            rt.update(move |app: &mut App, _| form_mut(app).expect("the form").permissions_role = role);
+            settle(&mut rt);
+            click_segment(&mut rt, "perm-view", segment, 3);
+            settle(&mut rt);
+            let gives = |rt: &Rt| {
+                rt.elements().into_iter().find(|e| !e.exiting && e.key.as_deref() == Some("perm-view-gives"))?.text
+            };
+            gives(&rt)
+        };
+        let (deny, inherit, allow) = (0, 1, 2);
+        assert_eq!(view_of(RoleId::MODERATOR, inherit).as_deref(), Some("denied"), "as everyone is");
+        assert_eq!(view_of(RoleId::EVERYONE, allow), None, "it says so itself");
+        assert_eq!(view_of(RoleId::MODERATOR, inherit).as_deref(), Some("allowed"));
+        assert_eq!(view_of(RoleId::EVERYONE, inherit).as_deref(), Some("allowed"), "as in the whole server");
+        assert_eq!(view_of(RoleId::EVERYONE, deny), None);
+    }
+
+    /// A moderator may rename a channel, others may set its permissions, and
+    /// some may do both. A new name can be typed only by those who may rename.
+    #[test]
+    fn people_change_only_what_they_may_about_a_channel() {
+        use t7_proto::S2C;
+        use t7_proto::perms::{ChannelPerms, Permissions};
+
+        use super::super::harness::{
+            LARGE, Rt, click, click_segment, connected, runtime, sent, settle, shows, type_text,
+        };
+        const RANKED: ChannelId = 3;
+        const NOTE: &str = "As its moderator you can change the name and topic.";
+        for (perm, rename) in [
+            (Perm::Kick, true),
+            (Perm::ManagePermissions, false),
+            (Perm::ManagePermissions, true),
+            (Perm::ManageChannels, true),
+        ] {
+            let mut app = connected();
+            let view = app.view.as_mut().expect("connected");
+            let may = ChannelPerms { perms: Perms::of(&[Perm::View, Perm::Join, perm]), rename };
+            let channels = view.channels.keys().map(|&c| (c, may)).collect();
+            view.apply(&S2C::Permissions(Permissions { server: Perms::of(&[Perm::View]), channels }));
+            app.open_edit_channel(RANKED);
+            let mut rt = runtime(app, LARGE);
+            settle(&mut rt);
+            let has = |rt: &Rt, key: &str| rt.elements().iter().any(|e| e.key.as_deref() == Some(key));
+            let case = format!("{perm:?}, may rename: {rename}");
+            assert_eq!(has(&rt, "channel-form-tab"), perm == Perm::ManagePermissions, "{case}");
+            assert_eq!(has(&rt, "channel-name"), rename, "{case}: opens where there is something to change");
+            assert_eq!(shows(&rt, NOTE), rename && perm != Perm::ManageChannels, "{case}");
+            sent(&rt);
+            if !rename {
+                click_segment(&mut rt, "channel-form-tab", 0, 2);
+                settle(&mut rt);
+                click(&mut rt, "channel-name");
+            }
+            type_text(&mut rt, "!");
+            click(&mut rt, "dialog-channel-submit");
+            let said = sent(&rt);
+            let renamed =
+                |said: &C2S| matches!(said, C2S::EditChannel { id: RANKED, settings } if settings.name.contains('!'));
+            assert_eq!(said.iter().filter(|said| renamed(said)).count(), usize::from(rename), "{case}: {said:?}");
+            assert_eq!(said.len(), usize::from(rename), "{case}: {said:?}");
+        }
     }
 
     #[test]
@@ -894,37 +990,20 @@ mod tests {
 
     #[test]
     fn deleting_says_what_goes_with_it_and_where_people_go() {
-        let names = |n: &[&str]| n.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-        assert_eq!(delete_note(&[], 0, "Lobby"), "Nobody is in it.");
-        assert_eq!(delete_note(&names(&["Duo queue"]), 0, "Lobby"), "Duo queue is deleted with it.");
-        assert_eq!(
-            delete_note(&names(&["Duo queue"]), 2, "Lobby"),
-            "Duo queue is deleted with it. The 2 people inside move to Lobby."
-        );
-        assert_eq!(
-            delete_note(&names(&["A", "B", "C", "D"]), 1, "Lobby"),
-            "A, B and 2 more are deleted with it. The person inside moves to Lobby."
-        );
-    }
-
-    #[test]
-    fn a_channel_dialog_opens_with_the_caret_in_its_first_field() {
-        use super::super::harness::{LARGE, connected, runtime, settle, type_text};
-        let mut rt = runtime(connected(), LARGE);
-        settle(&mut rt);
-        rt.state.open_create_channel(Some(2));
-        settle(&mut rt);
-        type_text(&mut rt, "Squad");
-        let Some(ChannelDialog::Form(form)) = &rt.state.channel_dialog else { panic!("the form is open") };
-        assert_eq!(form.name.text, "Squad", "typing right away names the channel");
-        rt.state.channel_dialog = None;
-        settle(&mut rt);
-        rt.state.open_claim_ownership();
-        settle(&mut rt);
-        type_text(&mut rt, "t0ken");
-        let Some(ChannelDialog::ClaimOwnership { token, .. }) = &rt.state.channel_dialog else {
-            panic!("the claim is open")
-        };
-        assert_eq!(token.text, "t0ken", "the hidden token field takes the paste right away");
+        use super::super::harness::{LARGE, connected, runtime, settle, shows};
+        for (channel, note) in [
+            (6, "Nobody is in it."),
+            (4, "Nobody is in it."),
+            (5, "The person inside moves to Lobby."),
+            (3, "Duo queue is deleted with it. The 2 people inside move to Lobby."),
+            (2, "Ranked and Duo queue are deleted with it. The 5 people inside move to Lobby."),
+            (7, "Office and Meeting room are deleted with it. The person inside moves to Lobby."),
+        ] {
+            let mut app = connected();
+            app.open_delete_channel(channel);
+            let mut rt = runtime(app, LARGE);
+            settle(&mut rt);
+            assert!(shows(&rt, note), "deleting channel {channel}: {:?}", super::super::harness::visible_strings(&rt));
+        }
     }
 }

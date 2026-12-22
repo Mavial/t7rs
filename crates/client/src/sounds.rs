@@ -352,92 +352,124 @@ impl Effects {
 mod tests {
     use super::*;
 
-    fn render(fx: &mut Effects, chunk: usize, chunks: usize) -> Vec<f32> {
-        let mut all = Vec::new();
-        for _ in 0..chunks {
-            let mut buf = vec![0.0; chunk];
-            fx.mix(&mut buf);
-            all.extend(buf);
-        }
-        all
-    }
-
+    /// Each chime at any volume, alone and over another: heard, never too
+    /// loud, over within a second, and the same however the speakers ask for it.
     #[test]
-    fn every_chime_is_audible_short_and_finishes() {
-        for sound in Sound::ALL {
-            let mut fx = Effects::default();
-            fx.play_chime(sound, 1.0);
-            // Odd chunk size, like a real output callback.
-            let out = render(&mut fx, 441, 100);
-            let peak = out.iter().fold(0f32, |m, v| m.max(v.abs()));
-            assert!(peak > 0.05 && peak <= 1.0, "{sound:?} peak {peak}");
-            assert!(!fx.active(), "{sound:?} still playing after 0.9 s");
-        }
-    }
-
-    #[test]
-    fn volume_scales_and_samples_play_once() {
-        let (mut quiet, mut loud) = (Effects::default(), Effects::default());
-        quiet.play_chime(Sound::Poke, 0.5);
-        loud.play_chime(Sound::Poke, 1.0);
-        let (q, l) = (render(&mut quiet, 480, 10), render(&mut loud, 480, 10));
-        assert!(q.iter().zip(&l).all(|(q, l)| (q * 2.0 - l).abs() < 1e-6));
-
-        let mut fx = Effects::default();
-        fx.play_samples(Arc::from(vec![0.5f32; 100]), 1.0);
-        let out = render(&mut fx, 480, 1);
-        assert!(out[..100].iter().all(|&v| v == 0.5) && out[100..].iter().all(|&v| v == 0.0));
-        assert!(!fx.active());
-    }
-
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("t7-sounds-test-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn reads_ini_packs() {
-        let dir = temp_dir("ini");
-        std::fs::write(
-            dir.join("settings.ini"),
-            "[info]\nCONNECTION_CONNECTED = play(\"ignored.wav\")\n[soundfiles]\n# connection\n\
-             CONNECTION_CONNECTED       = play(\"connected.wav\")\n\
-             CONNECTION_DISCONNECTED    =\n\
-             CLIENT_CONNECTION_CONNECTED_CURRENT_CHANNEL = play(\"${clientType}_joined.wav\")\n",
-        )
-        .unwrap();
-        let pack = Pack::open(Some(&dir));
-        assert!(matches!(pack.resolve(Sound::Connected), Resolved::File(p) if p == dir.join("connected.wav")));
-        assert!(matches!(pack.resolve(Sound::UserConnected), Resolved::File(p) if p == dir.join("neutral_joined.wav")));
-        assert!(matches!(pack.resolve(Sound::Disconnected), Resolved::Silent), "empty entry is silence");
-        assert!(matches!(pack.resolve(Sound::Poke), Resolved::Silent), "missing entry is silence");
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn custom_folders_fall_back_to_chimes_and_load_wavs() {
-        let dir = temp_dir("custom");
-        let spec = hound::WavSpec {
-            channels: 2,
-            sample_rate: 24_000,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
+    fn chimes_sound_the_same_however_the_speakers_ask() {
+        let mut rng = fastrand::Rng::with_seed(1);
+        let play = |sounds: &[(Sound, f32)], mut chunk: Box<dyn FnMut() -> usize>| {
+            let mut effects = Effects::default();
+            for &(sound, volume) in sounds {
+                effects.play_chime(sound, volume);
+            }
+            let mut heard = Vec::new();
+            while effects.active() {
+                let mut buffer = vec![0.0; chunk()];
+                effects.mix(&mut buffer);
+                heard.extend(buffer);
+                assert!(heard.len() < 2 * SAMPLE_RATE as usize, "{sounds:?} never ends");
+            }
+            heard.resize(SAMPLE_RATE as usize, 0.0);
+            heard
         };
-        let mut w = hound::WavWriter::create(dir.join("poke.wav"), spec).unwrap();
-        for _ in 0..2400 {
-            w.write_sample(i16::MAX / 2).unwrap();
-            w.write_sample(i16::MAX / 2).unwrap();
-        }
-        w.finalize().unwrap();
+        let whole = || Box::new(|| SAMPLE_RATE as usize);
+        for sound in Sound::ALL {
+            let full = play(&[(sound, 1.0)], whole());
+            let peak = full.iter().fold(0f32, |peak, v| peak.max(v.abs()));
+            assert!(peak > 0.05 && peak <= 1.0, "{sound:?} peaks at {peak}");
+            assert!(full[full.len() - 100..].iter().all(|&v| v == 0.0), "{sound:?} takes over a second");
 
-        let pack = Pack::open(Some(&dir));
-        assert!(matches!(pack.resolve(Sound::Message), Resolved::Chime));
-        let Resolved::File(path) = pack.resolve(Sound::Poke) else { panic!("poke.wav not used") };
-        let samples = load_wav(&path).unwrap();
-        // 0.1 s of stereo at 24 kHz becomes 0.1 s of mono at 48 kHz, level kept.
-        assert!((samples.len() as i32 - 4800).abs() <= 2, "{} samples", samples.len());
-        assert!((samples[100] - 0.5).abs() < 0.01);
-        std::fs::remove_dir_all(dir).unwrap();
+            let (volume, other) = (rng.f32(), rng.choice(Sound::ALL).unwrap());
+            let alone = play(&[(other, 1.0)], whole());
+            let mut cuts = rng.fork();
+            let together = play(&[(sound, volume), (other, 1.0)], Box::new(move || cuts.usize(1..2000)));
+            for (at, heard) in together.iter().enumerate() {
+                let expected = full[at] * volume + alone[at];
+                assert!((heard - expected).abs() < 1e-5, "{sound:?} over {other:?} at {at}: {heard}, not {expected}");
+            }
+        }
+    }
+
+    /// Writes half a second at `level` in one of the formats WAV files come in.
+    fn write_wav(path: &Path, level: f32, format: usize) {
+        let (channels, sample_rate, bits_per_sample) =
+            [(1, 48_000, 16), (2, 44_100, 16), (2, 24_000, 24), (1, 8_000, 8), (2, 96_000, 32)][format % 5];
+        let sample_format = if bits_per_sample == 32 { hound::SampleFormat::Float } else { hound::SampleFormat::Int };
+        let spec = hound::WavSpec { channels, sample_rate, bits_per_sample, sample_format };
+        let mut wav = hound::WavWriter::create(path, spec).unwrap();
+        for _ in 0..sample_rate / 2 * u32::from(channels) {
+            if bits_per_sample == 32 {
+                wav.write_sample(level).unwrap();
+            } else {
+                wav.write_sample((level * (1u32 << (bits_per_sample - 1)) as f32) as i32).unwrap();
+            }
+        }
+        wav.finalize().unwrap();
+    }
+
+    /// What the pack in `dir` plays: a file's level, `None` for a chime, 0 for silence.
+    fn plays(dir: &Path, sound: Sound) -> Option<f32> {
+        match Pack::open(Some(dir)).resolve(sound) {
+            Resolved::Chime => None,
+            Resolved::Silent => Some(0.0),
+            Resolved::File(path) => {
+                let samples = load_wav(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                let length = samples.len() as f32 / SAMPLE_RATE as f32;
+                assert!((length - 0.5).abs() < 0.001, "{sound:?} lasts {length} s");
+                Some(samples[samples.len() / 2])
+            }
+        }
+    }
+
+    /// A pack as TeamSpeak installs it, with its own names for the events.
+    const INSTALLED: &str = r#"[info]
+CONNECTION_CONNECTED = play("wrong_section.wav")
+[soundfiles]
+# connection
+CONNECTION_CONNECTED = play("0.wav")
+CONNECTION_DISCONNECTED = play("1.wav")
+CONNECTION_LOST_CONNECTION = play("2.wav")
+CLIENT_CONNECTION_CONNECTED_CURRENT_CHANNEL = play("${clientType}_3.wav")
+CLIENT_CONNECTION_DISCONNECTED_CURRENT_CHANNEL = play("4.wav")
+CLIENT_CONNECTION_LOST_CONNECTION_CURRENT_CHANNEL = play("5.wav")
+; people moving
+CLIENT_SWITCHED_TO_CURRENT_CHANNEL_STAYS = play("6.wav")
+CLIENT_SWITCHED_FROM_CURRENT_CHANNEL_STAYS = play("7.wav")
+YOU_SWITCHED_CHANNEL = play("8.wav")
+OTHER_RECEIVED_POKE = play("9.wav")
+CHAT_RECEIVED_MESSAGE_CLIENT = play("10.wav")
+SOUND_CAPTURE_MUTED =
+"#;
+
+    #[test]
+    fn a_sound_pack_plays_its_file_for_each_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let level = |n: usize| (n + 1) as f32 / 16.0;
+        let near = |heard: Option<f32>, expected: f32| heard.is_some_and(|heard| (heard - expected).abs() < 0.01);
+
+        let installed = dir.path().join("installed");
+        std::fs::create_dir(&installed).unwrap();
+        std::fs::write(installed.join("settings.ini"), INSTALLED).unwrap();
+        for n in 0..11 {
+            let name = if n == 3 { "neutral_3.wav".to_owned() } else { format!("{n}.wav") };
+            write_wav(&installed.join(name), level(n), n);
+        }
+        for (n, sound) in Sound::ALL.into_iter().enumerate() {
+            // Muting has an empty line and unmuting has none: the pack keeps both silent.
+            let expected = if n < 11 { level(n) } else { 0.0 };
+            let heard = plays(&installed, sound);
+            assert!(near(heard, expected), "{sound:?} plays {heard:?}, not {expected}");
+        }
+
+        let custom = dir.path().join("custom");
+        std::fs::create_dir(&custom).unwrap();
+        for (n, sound) in Sound::ALL.into_iter().enumerate() {
+            assert_eq!(plays(&custom, sound), None, "{sound:?} without a file is the chime");
+            write_wav(&custom.join(sound.file_name()), level(n), n);
+        }
+        for (n, sound) in Sound::ALL.into_iter().enumerate() {
+            let heard = plays(&custom, sound);
+            assert!(near(heard, level(n)), "{sound:?} plays {heard:?}, not {}", level(n));
+        }
     }
 }

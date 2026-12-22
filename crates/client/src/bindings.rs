@@ -374,77 +374,147 @@ impl Bindings {
 mod tests {
     use super::*;
 
-    #[test]
-    fn bindings_conflict_only_where_they_can_fire_together() {
-        let mut bindings = Bindings::default();
-        let mut hold = None;
-        let f6 = Some(Binding::Chord(new_chord(Mods::NONE, Key::F6)));
-        bindings.set(Action::SendChat, &mut hold, f6).unwrap();
-        bindings.set(Action::SendCode, &mut hold, f6).unwrap();
-        bindings.set(Action::ToggleFullscreen, &mut hold, f6).unwrap();
-        assert!(bindings.set(Action::ChatPaste, &mut hold, f6).is_err());
-        assert!(bindings.set(Action::ToggleMic, &mut hold, f6).is_err());
-        assert!(bindings.set(Action::HoldToTalk, &mut hold, Some(Binding::Hold(PttKey { vk: 0x75 }))).is_err());
-        assert_eq!(bindings.chord(Action::ChatPaste).unwrap().key, Key::V);
-        assert!(hold.is_none());
-
-        bindings.set(Action::Connect, &mut hold, f6).unwrap();
-        bindings.set(Action::FirstConnect, &mut hold, f6).unwrap();
-        assert!(bindings.set(Action::DismissDialog, &mut hold, f6).is_err());
-        bindings.reset(Action::SendChat, &mut hold).unwrap();
-        assert_eq!(bindings.chord(Action::SendChat).unwrap().key, Key::Enter);
+    /// Every place the keyboard can be, with the actions that listen there.
+    fn places() -> Vec<Vec<Action>> {
+        let of = |scopes: &[Scope]| Action::ALL.iter().copied().filter(|a| scopes.contains(&a.scope())).collect();
+        let mut places = vec![
+            of(&[Main, Hold, Composer, Chat]),
+            of(&[Main, Hold, Composer, Code]),
+            // A post being edited: the dismiss key cancels the edit.
+            of(&[Main, Hold, Composer, Chat, Dialog]),
+            of(&[Main, Hold, Composer, Code, Dialog]),
+            of(&[Main, Hold, FirstRun]),
+            of(&[Hold, Viewer]),
+            of(&[Capture]),
+        ];
+        let forms = Action::ALL.iter().map(|action| action.scope()).filter(|scope| matches!(scope, Form(_)));
+        places.extend(forms.map(|form| of(&[Main, Hold, Dialog, form])));
+        places
     }
 
-    #[test]
-    fn background_shortcuts_refuse_typing_keys_and_report_shared_chords() {
-        assert!(new_chord(Mods::COMMAND_SHIFT, Key::M).hotkey().is_ok());
-        assert!(new_chord(Mods::NONE, Key::A).hotkey().is_err());
-        assert!(new_chord(Mods::SHIFT, Key::A).hotkey().is_err());
-        assert!(new_chord(Mods::COMMAND, Key::Exclamationmark).hotkey().is_err());
-        assert!(new_chord(Mods::COMMAND, Key::Slash).hotkey().is_err());
-        let f6 = new_chord(Mods::NONE, Key::F6).hotkey().unwrap();
-        assert_eq!((f6.vk, f6.ctrl, f6.alt, f6.shift), (0x75, false, false, false));
-
-        let mut bindings = Bindings::default();
-        let mut hold = None;
-        assert_eq!(bindings.global_shortcut_conflict(Action::ToggleMic, hold), None);
-        let f11 = Some(Binding::Chord(new_chord(Mods::NONE, Key::F11)));
-        bindings.set(Action::ToggleMic, &mut hold, f11).unwrap();
-        assert_eq!(bindings.global_shortcut_conflict(Action::ToggleMic, hold), Some(Action::ToggleFullscreen));
-    }
-
-    #[test]
-    fn modified_shortcuts_cannot_open_push_to_talk() {
-        let modifiers = Mods { alt: true, shift: true, command: true, control: cfg!(target_os = "macos") };
-        let shortcut = Some(Binding::Chord(new_chord(modifiers, Key::F6)));
-        let mut bindings = Bindings::default();
-        for vk in [0x75, 0x11, 0x10, 0x12] {
-            // F6, Ctrl, Shift, Alt
-            let mut hold = Some(PttKey { vk });
-            assert!(bindings.set(Action::ToggleAway, &mut hold, shortcut).is_err(), "held key {vk:#04x}");
+    /// Whether one press sets off both: for the key held to talk, whether
+    /// pressing the other's chord opens the microphone.
+    fn fire_together(a: Binding, b: Binding) -> bool {
+        match (a, b) {
+            (Binding::Chord(a), Binding::Chord(b)) => a == b,
+            (Binding::Hold(key), Binding::Chord(chord)) | (Binding::Chord(chord), Binding::Hold(key)) => {
+                let Chord { mods, key: pressed } = chord;
+                let mut held = ptt::Held::Up;
+                held.update(key.vk, Input::ModifiersChanged(mods));
+                held.update(key.vk, Input::Key { key: pressed, physical: pressed, pressed: true, repeat: false, mods });
+                held.is_down()
+            }
+            (Binding::Hold(a), Binding::Hold(b)) => a == b,
         }
-
-        let mut hold = None;
-        bindings.set(Action::ToggleAway, &mut hold, shortcut).unwrap();
-        for vk in [0x75, 0x12] {
-            assert!(bindings.set(Action::HoldToTalk, &mut hold, Some(Binding::Hold(PttKey { vk }))).is_err());
-            assert!(hold.is_none());
-        }
-        bindings.set(Action::HoldToTalk, &mut hold, Some(Binding::Hold(PttKey { vk: 0x76 }))).unwrap();
     }
 
+    /// The keys text fields need for themselves.
+    fn edits_text(binding: Binding) -> bool {
+        let command = |key| Binding::Chord(new_chord(Mods::COMMAND, key));
+        [Key::X, Key::C, Key::V].map(command).contains(&binding)
+            || cfg!(windows)
+                && [
+                    new_chord(Mods::SHIFT, Key::Delete),
+                    new_chord(Mods::SHIFT, Key::Insert),
+                    new_chord(Mods::COMMAND, Key::Insert),
+                ]
+                .map(Binding::Chord)
+                .contains(&binding)
+    }
+
+    /// Hundreds of changes in a row, as someone trying keys out would make
+    /// them. A change that would make one press mean two things in the same
+    /// place is refused and changes nothing; every other one goes through.
     #[test]
-    fn clipboard_chords_remain_available_to_standard_text_editing() {
-        let mut bindings = Bindings::default();
-        let mut hold = None;
-        let copy = Some(Binding::Chord(new_chord(Mods::COMMAND, Key::C)));
-        assert!(bindings.set(Action::SendChat, &mut hold, copy).is_err());
-        bindings.set(Action::ToggleFullscreen, &mut hold, copy).unwrap();
-        #[cfg(windows)]
-        assert!(
-            bindings
-                .set(Action::SendChat, &mut hold, Some(Binding::Chord(new_chord(Mods::SHIFT, Key::Insert))))
-                .is_err()
-        );
+    fn one_press_never_means_two_things() {
+        const KEYS: [Key; 8] = [Key::Enter, Key::Escape, Key::V, Key::C, Key::M, Key::F6, Key::F11, Key::Insert];
+        // Middle mouse, Shift, Ctrl, Alt, and some of the keys above.
+        const HOLD: [u16; 8] = [0x04, 0x10, 0x11, 0x12, 0x0D, 0x4D, 0x75, 0x7A];
+        let places = places();
+        for seed in 0..60 {
+            let mut rng = fastrand::Rng::with_seed(seed);
+            let (mut bindings, mut hold) = (Bindings::default(), None);
+            for step in 0..150 {
+                let case = format!("seed {seed}, step {step}");
+                let action = *rng.choice(Action::ALL).unwrap();
+                let before = (bindings.clone(), hold);
+                let mods = Mods { command: rng.bool(), alt: rng.u8(0..4) == 0, shift: rng.u8(0..4) == 0, ..Mods::NONE };
+                let reset = rng.u8(0..8) == 0;
+                let wanted = match rng.u8(0..8) {
+                    _ if reset => action.default_chord().map(Binding::Chord),
+                    0 => None,
+                    _ if action == Action::HoldToTalk => Some(Binding::Hold(PttKey { vk: rng.choice(HOLD).unwrap() })),
+                    _ => Some(Binding::Chord(new_chord(mods, rng.choice(KEYS).unwrap()))),
+                };
+                let result =
+                    if reset { bindings.reset(action, &mut hold) } else { bindings.set(action, &mut hold, wanted) };
+
+                let clash = wanted.and_then(|wanted| {
+                    let beside = places.iter().filter(|place| place.contains(&action)).flatten();
+                    beside.copied().filter(|&other| other != action).find(|&other| {
+                        before.0.get(other, before.1).is_some_and(|existing| fire_together(wanted, existing))
+                    })
+                });
+                let kept = before.0.get(action, before.1) == wanted;
+                let taken = wanted.is_some_and(edits_text)
+                    && action.scope() != Viewer
+                    && !(action == Action::ChatPaste && wanted == action.default_chord().map(Binding::Chord));
+                match result {
+                    Ok(()) => {
+                        assert_eq!(bindings.get(action, hold), wanted, "{case}");
+                        assert!(kept || clash.is_none() && !taken, "{case}: {action:?} got {wanted:?}, {clash:?}");
+                    }
+                    Err(why) => {
+                        assert_eq!((&bindings, hold), (&before.0, before.1), "{case}: refused, yet changed");
+                        assert!(taken || clash.is_some(), "{case}: {action:?} can have {wanted:?}, but: {why}");
+                    }
+                }
+                let default = action.default_chord().map(Binding::Chord);
+                assert_eq!(bindings.is_default(action, hold), bindings.get(action, hold) == default, "{case}");
+                let mic = bindings.get(Action::ToggleMic, hold);
+                let shared = Action::ALL.iter().any(|&other| {
+                    other != Action::ToggleMic
+                        && mic.zip(bindings.get(other, hold)).is_some_and(|(mic, other)| fire_together(mic, other))
+                });
+                let conflict = bindings.global_shortcut_conflict(Action::ToggleMic, hold);
+                assert_eq!(conflict.is_some(), shared, "{case}: in the background, {conflict:?}");
+            }
+        }
+    }
+
+    /// Every character of the keyboard and every function key, with every
+    /// set of modifiers. Windows' codes for letters, digits and the space
+    /// are their ASCII codes, and those for , - . = hold on every layout.
+    #[test]
+    fn background_shortcuts_leave_typing_alone() {
+        let held = |bits: u8| Mods {
+            command: bits & 1 != 0,
+            control: cfg!(target_os = "macos") && bits & 2 != 0,
+            alt: bits & 4 != 0,
+            shift: bits & 8 != 0,
+        };
+        for mods in (0..16).map(held) {
+            let modifiers = (mods.command || mods.control, mods.alt, mods.shift);
+            for typed in ' '..='~' {
+                let Some(key) = Key::from_name(typed.encode_utf8(&mut [0; 4])) else { continue };
+                let code = match typed.to_ascii_uppercase() {
+                    c @ (' ' | '0'..='9' | 'A'..='Z') => Some(c as u16),
+                    '=' => Some(0xBB),
+                    ',' => Some(0xBC),
+                    '-' => Some(0xBD),
+                    '.' => Some(0xBE),
+                    _ => None,
+                };
+                let hotkey = new_chord(mods, key).hotkey().ok();
+                let expected = code.filter(|_| modifiers.0 || modifiers.1);
+                assert_eq!(hotkey.map(|h| h.vk), expected, "{typed:?} with {mods:?}");
+                assert!(hotkey.is_none_or(|h| (h.ctrl, h.alt, h.shift) == modifiers), "{typed:?} with {mods:?}");
+            }
+            for n in 1..=12 {
+                let key = Key::from_name(&format!("F{n}")).unwrap();
+                let hotkey = new_chord(mods, key).hotkey().unwrap();
+                assert_eq!((hotkey.vk, (hotkey.ctrl, hotkey.alt, hotkey.shift)), (0x6F + n, modifiers), "F{n}");
+            }
+        }
     }
 }

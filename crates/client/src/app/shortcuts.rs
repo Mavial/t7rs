@@ -410,7 +410,6 @@ mod tests {
     /// with a formatted caption, and the other person sees it in the chat,
     /// opens it full size and finds it among the channel's files.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "drives two clients and a local server through the chat"]
     async fn clipboard_to_chat_and_files() {
         let root = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -538,7 +537,6 @@ mod tests {
     /// one writes it, edits it where it is and deletes it, and the other
     /// sees each step arrive.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "drives two clients and a local server through the chat"]
     async fn a_message_written_edited_and_deleted_reaches_the_other_person() {
         let root = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

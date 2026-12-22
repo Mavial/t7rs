@@ -1,2 +1,0 @@
-scene	string	reason
-15-claim-ownership	Paste the token from the server log	Still drawn as the claim token field's placeholder; Rune leaves a secure field's placeholder out of the text the parity test reads (without .secure() it is found)

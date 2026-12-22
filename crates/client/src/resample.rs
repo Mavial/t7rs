@@ -69,49 +69,48 @@ impl Resampler {
 mod tests {
     use super::*;
 
-    fn tone(hz: f32, rate: u32, n: usize) -> Vec<f32> {
-        (0..n).map(|i| (std::f32::consts::TAU * hz * i as f32 / rate as f32).sin()).collect()
-    }
-
-    /// Zero crossings per second ≈ 2 × frequency.
-    fn crossings(x: &[f32], rate: u32) -> f32 {
-        let c = x.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count();
-        c as f32 / (x.len() as f32 / rate as f32) / 2.0
-    }
-
+    /// Between any two rates, and however the sound is cut up, each sample out
+    /// is what a straight line between its two neighbours says at its time.
+    /// The first comes one sample late: a line needs its other end.
     #[test]
-    fn push_converts_length_and_keeps_pitch() {
-        for (from, to) in [(44_100, 48_000), (48_000, 44_100), (48_000, 48_000), (16_000, 48_000)] {
-            let input = tone(440.0, from, from as usize); // 1 s
-            let mut rs = Resampler::new(from, to);
-            let mut out = Vec::new();
-            for chunk in input.chunks(441) {
-                rs.push(chunk, &mut out);
-            }
-            let expected = to as f32;
-            assert!((out.len() as f32 - expected).abs() <= 2.0, "{from}->{to}: {} samples", out.len());
-            let hz = crossings(&out, to);
-            assert!((hz - 440.0).abs() < 2.0, "{from}->{to}: {hz} Hz");
-        }
-    }
+    fn the_sound_is_the_same_however_it_is_cut_up() {
+        const RATES: [u32; 6] = [16_000, 24_000, 44_100, 48_000, 96_000, 192_000];
+        for seed in 0..40 {
+            let mut rng = fastrand::Rng::with_seed(seed);
+            let (from, to) = (rng.choice(RATES).unwrap(), rng.choice(RATES).unwrap());
+            let sound: Vec<f32> = (0..4000).map(|_| rng.f32() - 0.5).collect();
+            let (mut pushed, mut pulled) = (Vec::new(), Vec::new());
 
-    #[test]
-    fn pull_produces_exact_counts_and_constant_stays_constant() {
-        for (from, to) in [(48_000, 44_100), (48_000, 96_000), (48_000, 48_000)] {
-            let mut rs = Resampler::new(from, to);
-            let mut out = Vec::new();
-            let mut total_in = 0;
-            for frames in [1, 7, 441, 480, 512, 1024] {
-                let need = rs.input_needed(frames);
-                total_in += need;
-                let before = out.len();
-                rs.pull(&vec![0.5; need], frames, &mut out);
-                assert_eq!(out.len() - before, frames);
+            let mut resampler = Resampler::new(from, to);
+            let mut rest = &sound[..];
+            while !rest.is_empty() {
+                let (chunk, after) = rest.split_at(rng.usize(..500).min(rest.len()));
+                resampler.push(chunk, &mut pushed);
+                rest = after;
             }
-            // After the first sample (which blends with the initial zero), output is the constant.
-            assert!(out[2..].iter().all(|&v| (v - 0.5).abs() < 1e-6));
-            let ratio = total_in as f64 / out.len() as f64;
-            assert!((ratio - f64::from(from) / f64::from(to)).abs() < 0.01, "{from}->{to}: {ratio}");
+            let mut resampler = Resampler::new(from, to);
+            let mut rest = &sound[..];
+            loop {
+                let frames = rng.usize(..500);
+                let Some((chunk, after)) = rest.split_at_checked(resampler.input_needed(frames)) else { break };
+                let before = pulled.len();
+                resampler.pull(chunk, frames, &mut pulled);
+                assert_eq!(pulled.len() - before, frames);
+                rest = after;
+            }
+
+            let late: Vec<f32> = [0.0].into_iter().chain(sound).collect();
+            let step = f64::from(from) / f64::from(to);
+            assert!((pushed.len() as f64 - 4000.0 / step).abs() <= 1.0, "{from} to {to}: {}", pushed.len());
+            assert!(pulled.len() as f64 > 3000.0 / step - 500.0, "{from} to {to}: {}", pulled.len());
+            for out in [pushed, pulled] {
+                for (i, got) in out.into_iter().enumerate() {
+                    let at = i as f64 * step;
+                    let (one, part) = (at.floor() as usize, at.fract() as f32);
+                    let want = late[one] * (1.0 - part) + late.get(one + 1).copied().unwrap_or_default() * part;
+                    assert!((got - want).abs() < 1e-3, "{from} to {to}, sample {i}: {got}, not {want}");
+                }
+            }
         }
     }
 }

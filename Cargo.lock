@@ -2944,6 +2944,7 @@ dependencies = [
  "cpal",
  "ed25519-dalek",
  "embed-resource",
+ "fastrand",
  "getrandom 0.3.4",
  "hound",
  "htmd",
@@ -2977,6 +2978,7 @@ version = "0.12.0"
 dependencies = [
  "chacha20poly1305",
  "ed25519-dalek",
+ "fastrand",
  "postcard",
  "rcgen",
  "rustls",
@@ -3003,6 +3005,7 @@ name = "t7-server"
 version = "0.12.0"
 dependencies = [
  "clap",
+ "fastrand",
  "getrandom 0.3.4",
  "rcgen",
  "rusqlite",

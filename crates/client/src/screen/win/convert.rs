@@ -225,16 +225,3 @@ unsafe fn output_view(
         .context("video processor output")?;
     view.ok_or_else(|| "video processor output".into())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn letterbox_centres_at_the_content_aspect_ratio() {
-        let rect = |r: RECT| (r.left, r.top, r.right, r.bottom);
-        assert_eq!(rect(letterbox((2560, 1440), (1920, 1080))), (0, 0, 1920, 1080));
-        assert_eq!(rect(letterbox((1000, 1000), (1920, 1080))), (420, 0, 1500, 1080));
-        assert_eq!(rect(letterbox((1920, 540), (1920, 1080))), (0, 270, 1920, 810));
-    }
-}

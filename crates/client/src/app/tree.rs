@@ -1127,11 +1127,16 @@ mod tests {
     use super::{App, Outcome, Zone};
     use crate::channel_drop;
 
-    /// Presses on `from`, drags to the middle of `to` and lets go there, as a
-    /// hand would: a few steps, a frame after each.
+    /// Presses on `from`, drags to the middle of `to` and lets go there.
     fn drag(rt: &mut super::super::harness::Rt, from: &str, to: &str) {
+        let end = center(rt, to);
+        drag_to(rt, from, end);
+    }
+
+    /// Presses on `from`, drags to a point and lets go there, as a hand
+    /// would: a few steps, a frame after each.
+    fn drag_to(rt: &mut super::super::harness::Rt, from: &str, (tx, ty): (f32, f32)) {
         let (fx, fy) = center(rt, from);
-        let (tx, ty) = center(rt, to);
         rt.pointer_move(fx, fy);
         rt.frame(DT);
         rt.pointer_down(fx, fy);
@@ -1185,20 +1190,21 @@ mod tests {
     }
 
     #[test]
-    fn dragging_a_channel_into_another_sends_the_move_the_rules_allow() {
-        let mut rt = runtime(connected(), LARGE);
-        settle(&mut rt);
-        let channels = rt.state.view.as_ref().expect("connected").channels.clone();
-        let Outcome::Move(to) = channel_drop::drop_target(&channels, 6, 2, Zone::Into) else {
-            panic!("the rules let Music go into Games");
-        };
-        assert_eq!(to.parent, Some(2));
-        drag(&mut rt, "channel-6", "channel-2");
-        assert!(
-            said(&rt).contains(&C2S::MoveChannel { id: 6, parent: to.parent, position: to.position }),
-            "Music dropped on the middle of Games goes into it; sent {:?}",
-            said(&rt)
-        );
+    fn a_channel_dropped_on_another_goes_before_into_or_after_it() {
+        // Of Games (2): its top edge, its middle and its bottom edge.
+        for (part, zone) in [(0.1, Zone::Before), (0.5, Zone::Into), (0.9, Zone::After)] {
+            let mut rt = runtime(connected(), LARGE);
+            settle(&mut rt);
+            let channels = rt.state.view.as_ref().expect("connected").channels.clone();
+            let Outcome::Move(to) = channel_drop::drop_target(&channels, 6, 2, zone) else {
+                panic!("the rules let Music go {zone:?} Games");
+            };
+            let row = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("channel-2")).expect("Games");
+            let [x, y, w, h] = row.rect;
+            drag_to(&mut rt, "channel-6", (x + w / 2.0, y + h * part));
+            let moved = C2S::MoveChannel { id: 6, parent: to.parent, position: to.position };
+            assert!(said(&rt).contains(&moved), "Music dropped {zone:?} Games; sent {:?}", said(&rt));
+        }
     }
 
     #[test]

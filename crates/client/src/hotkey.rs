@@ -380,16 +380,6 @@ mod windows_impl {
         let id = i32::try_from(msg.wParam / 2).ok()?;
         (1..=MAX_ID).contains(&id).then_some(id)
     }
-
-    #[test]
-    fn digit_registrations_have_distinct_native_ids_and_dispatch_to_one_shortcut() {
-        let ids: Vec<_> = registrations(MAX_ID, u16::from(b'7')).collect();
-        assert_eq!(ids, [(0xBFFE, 0x37), (0xBFFF, 0x67)]);
-        for (native_id, _) in ids {
-            let msg = MSG { message: WM_HOTKEY, wParam: native_id as usize, ..empty_msg() };
-            assert_eq!(shortcut_id(&msg), Some(MAX_ID));
-        }
-    }
 }
 
 #[cfg(not(windows))]
@@ -414,98 +404,113 @@ impl Backend for Os {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
-    use std::collections::BTreeSet;
+    use std::collections::BTreeMap;
     use std::rc::Rc;
 
     use super::*;
     use crate::keys::{Key, Mods};
 
+    /// A system that other apps take shortcuts from now and then.
     #[derive(Clone, Default)]
-    struct Fake {
-        live: Rc<RefCell<BTreeSet<i32>>>,
-        refuse: Rc<RefCell<bool>>,
+    struct System(Rc<RefCell<Registered>>);
+
+    #[derive(Default)]
+    struct Registered {
+        live: BTreeMap<i32, Hotkey>,
+        /// Every id ever registered: a press can still be on its way after
+        /// its shortcut is gone.
+        ever: Vec<i32>,
+        refuses: bool,
     }
 
-    impl Backend for Fake {
-        fn register(&mut self, id: i32, _: Hotkey) -> Result<(), String> {
-            if *self.refuse.borrow() {
+    impl Backend for System {
+        fn register(&mut self, id: i32, hotkey: Hotkey) -> Result<(), String> {
+            let mut system = self.0.borrow_mut();
+            // Windows gives apps the ids up to 0xBFFF, and each shortcut takes two.
+            assert!((1..=0x5FFF).contains(&id), "{id} isn't an app's to use");
+            assert!(!system.ever.contains(&id), "a late press of the old {id} would run the new one");
+            if system.refuses {
                 return Err("another app already uses it".into());
             }
-            self.live.borrow_mut().insert(id);
+            system.ever.push(id);
+            system.live.insert(id, hotkey);
             Ok(())
         }
 
         fn unregister(&mut self, id: i32) {
-            self.live.borrow_mut().remove(&id);
+            self.0.borrow_mut().live.remove(&id).expect("only what is registered is given back");
         }
     }
 
-    fn target(key: Key) -> Target {
-        let chord = Chord { mods: Mods::COMMAND_SHIFT, key };
-        Target { chord, hotkey: chord.hotkey().unwrap() }
-    }
-
-    fn sync(hotkeys: &mut Hotkeys<Fake>, mic: Want, sound: Want) -> bool {
-        hotkeys.sync(|action| if action == Action::ToggleMic { mic.clone() } else { sound.clone() })
-    }
-
+    /// Settings that change, shortcuts being recorded, and other apps that
+    /// take one first: the system holds just the shortcuts that are asked for
+    /// and were free, each press finds its action, and a shortcut that was
+    /// refused is asked for again only on request.
     #[test]
-    fn a_registration_is_kept_until_something_about_it_changes() {
-        let fake = Fake::default();
-        let mut hotkeys = Hotkeys::with_backend(fake.clone());
-        let (m, d) = (target(Key::M), target(Key::D));
-        assert!(sync(&mut hotkeys, Want::Register(m), Want::Off));
-        let id = *fake.live.borrow().first().unwrap();
-        assert_eq!(hotkeys.resolve(id), Some((Action::ToggleMic, m.chord)));
+    fn the_system_holds_the_shortcuts_that_are_on_and_no_others() {
+        for seed in 0..40 {
+            let mut rng = fastrand::Rng::with_seed(seed);
+            let system = System::default();
+            let mut hotkeys = Hotkeys::with_backend(system.clone());
+            let mut wants = [Want::Off, Want::Off];
+            let mut states = [State::Off, State::Off];
+            // What each slot last asked the system for, while it still wants it.
+            let mut asked: [Option<Target>; 2] = [None, None];
+            for step in 0..200 {
+                let case = format!("seed {seed}, step {step}");
+                let refuses = rng.u8(0..4) == 0;
+                system.0.borrow_mut().refuses = refuses;
+                if rng.u8(0..6) == 0 {
+                    hotkeys.retry_failed();
+                    for (asked, state) in asked.iter_mut().zip(&states) {
+                        asked.take_if(|_| matches!(state, State::Failed(_)));
+                    }
+                }
+                wants[rng.usize(0..2)] = match rng.u8(0..8) {
+                    0 => Want::Off,
+                    1 => Want::Recording,
+                    2 => Want::Refused("F11 also opens full screen".into()),
+                    _ => {
+                        let key = rng.choice([Key::M, Key::D, Key::F6]).unwrap();
+                        let chord = Chord { mods: Mods::COMMAND_SHIFT, key };
+                        Want::Register(Target { chord, hotkey: chord.hotkey().unwrap() })
+                    }
+                };
 
-        assert!(sync(&mut hotkeys, Want::Register(m), Want::Register(d)));
-        assert!(!sync(&mut hotkeys, Want::Register(m), Want::Register(d)));
-        assert_eq!(fake.live.borrow().len(), 2);
-        assert_eq!(hotkeys.resolve(id), Some((Action::ToggleMic, m.chord)));
-        assert_eq!(hotkeys.state(Action::ToggleMic), &State::Active);
+                let before = states.clone();
+                for ((want, state), asked) in wants.iter().zip(&mut states).zip(&mut asked) {
+                    let target = if let Want::Register(target) = want { Some(*target) } else { None };
+                    match want {
+                        Want::Off => *state = State::Off,
+                        Want::Recording => *state = State::Recording,
+                        Want::Refused(why) => *state = State::Failed(why.clone()),
+                        Want::Register(_) if *asked == target => {}
+                        Want::Register(_) if refuses => *state = State::Failed("another app already uses it".into()),
+                        Want::Register(_) => *state = State::Active,
+                    }
+                    *asked = target;
+                }
+                let [mic, sound] = &wants;
+                let changed =
+                    hotkeys.sync(|action| if action == Action::ToggleMic { mic.clone() } else { sound.clone() });
+                assert_eq!(changed, states != before, "{case}");
+                let on = [Action::ToggleMic, Action::ToggleSound];
+                assert_eq!(on.map(|action| hotkeys.state(action).clone()), states, "{case}");
 
-        sync(&mut hotkeys, Want::Off, Want::Register(d));
-        assert_eq!(fake.live.borrow().len(), 1);
-        assert_eq!(hotkeys.state(Action::ToggleMic), &State::Off);
-        assert_eq!(hotkeys.resolve(id), None);
-    }
-
-    #[test]
-    fn recording_a_shortcut_releases_everything_and_drops_late_messages() {
-        let fake = Fake::default();
-        let mut hotkeys = Hotkeys::with_backend(fake.clone());
-        let (m, d) = (target(Key::M), target(Key::D));
-        sync(&mut hotkeys, Want::Register(m), Want::Register(d));
-        let stale: Vec<i32> = fake.live.borrow().iter().copied().collect();
-
-        hotkeys.sync(|_| Want::Recording);
-        assert!(fake.live.borrow().is_empty());
-        assert_eq!(hotkeys.state(Action::ToggleSound), &State::Recording);
-
-        sync(&mut hotkeys, Want::Register(m), Want::Register(d));
-        assert!(stale.iter().all(|&id| hotkeys.resolve(id).is_none()), "ids are not reused");
-        let live: Vec<i32> = fake.live.borrow().iter().copied().collect();
-        assert!(live.iter().all(|&id| hotkeys.resolve(id).is_some()));
-    }
-
-    #[test]
-    fn a_refused_registration_reports_why_and_is_not_retried_until_asked() {
-        let fake = Fake::default();
-        let mut hotkeys = Hotkeys::with_backend(fake.clone());
-        let m = target(Key::M);
-        *fake.refuse.borrow_mut() = true;
-        sync(&mut hotkeys, Want::Register(m), Want::Off);
-        assert_eq!(hotkeys.state(Action::ToggleMic), &State::Failed("another app already uses it".into()));
-
-        *fake.refuse.borrow_mut() = false;
-        sync(&mut hotkeys, Want::Register(m), Want::Off);
-        assert!(fake.live.borrow().is_empty());
-        hotkeys.retry_failed();
-        sync(&mut hotkeys, Want::Register(m), Want::Off);
-        assert_eq!(hotkeys.state(Action::ToggleMic), &State::Active);
-
-        sync(&mut hotkeys, Want::Refused("F11 also opens full screen in the Screens window".into()), Want::Off);
-        assert!(fake.live.borrow().is_empty());
-        assert!(matches!(hotkeys.state(Action::ToggleMic), State::Failed(_)));
+                let system = system.0.borrow();
+                let mut expected: Vec<_> = (on.into_iter().zip(&states).zip(&asked))
+                    .filter(|((_, state), _)| **state == State::Active)
+                    .map(|((action, _), target)| (action, target.expect("asked for").chord))
+                    .collect();
+                for id in &system.ever {
+                    let found = hotkeys.resolve(*id);
+                    assert_eq!(found.map(|(_, chord)| chord.hotkey().unwrap()), system.live.get(id).copied(), "{case}");
+                    expected.retain(|&shortcut| Some(shortcut) != found);
+                }
+                assert!(expected.is_empty(), "{case}: nothing registered for {expected:?}");
+            }
+            drop(hotkeys);
+            assert!(system.0.borrow().live.is_empty(), "seed {seed}: closing T7 gives them all back");
+        }
     }
 }

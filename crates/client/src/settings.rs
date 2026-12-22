@@ -223,115 +223,161 @@ fn config_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::PttKey;
+    use crate::bindings::{Action, Binding, Chord};
+    use crate::keys::{Key, Mods};
 
-    /// A settings file whose nickname is a number: valid TOML, wrong shape.
-    fn damaged(key: &IdentityKey) -> String {
-        let good = Settings { nickname: "santi".into(), identity_key: Some(key.clone()), ..Settings::default() };
-        toml::to_string(&good).unwrap().replace(r#"nickname = "santi""#, "nickname = 42")
-    }
-
-    #[test]
-    fn a_damaged_file_is_set_aside_and_its_identity_kept() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.toml");
-        let key = IdentityKey::from_seed([7; 32]);
-        std::fs::write(&path, damaged(&key)).unwrap();
-
-        let (mut store, settings, notice) = Store::at(path.clone());
-        assert_eq!(settings.identity_key, Some(key.clone()));
-        let notice = notice.expect("a notice");
-        assert!(notice.text.contains("settings.toml.broken. Your identity was kept."));
-        assert_eq!(notice.severity, Severity::Warning, "nothing to do about it");
-        let aside = dir.path().join("settings.toml.broken");
-        assert_eq!(std::fs::read_to_string(&aside).unwrap(), damaged(&key), "the old file is untouched");
-
-        store.save(&settings);
-        let (_, reread, notice) = Store::at(path);
-        assert_eq!((reread.identity_key, notice), (Some(key.clone()), None), "the key is saved again");
-        assert_eq!(std::fs::read_to_string(&aside).unwrap(), damaged(&key), "and the old file still untouched");
-    }
-
-    #[test]
-    fn an_unreadable_file_never_replaces_an_earlier_one() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.toml");
-        std::fs::write(dir.path().join("settings.toml.broken"), "earlier").unwrap();
-        std::fs::write(&path, "not [ toml").unwrap();
-
-        let (_, settings, notice) = Store::at(path.clone());
-        assert_eq!(settings, Settings::default());
-        let notice = notice.expect("a notice");
-        assert!(notice.text.contains("settings.toml.broken-2. To stay the same person, copy identity_key"));
-        assert_eq!(notice.severity, Severity::Error, "the identity is the person's to bring back");
-        assert_eq!(std::fs::read_to_string(dir.path().join("settings.toml.broken")).unwrap(), "earlier");
-        assert!(!path.exists());
-    }
-
-    #[test]
-    fn a_first_start_has_seen_this_versions_notes() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.toml");
-        let (mut store, settings, notice) = Store::at(path.clone());
-        assert_eq!((settings.notes_seen.as_deref(), notice), (Some(VERSION), None));
-        store.save(&settings);
-        let (_, reread, _) = Store::at(path);
-        assert_eq!(reread.notes_seen.as_deref(), Some(VERSION), "the first saved settings have it");
-    }
-
-    #[test]
-    fn a_failed_save_leaves_the_notes_unseen_on_disk() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.toml");
-        std::fs::write(&path, "nickname = 'Santi'\n").unwrap();
-        let (mut store, mut settings, _) = Store::at(path.clone());
-        settings.notes_seen = Some(VERSION.to_owned());
-        std::fs::create_dir(path.with_extension("toml.tmp")).unwrap();
-        store.save(&settings);
-        let (_, reread, _) = Store::at(path);
-        assert_eq!(reread.notes_seen, None, "so the next launch offers them again");
+    /// Settings someone might have, with names that need quoting in TOML.
+    fn some_settings(rng: &mut fastrand::Rng) -> Settings {
+        let name = |rng: &mut fastrand::Rng| {
+            rng.choice(["santi", "Some One", "D.J. \"Zoë\"", "a = 1", "[x]", "日本"]).unwrap().to_owned()
+        };
+        let server = |rng: &mut fastrand::Rng| ServerKey::of(rng.choice(["1.2.3.4", "t7.example.com:99"]).unwrap());
+        let mut s = Settings {
+            nickname: name(rng),
+            status: ClientStatus { muted: rng.bool(), deafened: rng.bool(), away: rng.bool() },
+            background: BackgroundShortcuts { toggle_mic: rng.bool(), toggle_sound: rng.bool() },
+            recent: vec![Recent { address: "1.2.3.4".into(), server_name: name(rng) }; rng.usize(0..3)],
+            user_volumes: (0..rng.u8(0..3)).map(|_| (name(rng), f32::from(rng.u8(0..8)) / 4.0)).collect(),
+            server_certs: (0..rng.u8(0..3)).map(|_| (server(rng), Fingerprint([rng.u8(..); 32]))).collect(),
+            folded: (0..rng.u8(0..3)).map(|_| (server(rng), [name(rng), name(rng)].into())).collect(),
+            identity_key: rng.bool().then(new_identity_key),
+            screen_quality: rng.choice([Quality::P720_30, Quality::P1080_30, Quality::P1080_60]).unwrap(),
+            notes_seen: rng.bool().then(|| "0.12.0".to_owned()),
+            ..Settings::default()
+        };
+        s.audio.sounds_volume = f32::from(rng.u8(0..5)) / 4.0;
+        s.audio.ptt_key = rng.bool().then_some(PttKey { vk: 0x56 });
+        for _ in 0..rng.u8(0..4) {
+            let chord = Chord { mods: Mods::COMMAND_SHIFT, key: rng.choice([Key::F6, Key::Comma, Key::Num1]).unwrap() };
+            let binding = rng.bool().then_some(Binding::Chord(chord));
+            // One that is taken is refused, as on the settings page.
+            let _ = s.bindings.set(*rng.choice(&Action::ALL[..5]).unwrap(), &mut s.audio.ptt_key, binding);
+        }
+        s
     }
 
     #[cfg(unix)]
-    #[test]
-    fn only_its_owner_can_read_the_file() {
+    fn mode(path: &Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
-        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.toml");
-        let (mut store, mut settings, _) = Store::at(path.clone());
-        settings.identity_key = Some(IdentityKey::from_seed([7; 32]));
-        store.save(&settings);
-        assert_eq!(mode(&path), 0o600);
-
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let (_, reread, _) = Store::at(path.clone());
-        assert_eq!(mode(&path), 0o600, "a file from before is made private when read");
-        assert_eq!(reread, settings);
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
     #[test]
-    fn toml_roundtrip() {
-        let s = Settings {
-            nickname: "santi".into(),
-            status: ClientStatus { muted: true, deafened: false, away: false },
-            audio: AudioSettings { ptt_key: Some(crate::audio::PttKey { vk: 0x56 }), ..Default::default() },
-            bindings: Bindings::default(),
-            background: BackgroundShortcuts { toggle_mic: true, toggle_sound: false },
-            recent: vec![Recent { address: "1.2.3.4".into(), server_name: "T7 Server".into() }],
-            user_volumes: [("Some One".to_owned(), 0.5)].into(),
-            server_certs: [(ServerKey::of("1.2.3.4"), Fingerprint([0xab; 32]))].into(),
-            folded: [(ServerKey::of("1.2.3.4"), ["Games".to_owned()].into())].into(),
-            identity_key: Some(new_identity_key()),
-            screen_quality: Quality::P1080_60,
-            notes_seen: Some("0.12.0".into()),
-        };
-        let text = toml::to_string(&s).unwrap();
-        assert_eq!(toml::from_str::<Settings>(&text).unwrap(), s);
+    fn settings_come_back_after_a_restart_and_only_their_owner_can_read_them() {
+        let mut rng = fastrand::Rng::with_seed(1);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("T7").join("settings.toml");
+        let (mut store, first, notice) = Store::at(path.clone());
+        assert_eq!((first, notice), (Settings::first_start(), None));
+        for case in 0..200 {
+            let settings = some_settings(&mut rng);
+            store.save(&settings);
+            let (_, same, notice) = Store::at(path.clone());
+            assert_eq!((&same, notice), (&settings, None), "case {case}");
+            #[cfg(unix)]
+            {
+                assert_eq!(mode(&path), 0o600, "case {case}");
+                // As T7 wrote it before it kept the file private.
+                let shared = std::os::unix::fs::PermissionsExt::from_mode(0o644);
+                std::fs::set_permissions(&path, shared).unwrap();
+                store = Store::at(path.clone()).0;
+                assert_eq!(mode(&path), 0o600, "case {case}: made private when read");
+            }
+        }
+        let files: Vec<_> = std::fs::read_dir(path.parent().unwrap()).unwrap().collect();
+        assert_eq!(files.len(), 1, "nothing is left behind: {files:?}");
+    }
+
+    /// Files cut short, garbled, or changed by hand. T7 always starts, never
+    /// changes or replaces a file it couldn't read, and carries the identity
+    /// over or says how to: losing it means losing roles and private messages.
+    #[test]
+    fn a_damaged_file_loses_nothing() {
+        let mut kept = 0;
+        for seed in 0..300 {
+            let mut rng = fastrand::Rng::with_seed(seed);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("settings.toml");
+            let aside = |n: usize| {
+                dir.path().join(if n == 1 {
+                    "settings.toml.broken".into()
+                } else {
+                    format!("settings.toml.broken-{n}")
+                })
+            };
+            let earlier = rng.usize(0..3);
+            for n in 1..=earlier {
+                std::fs::write(aside(n), format!("broken before {n}")).unwrap();
+            }
+            let key = new_identity_key();
+            let good = Settings { identity_key: Some(key.clone()), ..some_settings(&mut rng) };
+            let mut file = toml::to_string(&good).unwrap().into_bytes();
+            let at = rng.usize(0..file.len());
+            // Whether the file is still TOML, with the identity in it.
+            let readable = match rng.u8(0..4) {
+                0 => {
+                    file.truncate(at);
+                    false
+                }
+                1 => {
+                    file[at] = 0xFF;
+                    false
+                }
+                2 => {
+                    file.splice(at..at, *b"\n[[[\n");
+                    false
+                }
+                _ => {
+                    let text = String::from_utf8(file).unwrap();
+                    let (_, rest) = text.split_once('\n').expect("the nickname comes first");
+                    file = format!("nickname = 42\n{rest}").into_bytes();
+                    true
+                }
+            };
+            std::fs::write(&path, &file).unwrap();
+
+            let (mut store, settings, notice) = Store::at(path.clone());
+            for n in 1..=earlier {
+                assert_eq!(std::fs::read_to_string(aside(n)).unwrap(), format!("broken before {n}"), "seed {seed}");
+            }
+            let Some(notice) = notice else {
+                // Cut at the end of a line: still a settings file, with less in it.
+                assert_eq!(std::fs::read(&path).unwrap(), file, "seed {seed}");
+                assert!(settings.identity_key.is_none_or(|k| k == key), "seed {seed}");
+                continue;
+            };
+            let set_aside = aside(earlier + 1);
+            assert_eq!(std::fs::read(&set_aside).unwrap(), file, "seed {seed}: the old file is as it was");
+            let name = set_aside.file_name().unwrap().to_str().unwrap();
+            assert!(notice.text.contains(&format!("The old file is {name}.")), "seed {seed}: {}", notice.text);
+            let identity = settings.identity_key.clone();
+            assert_eq!(settings, Settings { identity_key: identity.clone(), ..Settings::default() }, "seed {seed}");
+            if identity.is_some() {
+                assert_eq!(identity, Some(key), "seed {seed}");
+                assert_eq!(notice.severity, Severity::Warning, "seed {seed}: nothing to do about it");
+                kept += 1;
+            } else {
+                assert!(!readable, "seed {seed}: the identity was there to read");
+                assert_eq!(notice.severity, Severity::Error, "seed {seed}");
+                assert!(notice.text.contains("copy identity_key from it"), "seed {seed}: {}", notice.text);
+            }
+
+            store.save(&Settings { nickname: "again".into(), ..settings });
+            let (_, reread, notice) = Store::at(path);
+            assert_eq!(
+                (reread.nickname.as_str(), reread.identity_key, notice),
+                ("again", identity, None),
+                "seed {seed}"
+            );
+            assert_eq!(std::fs::read(&set_aside).unwrap(), file, "seed {seed}: and still is");
+        }
+        assert!(kept > 50, "the identity was carried over {kept} times");
     }
 
     /// Written by T7 0.12.0: push-to-talk on mouse button 4, a modifier
     /// chord, the Mac-only control flag, an unbound action and punctuation keys.
-    const SAVED_BINDINGS: &str = r#"nickname = "Mira"
+    const SAVED: &str = r#"nickname = "Mira"
 recent = []
 screen_quality = "1080p60"
 notes_seen = "0.12.0"
@@ -411,46 +457,48 @@ toggle_sound = false
 [folded]
 "#;
 
+    /// From before bindings, background shortcuts and release notes.
+    const OLDER: &str = "nickname = 'Mira'\n[audio.ptt_key]\nvk = 86\n";
+
     #[test]
-    fn saved_key_bindings_load_and_save_back_unchanged() {
-        let loaded: Settings = toml::from_str(SAVED_BINDINGS).unwrap();
-        assert_eq!(toml::to_string(&loaded).unwrap(), SAVED_BINDINGS);
+    fn files_from_earlier_versions_keep_their_meaning() {
+        let saved: Settings = toml::from_str(SAVED).unwrap();
+        assert_eq!(toml::to_string(&saved).unwrap(), SAVED);
+        let label = |action| saved.bindings.get(action, saved.audio.ptt_key).map(Binding::label);
+        assert_eq!(label(Action::HoldToTalk).as_deref(), Some("Mouse 4"));
+        assert_eq!(label(Action::ToggleFullscreen).as_deref(), Some("F"));
+        assert_eq!(label(Action::SendChat), None);
+        assert_eq!(label(Action::CodeNewline).as_deref(), Some("Enter"), "what isn't listed is the default");
+
+        let older: Settings = toml::from_str(OLDER).unwrap();
+        let ptt_key = Some(PttKey { vk: 86 });
+        assert_eq!((older.nickname.as_str(), older.audio.ptt_key), ("Mira", ptt_key));
+        let audio = AudioSettings { ptt_key, ..AudioSettings::default() };
+        assert_eq!(older, Settings { nickname: "Mira".into(), audio, ..Settings::default() });
+        let rewritten = toml::to_string(&older).unwrap();
+        assert!(!rewritten.contains("[b"), "no bindings or background section was asked for: {rewritten}");
     }
 
+    /// What's new waits for whoever updates, not for whoever just arrived.
     #[test]
-    fn key_binding_overrides_preserve_legacy_push_to_talk() {
-        use crate::bindings::{Action, Binding, Chord};
-        use crate::keys::{Key, Mods};
-        let mut s: Settings = toml::from_str("nickname = 'Mira'\n[audio.ptt_key]\nvk = 86\n").unwrap();
-        let remapped = Chord { mods: Mods::NONE, key: Key::F6 };
-        s.bindings.set(Action::ToggleMic, &mut s.audio.ptt_key, Some(Binding::Chord(remapped))).unwrap();
-        s.bindings.set(Action::SendChat, &mut s.audio.ptt_key, None).unwrap();
+    fn each_versions_notes_are_offered_until_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let seen = || Store::at(path.clone()).1.notes_seen;
+        let (mut store, settings, _) = Store::at(path.clone());
+        store.save(&settings);
+        assert_eq!(seen().as_deref(), Some(VERSION), "a new person has nothing to catch up on");
 
-        let saved = toml::to_string(&s).unwrap();
-        let loaded: Settings = toml::from_str(&saved).unwrap();
-        assert_eq!(loaded.audio.ptt_key.unwrap().vk, 86);
-        assert_eq!(loaded.bindings.chord(Action::ToggleMic), Some(remapped));
-        assert_eq!(loaded.bindings.chord(Action::SendChat), None);
-        assert_eq!(loaded.bindings.chord(Action::CodeNewline).unwrap().key, Key::Enter);
-        assert_eq!(loaded.nickname, "Mira");
-        assert!(loaded.background.is_default());
-        assert!(!saved.contains("background"), "an untouched profile keeps its file as it was");
-    }
-
-    #[test]
-    fn background_opt_in_is_saved_apart_from_the_bindings() {
-        use crate::bindings::Action;
-        let mut s: Settings = toml::from_str(
-            "[bindings.toggle_mic]
-kind = 'unbound'
-",
-        )
-        .unwrap();
-        assert!(!s.background.get(Action::ToggleMic));
-        s.background.set(Action::ToggleSound, true);
-        let loaded: Settings = toml::from_str(&toml::to_string(&s).unwrap()).unwrap();
-        assert!(loaded.background.get(Action::ToggleSound));
-        assert!(!loaded.background.get(Action::ToggleMic));
-        assert_eq!(loaded.bindings.chord(Action::ToggleMic), None);
+        std::fs::write(&path, OLDER).unwrap();
+        assert_eq!(seen(), None);
+        let (mut store, mut settings, _) = Store::at(path.clone());
+        settings.notes_seen = Some(VERSION.to_owned());
+        let in_the_way = path.with_extension("toml.tmp");
+        std::fs::create_dir(&in_the_way).unwrap();
+        store.save(&settings);
+        assert_eq!(seen(), None, "the disk refused the save");
+        std::fs::remove_dir(in_the_way).unwrap();
+        store.save(&settings);
+        assert_eq!(seen().as_deref(), Some(VERSION), "the next save tries again");
     }
 }

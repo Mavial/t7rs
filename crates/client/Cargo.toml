@@ -69,6 +69,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "640520839402b30ab448e
 ] }
 t7-server = { path = "../server" }
 rcgen.workspace = true
+fastrand = "2"
 
 [build-dependencies]
 embed-resource = "3"

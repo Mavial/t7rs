@@ -680,134 +680,360 @@ fn key_down_global(_vk: u16) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::f32::consts::TAU;
+    use std::sync::mpsc::SyncSender;
+
     use super::*;
 
-    /// The Mac's button state links and reads; a key's is left to the window.
-    #[test]
-    #[cfg(target_os = "macos")]
-    fn a_mac_reads_mouse_buttons_but_not_keys() {
-        assert!(!key_down_global(0x41), "a key is never read here");
-        for vk in [0x04, 0x05, 0x06] {
-            assert!(!key_down_global(vk), "no mouse button is held during the tests");
-        }
+    // ---- sounds ---------------------------------------------------------------
+
+    fn tone(hz: f32, level: f32, rate: u32, samples: usize) -> Vec<f32> {
+        (0..samples).map(|i| (TAU * hz * i as f32 / rate as f32).sin() * level).collect()
     }
 
-    #[test]
-    fn capture_suspends_push_to_talk_until_the_key_is_released() {
-        let shared = Shared::new(AudioSettings::default());
-        let key = Some(PttKey { vk: 0 });
-        shared.set_ptt_local(true);
-        assert!(shared.ptt_pressed(key));
-        shared.start_binding_capture();
-        shared.set_ptt_local(true);
-        assert!(!shared.ptt_pressed(key));
-        shared.finish_binding_capture();
-        assert!(!shared.ptt_pressed(key));
-        shared.set_ptt_local(false);
-        assert!(!shared.ptt_pressed(key));
-        shared.set_ptt_local(true);
-        assert!(shared.ptt_pressed(key));
-    }
-
-    fn encoded_tone(frames: usize) -> Vec<Vec<u8>> {
-        let mut enc =
-            opus1::OpusEncoder::new(opus1::SampleRate::Hz48000, opus1::Channels::Mono, opus1::Application::Voip)
-                .unwrap();
-        let mut buf = [0u8; MAX_OPUS_PAYLOAD];
-        (0..frames)
-            .map(|f| {
-                let pcm: Vec<f32> = (0..FRAME_SAMPLES)
-                    .map(|i| (std::f32::consts::TAU * 300.0 * (f * FRAME_SAMPLES + i) as f32 / 48_000.0).sin() * 0.4)
-                    .collect();
-                let n = enc.encode(&pcm, FRAME_SAMPLES, &mut buf).unwrap();
-                buf[..n].to_vec()
+    /// Something a speech detector takes for talking: a voice's harmonics
+    /// through two vowels' formants, four syllables a second.
+    fn speech(samples: usize) -> Vec<f32> {
+        let mut phase = 0.0;
+        (0..samples)
+            .map(|i| {
+                let t = i as f32 / SAMPLE_RATE as f32;
+                let pitch = 120.0 + 20.0 * (TAU * 1.3 * t).sin();
+                phase += pitch / SAMPLE_RATE as f32;
+                let open = 0.5 + 0.5 * (TAU * 0.9 * t).sin();
+                let formants = [400.0 + 350.0 * open, 1900.0 - 700.0 * open, 2600.0];
+                let voiced: f32 = (1..30)
+                    .map(|n| {
+                        let hz = pitch * n as f32;
+                        let heard: f32 = formants.iter().map(|f| (-((hz - f) / 130.0).powi(2)).exp()).sum();
+                        (heard + 0.02) / n as f32 * (TAU * phase * n as f32).sin()
+                    })
+                    .sum();
+                voiced * 0.6 * (TAU * 4.0 * t).sin().max(0.0).sqrt()
             })
             .collect()
     }
 
-    fn mix_frames(p: &Playback, frames: usize) -> Vec<f32> {
-        let mut out = vec![0.0; frames * FRAME_SAMPLES];
-        p.mix(&mut out, 1.0);
+    fn white(samples: usize, level: f32, seed: u64) -> Vec<f32> {
+        let mut rng = fastrand::Rng::with_seed(seed);
+        (0..samples).map(|_| (rng.f32() * 2.0 - 1.0) * level).collect()
+    }
+
+    /// A fan in the room: most of it low and middle.
+    fn fan(samples: usize) -> Vec<f32> {
+        let (mut low, mut middle) = (0.0, 0.0);
+        let soften = |v: f32| {
+            low += 0.05 * (v - low);
+            middle += 0.2 * (v - middle);
+            (low * 3.0 + middle) * 0.03
+        };
+        white(samples, 1.0, 2).into_iter().map(soften).collect()
+    }
+
+    fn db(sound: &[f32]) -> f32 {
+        10.0 * (sound.iter().map(|v| v * v).sum::<f32>() / sound.len() as f32).max(1e-12).log10()
+    }
+
+    /// How often it swings, for a tone.
+    fn pitch(sound: &[f32]) -> f32 {
+        let crossings = sound.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count();
+        crossings as f32 / 2.0 / (sound.len() as f32 / SAMPLE_RATE as f32)
+    }
+
+    // ---- the two ends -----------------------------------------------------------
+
+    const KEY: PttKey = PttKey { vk: 0x56 };
+    const FRAME: Duration = Duration::from_millis(20);
+
+    /// A microphone, with the whole of the capture side behind it.
+    struct Mic {
+        shared: Arc<Shared>,
+        sound: SyncSender<Vec<f32>>,
+        packets: mpsc::Receiver<(u32, Vec<u8>)>,
+        wakes: Arc<AtomicU32>,
+    }
+
+    impl Mic {
+        fn open(rate: u32, settings: AudioSettings) -> Self {
+            let shared = Shared::new(settings);
+            // Nothing waits in the channel, so sending says the last sound was dealt with.
+            let (sound, heard) = mpsc::sync_channel(0);
+            let (sent, packets) = mpsc::channel();
+            let wakes = Arc::new(AtomicU32::new(0));
+            let sink: VoiceSink = Arc::new(move |seq, packet: &[u8]| sent.send((seq, packet.to_vec())).unwrap());
+            let (worker, woken) = (shared.clone(), wakes.clone());
+            let wake: Wake = Arc::new(move || _ = woken.fetch_add(1, Ordering::Relaxed));
+            std::thread::spawn(move || capture_worker(heard, rate, &worker, &sink, &wake));
+            Self { shared, sound, packets, wakes }
+        }
+
+        /// Push-to-talk with the key held, and no cleanup of the sound.
+        fn held_open(rate: u32) -> Self {
+            let off = Cleanup { noise_suppression: false, echo_cancellation: false, auto_gain: false };
+            let mode = TxMode::PushToTalk;
+            let mic = Self::open(rate, AudioSettings { mode, ptt_key: Some(KEY), cleanup: off, ..Default::default() });
+            mic.shared.set_ptt_local(true);
+            mic
+        }
+
+        /// Hears `sound` to the end, and says what it sent.
+        fn hear(&self, sound: &[f32]) -> Vec<(u32, Vec<u8>)> {
+            for chunk in sound.chunks(441) {
+                self.sound.send(chunk.to_vec()).unwrap();
+            }
+            self.sound.send(Vec::new()).unwrap();
+            self.packets.try_iter().collect()
+        }
+    }
+
+    fn speakers() -> Arc<Playback> {
+        Playback::new(Arc::new(|| {}))
+    }
+
+    fn play(from: &Playback, samples: usize, gain: f32) -> Vec<f32> {
+        let mut out = vec![0.0; samples];
+        from.mix(&mut out, gain);
         out
     }
 
-    #[test]
-    fn primes_then_plays_and_conceals_loss() {
-        let p = Playback::new(Arc::new(|| {}));
-        let packets = encoded_tone(10);
-        p.push(7, 0, &packets[0]);
-        p.push(7, 1, &packets[1]);
-        assert!(mix_frames(&p, 1).iter().all(|&v| v == 0.0), "must wait for the jitter buffer");
-        // Frame 2 lost: 3 and 4 arrive, the gap is concealed, so 5 frames are queued.
-        p.push(7, 3, &packets[3]);
-        p.push(7, 4, &packets[4]);
-        let out = mix_frames(&p, 5);
-        let energy: f32 = out.iter().map(|v| v * v).sum::<f32>() / out.len() as f32;
-        assert!(energy > 0.01, "expected audible output, got energy {energy}");
-        assert_eq!(p.speaking(), vec![7]);
-        // A late duplicate is dropped.
-        p.push(7, 1, &packets[1]);
-        assert!(mix_frames(&p, 1).iter().all(|&v| v == 0.0));
-    }
+    // ---- the microphone ---------------------------------------------------------
 
+    /// People hold and let go of the push-to-talk key, mute, turn sound off and
+    /// record a new key, in any order. The microphone sends exactly while the
+    /// key is held, wasn't already held when a recording began, and nothing
+    /// silences it; each time it opens it adds the moment before, so the first
+    /// syllable isn't cut; and the window is told of each change.
     #[test]
-    fn mixes_speakers_and_ignores_garbage() {
-        let p = Playback::new(Arc::new(|| {}));
-        let packets = encoded_tone(4);
-        for (seq, pkt) in packets.iter().enumerate() {
-            p.push(1, seq as u32, pkt);
-            p.push(2, seq as u32, pkt);
-        }
-        p.push(3, 0, &[0xff; 3]);
-        let mut speaking = p.speaking();
-        speaking.sort_unstable();
-        assert!(speaking.starts_with(&[1, 2]));
-        let both = mix_frames(&p, 3);
-        let p1 = Playback::new(Arc::new(|| {}));
-        for (seq, pkt) in packets.iter().enumerate() {
-            p1.push(1, seq as u32, pkt);
-        }
-        let one = mix_frames(&p1, 3);
-        for (b, o) in both.iter().zip(&one) {
-            assert!((b - 2.0 * o).abs() < 1e-5);
-        }
-    }
-
-    #[test]
-    fn sound_off_silences_voices_but_not_notifications() {
-        let p = Playback::new(Arc::new(|| {}));
-        for (seq, pkt) in encoded_tone(5).iter().enumerate() {
-            p.push(1, seq as u32, pkt);
-        }
-        p.play_chime(Sound::Poke, 1.0);
-        let mut deafened = vec![0.0; 3 * FRAME_SAMPLES];
-        p.mix(&mut deafened, 0.0);
-
-        let chime_only = Playback::new(Arc::new(|| {}));
-        chime_only.play_chime(Sound::Poke, 1.0);
-        let mut expected = vec![0.0; 3 * FRAME_SAMPLES];
-        chime_only.mix(&mut expected, 1.0);
-        assert!(expected.iter().any(|v| v.abs() > 0.05), "chime should be audible");
-        assert!(deafened.iter().zip(&expected).all(|(a, b)| (a - b).abs() < 1e-6));
-    }
-
-    #[test]
-    fn per_person_volume_scales_only_that_person() {
-        let packets = encoded_tone(5);
-        let run = |volume: f32| {
-            let p = Playback::new(Arc::new(|| {}));
-            for (seq, pkt) in packets.iter().enumerate() {
-                p.push(1, seq as u32, pkt);
-                p.push(2, seq as u32, pkt);
+    fn the_microphone_sends_while_the_key_is_held_and_nothing_silences_it() {
+        for seed in 0..2 {
+            let mut rng = fastrand::Rng::with_seed(seed);
+            let mic = Mic::held_open(SAMPLE_RATE);
+            mic.shared.set_ptt_local(false);
+            let frame = tone(300.0, 0.3, SAMPLE_RATE, FRAME_SAMPLES);
+            let (mut held, mut muted, mut deafened, mut recording) = (false, false, false, false);
+            let (mut held_since_recording, mut was_open, mut changes) = (false, false, 0);
+            let mut before: VecDeque<u32> = VecDeque::new();
+            for seq in 0..300 {
+                match rng.u8(..12) {
+                    0..4 => {
+                        held = !held;
+                        mic.shared.set_ptt_local(held);
+                    }
+                    4 => muted = !muted,
+                    5 => deafened = !deafened,
+                    6 if !recording => {
+                        // The key being recorded is often the one held down.
+                        recording = true;
+                        mic.shared.start_binding_capture();
+                        held = rng.bool();
+                        mic.shared.set_ptt_local(held);
+                        held_since_recording = true;
+                    }
+                    7..10 if recording => {
+                        recording = false;
+                        mic.shared.finish_binding_capture();
+                    }
+                    _ => {}
+                }
+                mic.shared.set_status(muted, deafened);
+                held_since_recording &= held || recording;
+                let open = held && !recording && !held_since_recording && !muted && !deafened;
+                let sent: Vec<u32> = mic.hear(&frame).into_iter().map(|(seq, _)| seq).collect();
+                let case = format!(
+                    "seed {seed}, frame {seq}: held {held}, muted {muted}, deafened {deafened}, recording {recording}"
+                );
+                if open {
+                    let expected: Vec<u32> = before.drain(..).chain([seq]).collect();
+                    assert_eq!(sent, expected, "{case}");
+                } else {
+                    assert_eq!(sent, [0; 0], "{case}");
+                    before.push_back(seq);
+                    if before.len() > PRE_ROLL {
+                        before.pop_front();
+                    }
+                }
+                assert_eq!(mic.shared.transmitting(), open, "{case}");
+                let level = mic.shared.level_db();
+                assert!(seq < 5 || (level - db(&frame)).abs() < 1.0, "{case}: the meter shows {level} dB");
+                changes += u32::from(was_open != open);
+                assert_eq!(mic.wakes.load(Ordering::Relaxed), changes, "{case}");
+                was_open = open;
             }
-            p.set_user_volume(1, volume);
-            mix_frames(&p, 3)
-        };
-        let (normal, quiet_one, muted_one) = (run(1.0), run(0.5), run(0.0));
-        // Both people say the same thing: 2x at 100%, 1.5x with one at 50%, 1x with one muted.
-        for ((n, q), m) in normal.iter().zip(&quiet_one).zip(&muted_one) {
-            assert!((q - n * 0.75).abs() < 1e-5);
-            assert!((m - n * 0.5).abs() < 1e-5);
+            assert!(changes > 15, "seed {seed}: {changes} changes");
         }
+    }
+
+    /// With voice activation, talking opens the microphone and a fan doesn't,
+    /// nor does talking below the level chosen. It stays open through a short
+    /// pause and closes after.
+    #[test]
+    fn talking_opens_the_microphone_and_noise_does_not() {
+        let second = SAMPLE_RATE as usize;
+        let mic = Mic::open(SAMPLE_RATE, AudioSettings::default());
+        assert_eq!(mic.hear(&fan(4 * second)), [], "a fan");
+        assert!(!mic.shared.transmitting());
+        let sent = mic.hear(&speech(second));
+        assert!(sent.len() > 25, "{} frames of a second of talking were sent", sent.len());
+        assert!(sent.windows(2).all(|w| w[1].0 == w[0].0 + 1), "a pause between syllables closed it");
+        let after = mic.hear(&vec![0.0; second / 2]).len();
+        assert!((10..=22).contains(&after), "it stayed open for {after} frames after the talking");
+        assert!(!mic.shared.transmitting());
+
+        let deaf = Mic::open(SAMPLE_RATE, AudioSettings { threshold_db: 0.0, ..Default::default() });
+        assert_eq!(deaf.hear(&speech(second)), [], "talking below the level chosen");
+    }
+
+    // ---- from one to the other ----------------------------------------------------
+
+    /// What someone says comes out of the other person's speakers as they said
+    /// it, whatever rate their microphone runs at, over a network that loses,
+    /// repeats and swaps packets: nothing before enough has come to play
+    /// smoothly, then the same sound at the same pace, gaps filled in.
+    #[test]
+    fn what_one_says_the_other_hears() {
+        for (seed, rate) in [44_100, 16_000, 96_000, 48_000].into_iter().enumerate() {
+            let mut rng = fastrand::Rng::with_seed(seed as u64);
+            let sent = Mic::held_open(rate).hear(&tone(440.0, 0.4, rate, rate as usize * 3 / 2));
+            assert!((74..=75).contains(&sent.len()), "{} frames in a second and a half at {rate} Hz", sent.len());
+
+            let speakers = speakers();
+            let mut heard = Vec::new();
+            let mut network: Vec<&(u32, Vec<u8>)> = Vec::new();
+            let clean = seed < 2;
+            for packet in &sent {
+                if clean || rng.u8(..) > 20 {
+                    network.push(packet);
+                }
+                if !clean && rng.u8(..) < 20 {
+                    network.push(rng.choice(&sent[..=packet.0 as usize]).unwrap());
+                }
+                // One in ten waits for the next and arrives after it.
+                if clean || rng.u8(..) > 25 {
+                    if !clean && rng.u8(..) < 25 {
+                        network.reverse();
+                    }
+                    for (seq, packet) in network.drain(..) {
+                        speakers.push(7, *seq, packet);
+                    }
+                }
+                let out = play(&speakers, FRAME_SAMPLES, 1.0);
+                assert!(packet.0 >= 2 || out.iter().all(|&v| v == 0.0), "played before enough had come");
+                heard.extend(out);
+            }
+            assert_eq!(speakers.speaking(), [7]);
+            let heard = &heard[SAMPLE_RATE as usize / 2..];
+            let (hz, level) = (pitch(heard), db(heard));
+            assert!((hz - 440.0).abs() < if clean { 2.0 } else { 25.0 }, "{hz} Hz from {rate} Hz, seed {seed}");
+            let meant = db(&tone(440.0, 0.4, SAMPLE_RATE, SAMPLE_RATE as usize));
+            assert!((level - meant).abs() < if clean { 1.0 } else { 3.0 }, "{level} dB for {meant}, seed {seed}");
+        }
+    }
+
+    /// The far end's sound comes out of the speakers and back into the
+    /// microphone, later and quieter: it isn't sent back to them. The room's
+    /// noise isn't sent either.
+    #[test]
+    fn neither_the_speakers_nor_the_room_are_sent() {
+        let seconds = |n: usize| SAMPLE_RATE as usize * n;
+        let cleaned = |cleanup, mic_hears: &[f32], speakers_play: Option<&[f32]>| {
+            let mic = Mic::held_open(SAMPLE_RATE);
+            let settings =
+                AudioSettings { mode: TxMode::PushToTalk, ptt_key: Some(KEY), cleanup, ..Default::default() };
+            mic.shared.set_settings(&settings);
+            let speakers = speakers();
+            let mut sent = Vec::new();
+            for (i, chunk) in mic_hears.chunks(FRAME_SAMPLES).enumerate() {
+                if let Some(played) = speakers_play {
+                    let now = &played[i * FRAME_SAMPLES..][..FRAME_SAMPLES];
+                    mic.shared.echo_reference.lock().unwrap().extend(now);
+                }
+                for (seq, packet) in mic.hear(chunk) {
+                    speakers.push(1, seq, &packet);
+                }
+                sent.extend(play(&speakers, FRAME_SAMPLES, 1.0));
+            }
+            sent
+        };
+        let none = Cleanup { noise_suppression: false, echo_cancellation: false, auto_gain: false };
+
+        let far = white(seconds(6), 0.1, 1);
+        let delay = SAMPLE_RATE as usize * 60 / 1000;
+        let echo: Vec<f32> =
+            std::iter::repeat_n(0.0, delay).chain(far.iter().map(|v| v * 0.5)).take(far.len()).collect();
+        let sent = cleaned(Cleanup { echo_cancellation: true, ..none }, &echo, Some(&far));
+        // Once the canceller has learnt the room.
+        let removed = db(&echo[seconds(4)..]) - db(&sent[seconds(4)..]);
+        assert!(removed > 20.0, "only {removed:.1} dB of the echo was removed");
+
+        let room = fan(seconds(3));
+        let sent = cleaned(Cleanup { noise_suppression: true, ..none }, &room, None);
+        let removed = db(&room[seconds(1)..]) - db(&sent[seconds(1)..]);
+        assert!(removed > 25.0, "only {removed:.1} dB of the noise was removed");
+    }
+
+    /// Everyone talking is added up, each at the volume the listener gave them,
+    /// all at the output's; our own notifications play at theirs, also with
+    /// the sound of others off. Nonsense from one person silences no one else.
+    #[test]
+    fn everyone_is_heard_at_their_own_volume() {
+        let voices: Vec<Vec<(u32, Vec<u8>)>> = [300.0, 440.0, 700.0]
+            .map(|hz| Mic::held_open(SAMPLE_RATE).hear(&tone(hz, 0.3, SAMPLE_RATE, FRAME_SAMPLES * 10)))
+            .into();
+        let samples = FRAME_SAMPLES * 5;
+        let say = |to: &Playback, who: usize| {
+            for (seq, packet) in &voices[who] {
+                to.push(who as ClientId, *seq, packet);
+            }
+        };
+        let alone: Vec<Vec<f32>> = (0..voices.len())
+            .map(|who| {
+                let speakers = speakers();
+                say(&speakers, who);
+                play(&speakers, samples, 1.0)
+            })
+            .collect();
+        let chime = speakers();
+        chime.play_chime(Sound::Poke, 1.0);
+        let chime = play(&chime, samples, 1.0);
+        assert!(alone.iter().chain([&chime]).all(|sound| db(sound) > -30.0), "each can be heard");
+
+        let mut rng = fastrand::Rng::with_seed(1);
+        for case in 0..40 {
+            let speakers = speakers();
+            let volumes: Vec<f32> = voices.iter().map(|_| [0.0, 0.5, 1.0, 2.0][rng.usize(..4)]).collect();
+            let output = [0.0, 0.4, 1.0][rng.usize(..3)];
+            for (who, &volume) in volumes.iter().enumerate() {
+                say(&speakers, who);
+                speakers.set_user_volume(who as ClientId, 0.3);
+                speakers.set_user_volume(who as ClientId, volume);
+            }
+            speakers.push(9, 0, &[0xff; 3]);
+            speakers.play_chime(Sound::Poke, 1.0);
+            for (i, got) in play(&speakers, samples, output).into_iter().enumerate() {
+                let voices: f32 = volumes.iter().zip(&alone).map(|(volume, voice)| volume * voice[i]).sum();
+                let want = output * voices + chime[i];
+                assert!((got - want).abs() < 1e-4, "case {case}: {got}, not {want}, with {volumes:?} at {output}");
+            }
+            // Whoever left is no longer heard, and comes back at full volume.
+            speakers.clear();
+            assert_eq!(speakers.speaking().len(), 0);
+            speakers.clear_effects();
+            say(&speakers, 0);
+            assert_eq!(play(&speakers, samples, 1.0), alone[0], "case {case}");
+        }
+    }
+
+    /// Sound that piles up, say while the computer sleeps, is skipped rather
+    /// than heard late.
+    #[test]
+    fn a_backlog_is_skipped() {
+        let sent = Mic::held_open(SAMPLE_RATE).hear(&tone(440.0, 0.4, SAMPLE_RATE, FRAME_SAMPLES * 100));
+        let speakers = speakers();
+        for (seq, packet) in &sent {
+            speakers.push(1, *seq, packet);
+        }
+        let heard = play(&speakers, FRAME_SAMPLES * 100, 1.0).iter().rposition(|&v| v != 0.0).unwrap();
+        let late = FRAME * (heard / FRAME_SAMPLES) as u32;
+        assert!(late <= Duration::from_millis(250), "{late:?} behind");
     }
 }

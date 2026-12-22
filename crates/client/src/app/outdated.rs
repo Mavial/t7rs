@@ -123,17 +123,37 @@ mod tests {
 
     #[test]
     fn only_a_release_that_speaks_the_servers_protocol_is_offered() {
+        use crate::app::harness::{LARGE, disconnected, runtime, settle, shows, visible_strings};
+        const NONE_YET: &str = "No released version of T7 can join this server yet. It may run a build that hasn't \
+                                been released.";
+        const MANUAL: &str = "This build of T7 doesn't update itself. Install a newer one, then connect again.";
         let min = PROTOCOL_VERSION + 1;
-        let release = |protocol| Release { version: "0.12.0".into(), protocol };
-        assert_eq!(offer(false, Status::Ready(release(min)), min), Offer::Manual);
-        assert_eq!(offer(true, Status::Checking, min), Offer::Looking);
-        assert_eq!(offer(true, Status::Downloading(release(min)), min), Offer::Downloading("0.12.0".into()));
-        assert_eq!(offer(true, Status::Ready(release(min)), min), Offer::Restart("0.12.0".into()));
-        // Newer than this build but still too old for the server.
-        assert_eq!(offer(true, Status::Downloading(release(min - 1)), min), Offer::NoRelease);
-        assert_eq!(offer(true, Status::Ready(release(min - 1)), min), Offer::NoRelease);
-        assert_eq!(offer(true, Status::UpToDate, min), Offer::NoRelease);
-        assert_eq!(offer(true, Status::Failed("couldn't".into()), min), Offer::Failed("couldn't".into()));
+        let release = |protocol| Release { version: "0.13.0".into(), protocol };
+        let ready = "T7 0.13.0 is ready. T7 restarts with it and joins this server.";
+        for (status, says, button) in [
+            (None, MANUAL, None),
+            (Some(Status::Checking), "Looking for a newer version…", None),
+            (Some(Status::Downloading(release(min))), "Downloading T7 0.13.0…", None),
+            (Some(Status::Ready(release(min))), ready, Some("Restart and connect")),
+            (Some(Status::Ready(release(min + 1))), ready, Some("Restart and connect")),
+            // Newer than this build but still too old for the server.
+            (Some(Status::Downloading(release(min - 1))), NONE_YET, None),
+            (Some(Status::Ready(release(min - 1))), NONE_YET, None),
+            (Some(Status::UpToDate), NONE_YET, None),
+            (Some(Status::Failed("couldn't reach it".into())), "Couldn't reach it", Some("Try again")),
+        ] {
+            let mut app = disconnected();
+            app.outdated = Some(Outdated { address: "friday.example.com".into(), min_protocol: min });
+            if let Some(status) = status {
+                app.updater = Updater::showing(status);
+            }
+            let mut rt = runtime(app, LARGE);
+            settle(&mut rt);
+            assert!(shows(&rt, "friday.example.com needs a newer T7"));
+            assert!(shows(&rt, says), "{says}: {:?}", visible_strings(&rt));
+            assert_eq!(rt.find("dialog-outdated-submit").is_some(), button.is_some(), "{says}");
+            assert!(button.is_none_or(|button| shows(&rt, button)), "{says}");
+        }
     }
 
     #[test]

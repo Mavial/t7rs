@@ -18,5 +18,8 @@ tempfile = "3"
 # Bundled, so the server builds the same everywhere without a system SQLite.
 rusqlite = { version = "0.44", features = ["bundled"] }
 
+[dev-dependencies]
+fastrand = "2"
+
 [lints]
 workspace = true

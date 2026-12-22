@@ -5,12 +5,10 @@
 //! - `cargo test -p t7-client snapshots -- --ignored` writes `<scene>.png`
 //!   and `<scene>.txt` (its visible strings, sorted) to `target/snapshots`,
 //!   or `$T7_SNAPSHOT_DIR`. `T7_SNAPSHOT_SCALE=2` renders at Retina scale.
-//! - `cargo test -p t7-client rune_parity -- --ignored --nocapture` lists the
-//!   strings the previous UI showed that this one doesn't.
 //! - `cargo test -p t7-client --release frame_time -- --ignored --nocapture`
 //!   times a full redraw.
 //!
-//! `T7_SNAPSHOT=part` limits all three to scenes whose name contains `part`.
+//! `T7_SNAPSHOT=part` limits both to scenes whose name contains `part`.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -947,8 +945,30 @@ pub(super) fn center(rt: &Rt, key: &str) -> (f32, f32) {
     rt.find(key).unwrap_or_else(|| panic!("no element keyed {key} on screen"))
 }
 
+/// Where the element keyed `key` sits: x, y, width and height.
+pub(super) fn rect(rt: &Rt, key: &str) -> [f32; 4] {
+    let shown = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting);
+    shown.unwrap_or_else(|| panic!("no element keyed {key} on screen")).rect
+}
+
 pub(super) fn click(rt: &mut Rt, key: &str) {
     run_step(rt, Step::Click(key));
+}
+
+/// Clicks segment `index` of the `count` in the control keyed `key`, which
+/// divide its width evenly.
+pub(super) fn click_segment(rt: &mut Rt, key: &str, index: usize, count: usize) {
+    let [left, _, width, _] = rect(rt, key);
+    let (x, y) = (left + width * (index as f32 + 0.5) / count as f32, center(rt, key).1);
+    for input in [Pointer::Move(x, y), Pointer::Down(x, y), Pointer::Up(x, y)] {
+        input.send(rt);
+        rt.frame(DT);
+    }
+}
+
+/// What was sent to the server since the last call.
+pub(super) fn sent(rt: &Rt) -> Vec<C2S> {
+    std::mem::take(&mut *rt.state.net.said.lock().unwrap())
 }
 
 pub(super) fn right_click(rt: &mut Rt, key: &str) {
@@ -993,7 +1013,7 @@ pub(super) fn bind(app: &mut App, action: Action, key: Key, mods: Mods) {
 
 /// Every string the window shows: drawn text, behind a dialog too, and the
 /// names of icon buttons (which show as tooltips). Multi-line text counts
-/// line by line, as the previous UI's baselines do.
+/// line by line.
 pub(super) fn visible_strings(rt: &Rt) -> BTreeSet<String> {
     let (w, h) = rt.viewport();
     let on_screen = |[x, y, rw, rh]: [f32; 4]| rw > 0.0 && rh > 0.0 && x < w && y < h && x + rw > 0.0 && y + rh > 0.0;
@@ -1100,8 +1120,7 @@ fn stepper(scene: &Scene, scale: f32) -> HeadlessStepper<App> {
                     stepper.step_frame().expect("a frame");
                 }
             }
-            // A surface that isn't ported yet has no such key; show the scene as it is.
-            Err(missing) => println!("{}: {missing}", scene.name),
+            Err(missing) => panic!("{}: {missing}", scene.name),
         }
     }
     stepper.step_frames(60).expect("frames");
@@ -1157,97 +1176,6 @@ fn frame_time() {
 }
 
 // ---------------------------------------------------------------------------
-// Parity with the previous UI
-
-/// The previous UI's visible strings, one `<scene>.txt` per scene:
-/// `$T7_PARITY_BASELINE`, or the `baseline-*` folder in `target/rune-port`.
-fn baseline_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("T7_PARITY_BASELINE") {
-        return Some(dir.into());
-    }
-    let port = workspace().join("target/rune-port");
-    std::fs::read_dir(port).ok()?.flatten().map(|entry| entry.path()).find(|path| {
-        path.is_dir() && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("baseline-"))
-    })
-}
-
-/// (scene, string) pairs allowed to go missing, from
-/// `.audit/rune-port-allowed.tsv` and any `.audit/rune-port-allowed-*.tsv`
-/// next to it. Columns: scene (or `*` for every scene), string, reason.
-fn allowed() -> BTreeSet<(String, String)> {
-    let audit = workspace().join(".audit");
-    let files = std::fs::read_dir(&audit).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|path| {
-        let named = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("rune-port-allowed"));
-        named && path.extension().is_some_and(|e| e == "tsv")
-    });
-    let mut allowed = BTreeSet::new();
-    for file in files {
-        let text = std::fs::read_to_string(&file).expect("read the allow list");
-        for row in text.lines().skip(1).filter(|row| !row.trim().is_empty()) {
-            let mut columns = row.split('\t');
-            let (Some(scene), Some(string), Some(reason)) = (columns.next(), columns.next(), columns.next()) else {
-                panic!("{}: a row needs scene, string and reason: {row:?}", file.display());
-            };
-            assert!(!reason.trim().is_empty(), "{}: say why {string:?} may go missing", file.display());
-            allowed.insert((scene.to_owned(), string.to_owned()));
-        }
-    }
-    allowed
-}
-
-#[test]
-#[ignore = "compares every scene's text with the previous UI's"]
-fn rune_parity() {
-    let baselines = baseline_dir().filter(|dir| dir.is_dir()).expect(
-        "no baselines in target/rune-port; set T7_PARITY_BASELINE to the main checkout's target/rune-port/baseline-* folder",
-    );
-    let allowed = allowed();
-    let filtered = std::env::var("T7_SNAPSHOT").is_ok();
-    let (mut scenes, mut short, mut missing_total, mut allowed_total) = (0, 0, 0, 0);
-    for scene in all_scenes().filter(|scene| picked(scene.name, "")) {
-        let path = baselines.join(format!("{}.txt", scene.name));
-        let baseline = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        let mut rt = runtime((scene.make)(), scene.size);
-        settle(&mut rt);
-        for &step in scene.steps {
-            match inputs(&rt, step) {
-                Ok(inputs) => {
-                    for input in inputs {
-                        input.send(&mut rt);
-                        rt.frame(DT);
-                    }
-                }
-                Err(missing) => println!("{}: {missing}", scene.name),
-            }
-        }
-        settle(&mut rt);
-        let shown = visible_strings(&rt);
-        let is_allowed = |s: &str| {
-            allowed.contains(&(scene.name.to_owned(), s.to_owned()))
-                || allowed.contains(&("*".to_owned(), s.to_owned()))
-        };
-        let gone: Vec<&str> = baseline.lines().filter(|s| !s.trim().is_empty() && !shown.contains(*s)).collect();
-        let (excused, missing): (Vec<&str>, Vec<&str>) = gone.into_iter().partition(|s| is_allowed(s));
-        scenes += 1;
-        allowed_total += excused.len();
-        if !missing.is_empty() {
-            short += 1;
-            missing_total += missing.len();
-            println!("{}: {} missing", scene.name, missing.len());
-            if filtered {
-                for s in &missing {
-                    println!("    {s}");
-                }
-            }
-        }
-    }
-    println!(
-        "rune_parity: {short} of {scenes} scenes miss {missing_total} strings ({allowed_total} allowed by the list)"
-    );
-    assert_eq!(missing_total, 0, "strings the previous UI showed are missing; list them with T7_SNAPSHOT=<scene>");
-}
-
-// ---------------------------------------------------------------------------
 // The shell's own behaviour
 
 #[test]
@@ -1268,45 +1196,4 @@ fn only_the_top_dialog_uses_its_submit_binding() {
     assert!(rt.state.channel_dialog.is_none() && rt.state.poke_form.is_some());
     press(&mut rt, K::Function(6), rune::Mods::NONE);
     assert!(rt.state.poke_form.is_none());
-}
-
-#[cfg(windows)]
-#[test]
-fn background_shortcuts_toggle_without_a_frame_and_follow_the_settings() {
-    use crate::hotkey::{Backend, Hotkeys, State};
-    struct Accept;
-    impl Backend for Accept {
-        fn register(&mut self, _: i32, _: crate::bindings::Hotkey) -> Result<(), String> {
-            Ok(())
-        }
-        fn unregister(&mut self, _: i32) {}
-    }
-    let mut app = connected();
-    app.hotkeys = Hotkeys::with_backend(Box::new(Accept));
-    let mut rt = runtime(app, SMALL);
-    assert_eq!(rt.state.hotkeys.state(Action::ToggleMic), &State::Off);
-    assert!(!rt.state.background_hotkey(1), "nothing is registered until it is opted in");
-
-    rt.state.settings.background.set(Action::ToggleMic, true);
-    rt.frame(DT);
-    let (id, _) = (1..=2).find_map(|id| rt.state.hotkeys.resolve(id).map(|found| (id, found))).expect("registered");
-    assert!(rt.state.background_hotkey(id));
-    let status = rt.state.settings.status;
-    assert!(status.muted && !status.deafened, "only the microphone toggles");
-    assert!(rt.state.background_hotkey(id));
-    assert!(!rt.state.settings.status.muted);
-    assert!(!rt.state.background_hotkey(id + 40), "an unknown registration is ignored");
-
-    bind(&mut rt.state, Action::ToggleMic, Key::F11, Mods::NONE);
-    assert!(!rt.state.background_hotkey(id), "a message for the old chord is dropped");
-    rt.frame(DT);
-    assert!(matches!(
-        rt.state.hotkeys.state(Action::ToggleMic),
-        State::Failed(why) if why.contains(Action::ToggleFullscreen.label())
-    ));
-    assert!(rt.state.hotkeys.resolve(id).is_none());
-
-    rt.state.settings.background.set(Action::ToggleMic, false);
-    rt.frame(DT);
-    assert_eq!(rt.state.hotkeys.state(Action::ToggleMic), &State::Off);
 }

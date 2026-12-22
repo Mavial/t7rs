@@ -817,94 +817,103 @@ impl Target {
 
 #[cfg(test)]
 mod tests {
+    use t7_proto::{Chat, Content, Edited, Message, S2C};
+
     use super::super::harness;
     use super::*;
 
-    fn at(day: u32, hour: u32, minute: u32) -> NaiveDateTime {
-        NaiveDate::from_ymd_opt(2026, 11, day).unwrap().and_hms_opt(hour, minute, 0).unwrap()
-    }
-
-    fn msg(from: u8, name: &str) -> LineKind {
-        LineKind::Msg { name: name.into(), post: post(Identity([from; 32])) }
-    }
-
-    fn post(author: Identity) -> Post {
-        Post { id: 0, author, mine: false, chat: t7_proto::Chat::Server, text: Some(String::new()) }
-    }
-
-    fn shape(lines: &[Line]) -> Vec<(&'static str, usize)> {
-        entries(lines)
-            .map(|e| match e {
-                Entry::Day(_) => ("day", 0),
-                Entry::Said { lines, .. } => ("said", lines.len()),
-                Entry::Note(_) => ("note", 1),
-            })
-            .collect()
-    }
-
-    #[test]
-    fn groups_one_persons_messages_in_a_row() {
-        let lines = [
-            Line::new(at(24, 20, 14), LineKind::System, "You joined Games".into()),
-            Line::new(at(24, 20, 14), msg(2, "Marta"), "hey!".into()),
-            Line::new(at(24, 20, 15), msg(3, "Kenji"), "my mic is acting up".into()),
-            Line::new(at(24, 20, 15), msg(3, "Kenji"), "can someone check?".into()),
-            Line::new(at(24, 20, 16), LineKind::Error, "Couldn't open the microphone".into()),
-            Line::new(at(24, 20, 17), msg(3, "Kenji"), "back".into()),
-        ];
-        assert_eq!(shape(&lines), [("day", 0), ("note", 1), ("said", 1), ("said", 2), ("note", 1), ("said", 1)]);
-    }
-
-    #[test]
-    fn groups_text_and_attachments_by_identity() {
-        use t7_proto::files::{Attachment, Cursor};
-        let at = at(24, 20, 14);
-        let file = |author| {
-            Line::new(
-                at,
-                LineKind::File(ChannelFile {
-                    channel: 1,
-                    attachment: Attachment {
-                        key: Cursor { posted_ms: 0, id: [0; 16] },
-                        author,
-                        nickname: "Marta".into(),
-                        name: "photo.png".into(),
-                        size: 1,
-                        caption: String::new(),
-                    },
-                }),
-                String::new(),
-            )
+    /// What the chat shows, from the top: each day line's label, and each run
+    /// of messages under one name as how many it holds.
+    fn log(rt: &harness::Rt) -> Vec<String> {
+        let mut shown: Vec<(String, Vec<String>)> = Vec::new();
+        for e in rt.elements().iter().filter(|e| e.path.contains("chat-scroll")) {
+            let key = e.key.as_deref().unwrap_or_default();
+            let message = key.strip_prefix("message-").is_some_and(|id| id.parse::<u64>().is_ok());
+            if let Some(day) = key.strip_prefix("day-") {
+                shown.push((day.to_owned(), Vec::new()));
+            } else if key.starts_with("said-") {
+                shown.push((String::new(), Vec::new()));
+            } else if message || key.starts_with("file-") && key.matches('-').count() == 2 {
+                shown.last_mut().expect("a message is in a run").1.push(key.to_owned());
+            }
+        }
+        let count = |mut held: Vec<String>| {
+            held.dedup();
+            held.len().to_string()
         };
-        let author = Identity([7; 32]);
-        let text = LineKind::Msg { name: "Marta".into(), post: post(author) };
-        let lines = [Line::new(at, text, "Here it is".into()), file(author), file(Identity([8; 32]))];
-        assert_eq!(shape(&lines), [("day", 0), ("said", 2), ("said", 1)]);
+        shown.into_iter().map(|(day, held)| if held.is_empty() { day } else { count(held) }).collect()
     }
 
     #[test]
-    fn a_pause_or_a_new_day_starts_a_new_group() {
-        let lines = [
-            Line::new(at(23, 23, 50), msg(2, "Marta"), "late".into()),
-            Line::new(at(23, 23, 52), msg(2, "Marta"), "still here".into()),
-            Line::new(at(23, 23, 58), msg(2, "Marta"), "after a pause".into()),
-            Line::new(at(24, 0, 1), msg(2, "Marta"), "past midnight".into()),
+    fn one_persons_messages_run_together_until_a_pause_a_new_day_or_someone_else() {
+        use t7_proto::files::Attachment;
+        use t7_proto::files::Cursor;
+        let day = |d| NaiveDate::from_ymd_opt(2026, 11, d).unwrap();
+        let today = chrono::Local::now().date_naive();
+        let mut id = 100;
+        let mut line = |day: NaiveDate, time: &str, kind: LineKind, text: &str| {
+            let time = chrono::NaiveTime::parse_from_str(time, "%H:%M").unwrap();
+            id += 1;
+            let mut line = Line::new(day.and_time(time), kind, text.to_owned());
+            match &mut line.kind {
+                LineKind::Msg { post, .. } => post.id = id,
+                LineKind::File(file) => file.attachment.key.id = [id as u8; 16],
+                LineKind::System | LineKind::Error => {}
+            }
+            line
+        };
+        let says = |who: u8, name: &str| {
+            let author = Identity([who; 32]);
+            let post = Post { id: 0, author, mine: false, chat: Chat::Channel(2), text: Some(String::new()) };
+            LineKind::Msg { name: name.into(), post }
+        };
+        let posts = |who: u8, name: &str| {
+            let key = Cursor { posted_ms: 0, id: [0; 16] };
+            let (author, nickname) = (Identity([who; 32]), name.to_owned());
+            let (name, caption) = ("notes.pdf".into(), String::new());
+            let attachment = Attachment { key, author, nickname, name, size: 1, caption };
+            LineKind::File(ChannelFile { channel: 2, attachment })
+        };
+        let mut app = harness::connected();
+        app.file_event(t7_proto::files::Event::Access { readable: vec![2], can_post_here: true });
+        app.tabs[1].lines = vec![
+            line(day(20), "23:40", says(2, "Marta"), "late"),
+            line(day(20), "23:42", says(2, "Marta"), "still here"),
+            line(day(20), "23:58", says(2, "Marta"), "after a pause"),
+            line(day(21), "00:01", says(2, "Marta"), "past midnight"),
+            line(today.pred_opt().unwrap(), "20:14", LineKind::System, "You joined Games"),
+            line(today.pred_opt().unwrap(), "20:14", says(2, "Marta"), "hey!"),
+            line(today.pred_opt().unwrap(), "20:15", says(3, "Kenji"), "my mic is acting up"),
+            line(today.pred_opt().unwrap(), "20:15", says(3, "Kenji"), "can someone check?"),
+            line(today.pred_opt().unwrap(), "20:16", LineKind::Error, "Couldn't open the microphone"),
+            line(today.pred_opt().unwrap(), "20:17", says(3, "Kenji"), "back"),
+            line(today, "00:00", says(2, "Marta"), "Here it is"),
+            line(today, "00:00", posts(2, "Marta"), ""),
+            line(today, "00:00", posts(8, "Marta"), "from someone else called Marta"),
+            line(today, "00:00", says(3, "Kenji"), "http://127.0.0.1:9/a-picture-shows-under-it.png"),
+            line(today, "00:00", says(3, "Kenji"), "funny"),
         ];
-        assert_eq!(shape(&lines), [("day", 0), ("said", 2), ("said", 1), ("day", 0), ("said", 1)]);
-    }
-
-    #[test]
-    fn days_read_as_people_say_them() {
-        let today = NaiveDate::from_ymd_opt(2026, 11, 24).unwrap();
-        assert_eq!(day_label(today, today), "Today");
-        assert_eq!(day_label(today.pred_opt().unwrap(), today), "Yesterday");
-        assert_eq!(day_label(NaiveDate::from_ymd_opt(2026, 11, 20).unwrap(), today), "Friday, 20 November");
-    }
-
-    /// Where the element keyed `key` sits: x, y, width and height.
-    fn rect(rt: &harness::Rt, key: &str) -> [f32; 4] {
-        let shown = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting);
-        shown.unwrap_or_else(|| panic!("no element keyed {key} on screen")).rect
+        let mut rt = harness::runtime(app, (1100.0, 1600.0));
+        harness::settle(&mut rt);
+        assert_eq!(
+            log(&rt),
+            [
+                "Friday, 20 November",
+                "2",
+                "1",
+                "Saturday, 21 November",
+                "1",
+                "Yesterday",
+                "1",
+                "2",
+                "1",
+                "Today",
+                "2",
+                "1",
+                "1",
+                "1"
+            ]
+        );
     }
 
     #[test]
@@ -922,7 +931,7 @@ mod tests {
                 let elements = rt.elements();
                 let line = elements.iter().find(|e| e.path.contains(COMPOSER) && e.role == "textbox" && e.focused);
                 let [_, y, _, h] = line.expect("the composer's text line").rect;
-                let [_, send_y, _, send_h] = rect(&rt, SEND_BUTTON);
+                let [_, send_y, _, send_h] = harness::rect(&rt, SEND_BUTTON);
                 let offset = (y + h / 2.0) - (send_y + send_h / 2.0);
                 assert!(offset.abs() <= 1.0, "{draft:?} at {scale}x: vertical offset {offset}");
             }
@@ -937,7 +946,7 @@ mod tests {
                 let draft = draft.to_owned();
                 rt.update(move |app: &mut App, _tx: &mut Tx| app.input = rune::TextEdit::new(draft));
                 harness::settle(&mut rt);
-                rect(&rt, COMPOSER)[3]
+                harness::rect(&rt, COMPOSER)[3]
             };
             let empty = height("");
             let medium = height("```python\nfor i in range(10):\n    print(i)\n    print(i + 1)\n");
@@ -995,5 +1004,100 @@ mod tests {
         harness::type_text(&mut rt, "!");
         let text = rt.state.editing.as_ref().map(|e| e.text.text.as_str());
         assert_eq!(text, Some("two minutes, grabbing a drink!"), "the editor has the keys once it opens");
+    }
+
+    #[test]
+    fn a_message_goes_out_up_to_the_longest_the_server_takes() {
+        let mut rt = harness::runtime(harness::connected(), harness::LARGE);
+        for (length, goes) in [(t7_proto::MAX_TEXT_LEN + 1, false), (t7_proto::MAX_TEXT_LEN, true)] {
+            let text = "é".repeat(length);
+            let draft = text.clone();
+            rt.update(move |app: &mut App, _| app.input = widgets::with_caret(rune::TextEdit::new(draft)));
+            harness::settle(&mut rt);
+            harness::sent(&rt);
+            harness::press(&mut rt, Key::Enter, Mods::NONE);
+            let kept = if goes { String::new() } else { text.clone() };
+            assert_eq!(rt.state.input.text, kept, "{length}: one that is too long stays to be cut");
+            let message = goes.then_some(C2S::SendText { target: TextTarget::Channel, text });
+            assert_eq!(harness::sent(&rt), Vec::from_iter(message), "{length}");
+        }
+    }
+
+    #[test]
+    fn a_tab_counts_what_came_while_another_was_open() {
+        let mut rt = harness::runtime(harness::connected(), harness::LARGE);
+        harness::settle(&mut rt);
+        let counted = |rt: &harness::Rt, tab: usize| {
+            let tab = format!("tab-{tab}");
+            let mut texts =
+                rt.elements().into_iter().filter(|e| !e.exiting && e.path.contains(&tab)).filter_map(|e| e.text);
+            texts.find_map(|text| text.parse::<u32>().ok())
+        };
+        assert_eq!([0, 1, 2].map(|tab| counted(&rt, tab)), [Some(3), None, Some(1)], "as the fixture has them");
+        rt.update(|app: &mut App, _| app.on_poked(2, String::new()));
+        harness::settle(&mut rt);
+        assert_eq!(counted(&rt, 0), Some(4));
+        harness::click(&mut rt, "tab-0");
+        harness::settle(&mut rt);
+        assert_eq!([0, 1, 2].map(|tab| counted(&rt, tab)), [None, None, Some(1)], "read once it is open");
+        harness::click(&mut rt, "tab-1");
+        harness::settle(&mut rt);
+        assert_eq!(counted(&rt, 0), None);
+    }
+
+    /// Messages `ids` of Games as the server hands them out.
+    fn history(ids: std::ops::Range<u64>, before: Option<u64>, more: bool) -> S2C {
+        let message = |id| Message {
+            id,
+            author: Identity([2; 32]),
+            nickname: "Marta".into(),
+            sent_ms: id * 1000,
+            content: Content::Text(format!("number {id}")),
+            edited: Edited::Never,
+        };
+        S2C::History { chat: Chat::Channel(2), before, messages: ids.map(message).collect(), more }
+    }
+
+    fn ids(app: &App) -> Vec<u64> {
+        app.tabs[1].lines.iter().filter_map(Line::message_id).collect()
+    }
+
+    #[test]
+    fn a_long_chat_lets_go_of_its_oldest_lines() {
+        let mut app = harness::connected();
+        app.tabs[1].lines.clear();
+        // Looking for an old message brought in more than the chat holds.
+        app.on_message(history(300..1500, None, false));
+        assert_eq!(app.tabs[1].backlog, Backlog::Complete);
+        app.push(1, LineKind::System, "Ola joined Games");
+        assert_eq!(ids(&app), (501..1500).collect::<Vec<_>>(), "999 messages and that line");
+        assert_eq!(app.tabs[1].backlog, Backlog::Partial, "the server still has the others");
+    }
+
+    #[test]
+    fn earlier_messages_come_in_above_and_the_top_one_stays_in_view() {
+        let mut app = harness::connected();
+        app.tabs[1].lines.clear();
+        app.on_message(history(100..150, None, true));
+        let mut rt = harness::runtime(app, harness::LARGE);
+        harness::settle(&mut rt);
+        // Frames as the window draws them: `settle` would snap the log back to
+        // its bottom, which only a test can do.
+        let draw = |rt: &mut harness::Rt| {
+            for _ in 0..30 {
+                rt.frame(harness::DT);
+            }
+        };
+        rt.update(|_, tx| tx.scroll_into_view("chat-earlier"));
+        draw(&mut rt);
+        harness::sent(&rt);
+        harness::click(&mut rt, "chat-earlier");
+        assert_eq!(harness::sent(&rt), [C2S::History { chat: Chat::Channel(2), before: Some(100) }]);
+        rt.update(|app: &mut App, _| app.on_message(history(50..100, Some(100), true)));
+        draw(&mut rt);
+        assert_eq!(ids(&rt.state), (50..150).collect::<Vec<_>>());
+        let [_, top, _, height] = harness::rect(&rt, "chat-scroll");
+        let [_, y, _, h] = harness::rect(&rt, &widgets::key::message(100));
+        assert!(y >= top && y + h <= top + height, "{y}+{h} in {top}+{height}");
     }
 }

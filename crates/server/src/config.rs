@@ -139,24 +139,3 @@ impl Config {
         Some(self.password.as_str()).filter(|p| !p.is_empty())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::channels::Channels;
-
-    #[test]
-    fn default_config_builds_a_channel_tree() {
-        let cfg: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
-        assert_eq!(cfg.bind, "0.0.0.0:9988");
-        let channels = Channels::from_config(&cfg.channels).unwrap();
-        let all: Vec<_> = t7_proto::perms::ChannelTree::channels(&channels).collect();
-        assert_eq!(all.len(), 7);
-        assert_eq!(channels.get(channels.default_id()).unwrap().name, "Lobby");
-        let squad = all.iter().find(|c| c.name == "Squad 2").unwrap();
-        assert_eq!(channels.get(squad.parent.unwrap()).unwrap().name, "Gaming");
-        assert_eq!(squad.max_clients, Some(5));
-        // Saving and reloading keeps the tree.
-        assert_eq!(Channels::from_config(&channels.to_config()).unwrap().to_config(), channels.to_config());
-    }
-}

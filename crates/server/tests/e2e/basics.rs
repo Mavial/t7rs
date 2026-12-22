@@ -5,7 +5,7 @@ use std::time::Duration;
 use t7_proto::*;
 use t7_server::config::DEFAULT_CONFIG;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 
 use crate::editing::text;
 use crate::harness::{Got, HOME, TestClient, Voice, key, rejected, start};
@@ -140,7 +140,7 @@ async fn voice_is_routed_encrypted_within_the_channel() {
 }
 
 #[tokio::test]
-async fn pokes_and_protocol_versions() {
+async fn pokes_reach_the_person_they_are_for() {
     let addr = start(DEFAULT_CONFIG).await;
     let (mut a, wa) = TestClient::connect(addr, "a", None).await;
     let (mut b, wb) = TestClient::connect(addr, "b", None).await;
@@ -157,11 +157,6 @@ async fn pokes_and_protocol_versions() {
 
     a.send(C2S::Poke { target: *b_id, message: "x".repeat(MAX_POKE_LEN + 1) }).await;
     assert!(matches!(a.recv().await, S2C::Error { .. }));
-
-    let (_, too_old) = TestClient::connect_as(addr, "old", None, MIN_PROTOCOL_VERSION - 1).await;
-    assert!(matches!(too_old, S2C::Rejected { ref reason } if reason.contains("update your T7")));
-    let (_, too_new) = TestClient::connect_as(addr, "future", None, PROTOCOL_VERSION + 1).await;
-    assert!(matches!(too_new, S2C::Rejected { ref reason } if reason.contains("server needs an update")));
 }
 
 #[tokio::test]
@@ -193,20 +188,71 @@ async fn clients_without_tls_are_told_to_update() {
     assert!(matches!(welcome, S2C::Welcome { .. }));
 }
 
+/// A network may cut a stream anywhere, also inside the two bytes that tell a
+/// TLS client from one before TLS.
 #[tokio::test]
-async fn hellos_from_other_protocols_are_refused_by_their_protocol() {
+async fn a_first_byte_that_comes_alone_is_still_tls() {
+    let addr = start(DEFAULT_CONFIG).await;
+    let slow = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_addr = slow.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut client, _) = slow.accept().await.unwrap();
+        let mut server = TcpStream::connect(addr).await.unwrap();
+        server.set_nodelay(true).unwrap();
+        server.write_u8(client.read_u8().await.unwrap()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+    });
+    let (_, welcome) = TestClient::connect(slow_addr, "patient", None).await;
+    assert!(matches!(welcome, S2C::Welcome { .. }), "{welcome:?}");
+}
+
+#[tokio::test]
+async fn every_other_protocol_hears_who_needs_the_update() {
     let addr = start(DEFAULT_CONFIG).await;
     // Another protocol's Hello: the protocol first, then fields this one lacks.
     #[derive(serde::Serialize)]
     enum OtherC2S {
         Hello { protocol: u16, features: Vec<String> },
     }
-    for (protocol, says) in [(PROTOCOL_VERSION + 1, "this server needs an update"), (10, "please update your T7")] {
+    for protocol in (0..MIN_PROTOCOL_VERSION).chain([PROTOCOL_VERSION + 1, u16::MAX]) {
         let mut client = TestClient::open(addr, HOME).await;
         client.send_raw(&OtherC2S::Hello { protocol, features: vec!["voice".into()] }).await;
         let reply = client.recv().await;
-        assert!(matches!(reply, S2C::Rejected { ref reason } if reason.contains(says)), "{reply:?}");
+        if (UPDATE_REQUIRED_SINCE..MIN_PROTOCOL_VERSION).contains(&protocol) {
+            assert_eq!(reply, S2C::UpdateRequired { min_protocol: MIN_PROTOCOL_VERSION });
+        } else {
+            let old = protocol < MIN_PROTOCOL_VERSION;
+            let says = if old { "please update your T7" } else { "this server needs an update" };
+            assert!(rejected(&reply).contains(says), "protocol {protocol}: {reply:?}");
+        }
         client.closed().await;
+    }
+}
+
+#[tokio::test]
+async fn a_message_too_large_ends_only_its_senders_connection() {
+    let addr = start(DEFAULT_CONFIG).await;
+    let (mut a, _) = TestClient::connect(addr, "a", None).await;
+    let (mut b, _) = TestClient::connect(addr, "b", None).await;
+    a.send_raw(&"x".repeat(MAX_FRAME_LEN + 1)).await;
+    a.closed().await;
+    b.until(|m| matches!(m, S2C::ClientLeft { .. })).await;
+    b.sync().await;
+}
+
+#[tokio::test]
+async fn nicknames_are_tidied_or_refused() {
+    let addr = start(DEFAULT_CONFIG).await;
+    let longest = "x".repeat(MAX_NICKNAME_LEN);
+    for (asked, got) in [("  bob \n", "bob"), (longest.as_str(), longest.as_str())] {
+        let (_, welcome) = TestClient::connect(addr, asked, None).await;
+        let S2C::Welcome { your_id, clients, .. } = welcome else { panic!("{welcome:?}") };
+        assert_eq!(clients.iter().find(|c| c.id == your_id).unwrap().nickname, got);
+    }
+    for asked in ["   ", &format!("{longest}x")] {
+        let (_, reply) = TestClient::connect(addr, asked, None).await;
+        assert!(rejected(&reply).contains("nickname"), "{asked:?}: {reply:?}");
     }
 }
 
@@ -221,6 +267,12 @@ async fn identities_are_proven_on_each_connection() {
     let c = TestClient::open(addr, HOME).await;
     let forged = key("mallory").prove(&[0; 32]);
     let (_, reply) = c.hello("mallory", None, PROTOCOL_VERSION, forged).await;
+    assert!(rejected(&reply).contains("identity proof"), "{reply:?}");
+
+    // Someone else's public key, signed for with one's own.
+    let c = TestClient::open(addr, HOME).await;
+    let stolen = IdentityProof { public_key: key("alice").identity().0, ..key("mallory").prove(&c.exporter) };
+    let (_, reply) = c.hello("alice", None, PROTOCOL_VERSION, stolen).await;
     assert!(rejected(&reply).contains("identity proof"), "{reply:?}");
 
     // A real proof, but from another connection.

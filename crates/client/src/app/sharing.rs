@@ -396,6 +396,73 @@ mod tests {
         assert_eq!(tiles(&rt, &[2, 3, 5]), grid, "Show all goes back");
     }
 
+    /// Every number of screens, side by side and with one shown large, in
+    /// windows from the smallest it goes to a whole display, and full screen:
+    /// each screen shown is inside the window, none covers another, and the
+    /// large one is the largest.
+    #[test]
+    fn screens_never_overlap_or_leave_the_window() {
+        const EVERYONE: [ClientId; 4] = [2, 3, 4, 5];
+        for count in 1..=EVERYONE.len() {
+            let watched = &EVERYONE[..count];
+            for (width, height) in [(480.0, 270.0), (960.0, 540.0), (700.0, 1000.0), (1920.0, 1080.0)] {
+                for (large, full_screen) in [(false, false), (true, false), (true, true)] {
+                    let mut rt = screens(watched);
+                    if large && count > 1 {
+                        harness::click(&mut rt, "screen-3");
+                    }
+                    rt.set_viewport((width, height), 1.0);
+                    rt.set_full_screen(full_screen);
+                    harness::settle(&mut rt);
+                    let case = format!("{count} at {width}x{height}, large {large}, full screen {full_screen}");
+                    let shown: Vec<_> = watched.iter().filter_map(|&s| Some((s, tile(&rt, s)?))).collect();
+                    for (n, &(sharer, [x, y, w, h])) in shown.iter().enumerate() {
+                        assert!(w > 0.0 && h > 0.0, "{case}: {sharer} has no room");
+                        assert!(
+                            x >= 0.0 && y >= 0.0 && x + w <= width && y + h <= height,
+                            "{case}: {sharer} sticks out"
+                        );
+                        for &(other, [ox, oy, ow, oh]) in &shown[..n] {
+                            let apart = x >= ox + ow || ox >= x + w || y >= oy + oh || oy >= y + h;
+                            assert!(apart, "{case}: {sharer} covers {other}");
+                        }
+                    }
+                    // The others keep their strip where there is room for one.
+                    let alone = large && count > 1 && (full_screen || height < 300.0);
+                    if alone {
+                        assert_eq!(shown, [(3, [0.0, 0.0, width, height])], "{case}: it has the window to itself");
+                    } else {
+                        assert_eq!(shown.len(), count, "{case}: everyone is on screen");
+                    }
+                    if large && count > 1 {
+                        let area = |sharer| shown.iter().find(|s| s.0 == sharer).map_or(0.0, |(_, [.., w, h])| w * h);
+                        assert!(watched.iter().all(|&s| s == 3 || area(s) < area(3)), "{case}: 3 is the largest");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The Screens window has keys of its own, and follows the settings.
+    #[test]
+    fn its_keys_enter_and_leave_full_screen() {
+        use crate::bindings::Action;
+        use rune::{Key as K, Mods as M};
+        let mut rt = screens(&[2]);
+        // What the key asks of the system; Rune gives the type no public name.
+        let press = |rt: &mut Rt, key: K| {
+            harness::press(rt, key, M::NONE);
+            rt.core_mut().take_full_screen_request().map(|asked| format!("{asked:?}"))
+        };
+        assert_eq!(press(&mut rt, K::Function(11)).as_deref(), Some("Toggle"));
+        assert_eq!(press(&mut rt, K::Escape).as_deref(), Some("Set(false)"));
+        assert_eq!(press(&mut rt, K::Function(6)), None);
+
+        harness::bind(&mut rt.state, Action::ExitFullscreen, crate::keys::Key::F6, crate::keys::Mods::NONE);
+        assert_eq!(press(&mut rt, K::Escape), None, "Escape is no longer bound");
+        assert_eq!(press(&mut rt, K::Function(6)).as_deref(), Some("Set(false)"));
+    }
+
     #[test]
     fn screens_come_and_go_with_what_you_watch() {
         let mut rt = screens(&[2]);

@@ -350,9 +350,6 @@ impl App {
 
     /// Registers the background shortcuts the settings ask for; true when one changed.
     pub(crate) fn sync_hotkeys(&mut self) -> bool {
-        if !cfg!(windows) {
-            return false;
-        }
         let recording = self.capturing_binding();
         let settings = &self.settings;
         self.hotkeys.sync(|action| Self::hotkey_want(settings, recording, action))

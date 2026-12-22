@@ -111,6 +111,7 @@ fn every_drop_matches_the_server() {
                             Zone::After => at.checked_sub(1).and_then(|i| row.get(i)),
                             Zone::Into => {
                                 assert_eq!(server.get(dragged).unwrap().parent, Some(hovered), "{case}");
+                                assert_eq!(row.last(), Some(&dragged), "{case} lands last in it");
                                 continue;
                             }
                         };
@@ -122,7 +123,10 @@ fn every_drop_matches_the_server() {
                         assert!(same(refusal, err), "{case}: client {refusal:?}, server {err:?}");
                     }
                     Outcome::Nothing => {
-                        if dragged != hovered && zone != Zone::Into {
+                        if zone == Zone::Into && dragged != hovered {
+                            let last = siblings(&start, Some(hovered)).last() == Some(&dragged);
+                            assert!(last, "{case} does nothing only where it already is");
+                        } else if dragged != hovered {
                             let row = siblings(&start, before[&hovered].parent);
                             let [d, h] = [dragged, hovered].map(|c| row.iter().position(|&s| s == c));
                             let beside = match zone {

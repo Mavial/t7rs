@@ -5,8 +5,7 @@ use t7_proto::*;
 use t7_server::config::DEFAULT_CONFIG;
 
 use crate::harness::{
-    HOME, TestClient, assign, claim, claim_token, data_dir, error, id_of, key, rejected, start, start_in, start_owned,
-    welcomed_id,
+    HOME, TestClient, assign, claim, claim_token, data_dir, error, id_of, key, start_in, start_owned, welcomed_id,
 };
 
 fn may_in(welcome: &S2C, channel: ChannelId) -> Perms {
@@ -21,6 +20,10 @@ async fn the_first_to_claim_owns_the_server() {
     let (mut alice, wa) = TestClient::connect(addr, "alice", None).await;
     let (mut bob, wb) = TestClient::connect(addr, "bob", None).await;
     let token = claim_token(&dir);
+    let elsewhere = data_dir("claim-elsewhere");
+    let (other_server, _) = start_in(DEFAULT_CONFIG, Some(elsewhere.to_path_buf())).await;
+    TestClient::connect(other_server, "alice", None).await;
+    assert!(token.len() == 32 && token != claim_token(&elsewhere), "nobody can guess {token}");
     let alice_id = welcomed_id(&wa);
     let S2C::Welcome { permissions, .. } = &wb else { unreachable!() };
     assert!(!permissions.server.has(Perm::ManageRoles));
@@ -53,17 +56,9 @@ async fn the_first_to_claim_owns_the_server() {
     let (mut bob, _) = TestClient::connect(addr, "bob", None).await;
     bob.send(C2S::ClaimOwnership { token }).await;
     assert!(error(&mut bob).await.contains("already used"));
+    let saved = std::fs::read_to_string(dir.join("roles.toml")).unwrap();
+    assert!(!saved.contains("claim_token"), "a new one appeared: {saved}");
     task.abort();
-}
-
-/// The last protocol before roles.
-const BEFORE_ROLES: u16 = 5;
-
-#[tokio::test]
-async fn clients_from_before_roles_are_told_to_update() {
-    let addr = start(DEFAULT_CONFIG).await;
-    let (_, reply) = TestClient::connect_as(addr, "old", None, BEFORE_ROLES).await;
-    assert!(rejected(&reply).contains("please update your T7"), "{reply:?}");
 }
 
 #[tokio::test]
@@ -226,5 +221,9 @@ async fn an_owner_reset_hands_the_server_to_the_next_claimer() {
     let new_id = welcomed_id(&welcome);
     let owner = S2C::ClientRole { id: new_id, role: Some("Owner".into()) };
     assert_eq!(old.until(|m| matches!(m, S2C::ClientRole { id, .. } if *id == new_id)).await, owner);
+    let S2C::Roles(roles) = new.until(|m| matches!(m, S2C::Roles(_))).await else { unreachable!() };
+    assert_eq!(roles.owner, Some(key("newcomer").identity()));
+    let listed = |nick: &str| roles.members.get(&key(nick).identity()).map(|m| (m.nickname.as_str(), m.roles.len()));
+    assert_eq!((listed("newcomer"), listed("admin")), (Some(("newcomer", 0)), None), "{roles:?}");
     task.abort();
 }

@@ -13,7 +13,7 @@ use crate::harness::{
     start_owned, welcomed_id,
 };
 
-async fn history(c: &mut TestClient, chat: Chat, before: Option<MessageId>) -> (Vec<Message>, bool) {
+pub(crate) async fn history(c: &mut TestClient, chat: Chat, before: Option<MessageId>) -> (Vec<Message>, bool) {
     c.send(C2S::History { chat, before }).await;
     match c.until(|m| matches!(m, S2C::History { .. })).await {
         S2C::History { chat: got, before: asked, messages, more } => {
@@ -111,6 +111,63 @@ async fn history_is_only_for_those_who_could_hear_it() {
     owner.send(C2S::DeleteChannel { id: staff }).await;
     owner.until(|m| *m == S2C::ClientMoved { id: owner_id, channel: lobby }).await;
     assert_eq!(texts(&history(&mut alice, Chat::Server, None).await.0), ["hello all"], "nor once Staff is gone");
+}
+
+#[tokio::test]
+async fn reading_back_page_by_page_gives_everyone_what_they_heard() {
+    let (addr, mut owner, owner_id, channels) = start_owned("history-pages", HOME).await;
+    let lobby = id_of(&channels, "Lobby");
+    let (mut eve, _) = TestClient::connect(addr, "eve", None).await;
+    owner.send(new_channel("Staff", None, ChannelKind::Voice)).await;
+    let staff = id_of(&owner.channels().await, "Staff");
+    owner.send(set(staff, RoleId::EVERYONE, &[], &[Perm::View])).await;
+    owner.sync().await;
+    eve.sync().await;
+
+    // Each connection may say a few things at once: one in Staff, which eve
+    // doesn't hear, then one in the Lobby. Some are as long as they come.
+    let (mut owner_heard, mut eve_heard) = (Vec::new(), Vec::new());
+    let heard = |messages: Vec<S2C>| {
+        messages.into_iter().filter_map(|m| match m {
+            S2C::Said { message, .. } => Some(message),
+            _ => None,
+        })
+    };
+    for crowd in 0..15 {
+        let nick = format!("admin {crowd}");
+        let (mut staffer, _) = TestClient::connect_from(addr, HOME, &nick, &key("admin")).await;
+        let (mut guest, _) = TestClient::connect(addr, &format!("guest {crowd}"), None).await;
+        staffer.send(C2S::JoinChannel { channel: staff, password: None }).await;
+        staffer.sync().await;
+        for n in 0..8 {
+            let long = if n % 4 == 0 || crowd > 10 { "\u{1f3b5}".repeat(MAX_TEXT_LEN - 10) } else { String::new() };
+            for c in [&mut staffer, &mut guest] {
+                c.send(C2S::SendText { target: TextTarget::Server, text: format!("{crowd}/{n}{long}") }).await;
+                c.sync().await;
+            }
+        }
+        owner_heard.extend(heard(owner.sync().await));
+        eve_heard.extend(heard(eve.sync().await));
+    }
+    assert_eq!((owner_heard.len(), eve_heard.len()), (240, 120));
+
+    owner.send(C2S::JoinChannel { channel: lobby, password: None }).await;
+    owner.until(|m| *m == S2C::ClientMoved { id: owner_id, channel: lobby }).await;
+    for (reader, live) in [(&mut owner, owner_heard), (&mut eve, eve_heard)] {
+        let (mut read, mut before) = (Vec::new(), None);
+        loop {
+            // Refilled at four pages a second after the first eight.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let (page, more) = history(reader, Chat::Server, before).await;
+            assert!((1..=50).contains(&page.len()), "a page of {}", page.len());
+            before = Some(page[0].id);
+            read.splice(0..0, page);
+            if !more {
+                break;
+            }
+        }
+        assert_eq!(read, live);
+    }
 }
 
 /// A Lobby, and a Staff category that only moderators see.

@@ -738,12 +738,37 @@ fn held(why: &str, icon: Icon) -> El {
 #[cfg(test)]
 mod tests {
     use rune::{Env, Runtime, TitlebarAction};
+    use t7_proto::C2S;
 
     use super::super::harness;
     use super::*;
 
     fn rect(rt: &Runtime<App>, key: &str) -> [f32; 4] {
         rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("no {key}")).rect
+    }
+
+    #[test]
+    fn the_voice_buttons_and_away_tell_the_server() {
+        let mut rt = harness::runtime(harness::connected(), harness::LARGE);
+        harness::settle(&mut rt);
+        harness::sent(&rt);
+        let mut status = ClientStatus::default();
+        for button in ["mic", "sound", "menu-you-away", "mic", "menu-you-away", "sound"] {
+            if button == "menu-you-away" {
+                harness::click(&mut rt, "your-menu");
+                harness::settle(&mut rt);
+            }
+            harness::click(&mut rt, button);
+            harness::settle(&mut rt);
+            let changed = match button {
+                "mic" => &mut status.muted,
+                "sound" => &mut status.deafened,
+                _ => &mut status.away,
+            };
+            *changed = !*changed;
+            assert_eq!(harness::sent(&rt), [C2S::SetStatus(status)], "{button}");
+            assert_eq!(rt.state.settings.status, status, "{button}");
+        }
     }
 
     /// T7's window as a Mac draws it, on any system.
