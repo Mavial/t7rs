@@ -324,7 +324,6 @@ fn still(still: Option<&rune::Pixels>, watched: bool) -> El {
     let frame = if let Some(still) = still {
         frame.fill(Color::BLACK).pixels_fit(still, SurfaceFit::Fill)
     } else {
-        // A dark screen, on the pane and on a card alike.
         let screen = widgets::icon(&icons::SCREEN, 24.0, c.icon_faint);
         frame.fill(c.bg_deep).border(1.0, c.border_muted).center().child(screen)
     };

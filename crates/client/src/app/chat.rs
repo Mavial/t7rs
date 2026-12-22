@@ -474,7 +474,6 @@ pub(super) fn chat_log(app: &App, ui: &mut Ui) -> El {
         }));
     }
     let scroll = col().key("chat-scroll").grow(1.0).min_h(0.0).w_full().scroll(ScrollSpec::stick_bottom());
-    // Messages fade out under the header instead of a line cutting them off.
     log.child(scroll.scroll_edge_fade(16.0).child(rows))
 }
 

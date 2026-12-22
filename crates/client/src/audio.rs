@@ -33,7 +33,6 @@ const MAX_BACKLOG: usize = FRAME_SAMPLES * 12;
 /// Gaps up to this many frames are concealed; longer ones start a new talk spurt.
 const MAX_CONCEAL: u32 = 4;
 const SPEAKING_FOR: Duration = Duration::from_millis(250);
-/// The level of no sound at all, in dBFS.
 const SILENT_DB: f32 = -100.0;
 /// Speaker audio kept for the echo canceller if capture falls behind (0.5 s).
 const ECHO_REFERENCE_MAX: usize = SAMPLE_RATE as usize / 2;
@@ -194,7 +193,6 @@ struct Speaker {
     primed: bool,
     next_seq: Option<u32>,
     last_heard: Instant,
-    /// How loud their last frame was, in dBFS.
     level_db: f32,
 }
 
@@ -304,9 +302,7 @@ impl Playback {
         self.effects.lock().unwrap().mix(out);
     }
 
-    /// Clients heard in the last moment, each with how loud they are in dBFS,
-    /// as they sent it: the listener's volumes don't count.
-    pub fn speaking(&self) -> HashMap<ClientId, f32> {
+    pub fn sent_levels_db(&self) -> HashMap<ClientId, f32> {
         let now = Instant::now();
         let speakers = self.speakers.lock().unwrap();
         let heard = speakers.iter().filter(|(_, s)| now.duration_since(s.last_heard) < SPEAKING_FOR);
@@ -556,7 +552,6 @@ fn capture_worker(rx: mpsc::Receiver<Vec<f32>>, rate: u32, shared: &Shared, sink
     repaint();
 }
 
-/// How loud a stretch of sound is, in dBFS.
 fn level_db(pcm: &[f32]) -> f32 {
     let energy: f32 = pcm.iter().map(|v| v * v).sum();
     (10.0 * (energy / pcm.len() as f32).log10()).max(SILENT_DB)
@@ -935,7 +930,7 @@ mod tests {
                 assert!(packet.0 >= 2 || out.iter().all(|&v| v == 0.0), "played before enough had come");
                 heard.extend(out);
             }
-            let said = speakers.speaking();
+            let said = speakers.sent_levels_db();
             let heard = &heard[SAMPLE_RATE as usize / 2..];
             let (hz, level) = (pitch(heard), db(heard));
             assert!((hz - 440.0).abs() < if clean { 2.0 } else { 25.0 }, "{hz} Hz from {rate} Hz, seed {seed}");
@@ -1033,7 +1028,7 @@ mod tests {
             }
             // Whoever left is no longer heard, and comes back at full volume.
             speakers.clear();
-            assert_eq!(speakers.speaking().len(), 0);
+            assert_eq!(speakers.sent_levels_db().len(), 0);
             speakers.clear_effects();
             say(&speakers, 0);
             assert_eq!(play(&speakers, samples, 1.0), alone[0], "case {case}");

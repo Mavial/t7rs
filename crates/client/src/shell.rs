@@ -27,11 +27,6 @@ thread_local! {
     static SHELL: RefCell<Shell> = RefCell::new(Shell::default());
 }
 
-/// How a Mac draws the window; other systems keep their own frame. The three
-/// window buttons sit in the sidebar's header, level with its text, which is
-/// [`theme::FRAME`] down. Only what
-/// `widgets::moves_window` marks moves the window, so a drag that starts on a
-/// tab beside them doesn't.
 pub(crate) const CHROME: Chrome = Chrome {
     full_size_content: true,
     traffic_lights: Some((theme::space::XL, theme::FRAME + (theme::HEADER_H - Chrome::TRAFFIC_LIGHT) / 2.0)),

@@ -109,7 +109,6 @@ pub(super) fn show(body: &Body, edited: Option<&str>) -> El {
                 tracing::warn!("opening {url}: {error}");
             }
         });
-    // Paragraphs span the column, so "edited" goes under the last block.
     let style = MarkdownStyle::from_kit(kit()).body_font(theme::text().chat);
     col().w_full().child(markdown.render(&style).w_full()).children(edited.map(edited_note))
 }

@@ -19,7 +19,7 @@ use super::chat::LineKind;
 use super::key_bindings::{Capture, bindings_page};
 use super::root::{DialogKind, Ui};
 use super::sharing::QUALITIES;
-use super::widgets::{self, VoiceRing, group, heading, muted, section, setting};
+use super::widgets::{self, Talk, VoiceRing, group, heading, muted, section, setting};
 use super::{App, Conn};
 use crate::audio::{AudioSettings, TxMode, VoiceSink};
 use crate::bindings::Action;
@@ -46,11 +46,8 @@ pub(super) struct Voice {
     seen: Option<Instant>,
     rtt: Option<Duration>,
     connected_at: Option<Instant>,
-    /// Your own voice, while the microphone is open.
     pub(super) mine: VoiceRing,
-    /// The voice of everyone who has talked since you connected.
     pub(super) others: HashMap<ClientId, VoiceRing>,
-    /// Whether the window last showed that voice is blocked.
     shown_blocked: bool,
     /// The settings dialog's pickers, number boxes and level meter.
     pub(super) controls: Controls,
@@ -108,16 +105,19 @@ impl Voice {
         !self.reachable() && self.connected_at.is_some_and(|t| t.elapsed() > VOICE_TIMEOUT)
     }
 
-    /// Lets everyone's ring follow their voice. True when someone started or
-    /// stopped talking.
-    fn follow_voices(&mut self) -> bool {
-        let heard = self.playback.speaking();
+    fn follow_voices(&mut self) -> Talk {
+        let heard = self.playback.sent_levels_db();
         for &id in heard.keys() {
             self.others.entry(id).or_default();
         }
         let mine = self.shared.transmitting().then(|| self.shared.level_db());
-        let others = self.others.iter_mut().map(|(id, ring)| ring.follow(heard.get(id).copied()));
-        others.fold(self.mine.follow(mine), |changed, one| changed | one)
+        let mut talk = self.mine.follow(mine);
+        for (id, ring) in &mut self.others {
+            if ring.follow(heard.get(id).copied()) == Talk::StartedOrStopped {
+                talk = Talk::StartedOrStopped;
+            }
+        }
+        talk
     }
 
     fn talking(&self) -> bool {
@@ -302,7 +302,6 @@ fn open_sounds_folder() {
 
 const SENSITIVITY_MIN_DB: f32 = -70.0;
 const SENSITIVITY_MAX_DB: f32 = -5.0;
-/// How often the halos follow who talks, and the level meter the microphone.
 const FOLLOW_VOICE: Duration = Duration::from_millis(33);
 
 impl App {
@@ -353,14 +352,15 @@ impl App {
             v.playback.clear_effects();
         }
         let blocked = v.blocked();
-        let changed = v.follow_voices() | (std::mem::replace(&mut v.shown_blocked, blocked) != blocked);
+        let talk = v.follow_voices();
+        let block_changed = std::mem::replace(&mut v.shown_blocked, blocked) != blocked;
+        let changed = talk == Talk::StartedOrStopped || block_changed;
         let talking = v.talking();
         let unreachable = connected && !v.reachable();
         let error = v.shared.take_error();
         if finishing && !connected {
             self.wake_after(Duration::from_millis(200));
         }
-        // Voices change, and end, without any input event.
         if talking {
             self.wake_after(FOLLOW_VOICE);
         }
@@ -449,7 +449,6 @@ const SETTINGS_H: f32 = 560.0;
 const AROUND_SETTINGS: f32 = 24.0;
 const NAV_W: f32 = 192.0;
 const NAV_GAP: f32 = 2.0;
-/// A setting's picker or slider, so the ones in a group line up.
 const CONTROL_W: f32 = 280.0;
 /// The number box after a slider.
 const VALUE_W: f32 = 66.0;
@@ -487,10 +486,7 @@ pub(super) fn settings_dialog(app: &App, ui: &mut Ui) {
         .min_h(0.0)
         .scroll(ScrollSpec::default())
         .transition(Transition::offset(0.0, 6.0).combined(Transition::opacity()))
-        // The scroll bar runs in the margin beside the cards.
         .child(body.pr(space::XXL).pb(space::XS))
-        // A page taller than the dialog fades at the cut edge and keeps its
-        // scroll bar showing, so it's clear there is more.
         .scroll_edge_fade(24.0)
         .scroll_bar_styled(
             ScrollBarStyle::from_kit(kit()).thumb(c.text_faint).thumb_hover(c.text_muted).always_visible(),
@@ -578,7 +574,6 @@ fn nav(page: SettingsPage, recording: bool) -> El {
         .child(version)
 }
 
-/// A settings page: its groups, each under its name if it has one.
 pub(super) fn page(groups: impl IntoIterator<Item = El>) -> El {
     col().w_full().gap(space::XL).children(groups)
 }
@@ -592,7 +587,6 @@ fn described_switch(key: &str, on: bool, name: &str, note: &str, flip: fn(&mut A
     widgets::switch_row(key, name, Some(note), on, true, move |app: &mut App| app.change_audio(flip))
 }
 
-/// A picker as a field, filling what it's in.
 fn picker(key: &str, options: Vec<SelectOption>, current: &str, shown: Option<String>) -> Select {
     Select::options(key.to_owned(), options)
         .current(Some(current))

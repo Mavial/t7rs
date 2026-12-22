@@ -1,7 +1,3 @@
-//! The window's layout: the sidebar, the main pane beside it on its card, the
-//! dialogs over them, and which dialog is on top. Each surface draws itself in its own module;
-//! this file only decides where each one goes and in what order.
-
 use rune::{Cx, El, PointerButton, PointerPress, col, el, row};
 use rune_kit::shell::{SidebarPeek, SplitView};
 
@@ -24,7 +20,6 @@ pub(crate) fn view(app: &App, cx: &mut Cx<App>) -> El {
     let mut layer = Vec::new();
     let mut ui = Ui { cx, layer: &mut layer };
     let sidebar = sidebar::sidebar(app, &mut ui);
-    // The headers are T7's own, so the split needs no title bar or toggle.
     let split = SplitView::new(main_pane(app, &mut ui))
         .sidebar(&app.sidebar.pane, |app: &mut App| &mut app.sidebar.pane, sidebar)
         .titlebar(false)
@@ -46,8 +41,6 @@ pub(crate) fn view(app: &App, cx: &mut Cx<App>) -> El {
     rune_kit::root(body, layer)
 }
 
-/// What the card beside the sidebar holds: a header over the start screen,
-/// the chat or the library.
 fn main_pane(app: &App, ui: &mut Ui) -> El {
     let pane = col().w_full().min_h(0.0);
     let on_server = app.shown_view().is_some();
@@ -69,8 +62,6 @@ fn main_pane(app: &App, ui: &mut Ui) -> El {
     pane.child(shelf::shelf(app, ui)).child(beside)
 }
 
-/// The dialogs, bottom to top. The incoming-poke cards sit between the
-/// server settings and the channel dialog.
 fn dialogs(app: &App, ui: &mut Ui) {
     for kind in DialogKind::ALL {
         if app.is_open(kind) {
@@ -142,7 +133,6 @@ impl DialogKind {
         }
     }
 
-    /// Its width, margins included. A surface may set its own.
     pub(super) fn width(self) -> f32 {
         match self {
             Self::Connect => 420.0,

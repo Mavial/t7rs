@@ -2,7 +2,7 @@
 //! ban list, and the upload limit.
 
 use rune::{El, PayloadHover, PointerEvent, ScrollSpec, Span, Transition, Tx, col, el, rich, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, SegmentedControl, Spinner, TextInput};
+use rune_kit::{Button, ButtonVariant, ControlSize, SegmentedControl, SegmentedMetrics, Spinner, TextInput};
 use t7_proto::model::ServerView;
 use t7_proto::perms::{Perm, Perms, Rank, RoleChange, RoleId, Roles};
 use t7_proto::{BanInfo, C2S, MAX_ROLE_NAME_LEN};
@@ -13,6 +13,8 @@ use super::root::{DialogKind, Ui};
 use super::widgets;
 use crate::bindings::Action;
 use crate::theme::{self, CONTROL_H, kit, space};
+
+const DIALOG_CLOSE_H: f32 = 20.0;
 
 /// A role being dragged to a new place in the list.
 pub(super) struct DragRole(pub(super) RoleId);
@@ -266,8 +268,8 @@ pub(super) fn server_settings_dialog(app: &App, ui: &mut Ui) {
                 }
             })
             .build(kit());
-        // The header is as tall as its title, and the tabs sit level with it.
-        dialog = dialog.header_action(picker.my(-space::XS));
+        let taller_than_close = SegmentedMetrics::kit(kit()).height - DIALOG_CLOSE_H;
+        dialog = dialog.header_action(picker.my(-taller_than_close / 2.0));
     }
     dialog.build(kit(), ui.layer);
 }

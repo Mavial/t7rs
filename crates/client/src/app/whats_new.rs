@@ -266,7 +266,6 @@ fn new_pill() -> El {
         .child(text("New").font(theme::text().tiny).color(kit().c.text_accent))
 }
 
-/// A `### ` heading's items, under the heading.
 fn section(section: &Section) -> El {
     let label = (!section.title.is_empty()).then(|| widgets::section(&section.title).mt(14.0).mb(6.0));
     col()

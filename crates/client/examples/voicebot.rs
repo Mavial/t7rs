@@ -192,7 +192,6 @@ async fn main() {
         let mut seq = 0u32;
         while Instant::now() < deadline {
             tick.tick().await;
-            // Alternate two notes every half second, quietly, each swelling twice.
             let hz = if (seq / 25).is_multiple_of(2) { 440.0 } else { 554.0 };
             let pcm: Vec<f32> = (0..FRAME_SAMPLES)
                 .map(|i| {

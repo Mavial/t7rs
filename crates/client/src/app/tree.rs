@@ -30,8 +30,7 @@ const ICON_X: f32 = 15.0;
 const TEXT_X: f32 = 30.0;
 const RIGHT_PAD: f32 = 8.0;
 const INDENT: f32 = 16.0;
-/// How tall a row is: enough for the halo of the loudest voice.
-const ROW_H: f32 = 30.0;
+const ROW_H: f32 = widgets::halo_size(AVATAR);
 /// An avatar in the tree, and the ring around it while they talk.
 const AVATAR: f32 = 20.0;
 const AVATAR_RING: f32 = widgets::ring_size(AVATAR);
@@ -141,7 +140,6 @@ struct ChannelRow<'a> {
 struct MemberRow<'a> {
     c: &'a ClientInfo,
     is_me: bool,
-    /// Their ring, once they have talked.
     voice: Option<&'a VoiceRing>,
     badge: Option<Badge>,
     owns_room: bool,
@@ -1269,9 +1267,6 @@ mod tests {
         assert_eq!(entries(&rt).len(), 11, "the owner gets every entry");
     }
 
-    /// Two neighbours talk at once: the louder one has the wider and brighter
-    /// halo, and even the loudest stays in its own row. Both go when the
-    /// talking stops. Under Reduce Motion nobody has one.
     #[test]
     fn a_halo_follows_a_voice_and_stays_in_its_row() {
         const NEIGHBOURS: [u32; 2] = [6, 10];

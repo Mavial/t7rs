@@ -1,2 +1,6 @@
 # Proper nouns that doc comments may use without backticks.
 doc-valid-idents = ["TeamSpeak", ".."]
+
+[[disallowed-methods]]
+path = "rune::canvas"
+reason = "strokes that cross add up their ink, which shows in see-through icons; draw one `rune::icon`"

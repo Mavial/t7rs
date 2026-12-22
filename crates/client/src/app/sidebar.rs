@@ -19,11 +19,8 @@ use crate::bindings::{Action, Binding};
 use crate::icons::{self, Icon};
 use crate::theme::{self, FRAME, HEADER_H, RADIUS, kit, space};
 
-/// The sidebar's width until the person drags its edge, with room for the ping
-/// beside a Mac's window buttons, and how far they may drag it.
 const DEFAULT_W: f32 = 292.0;
 const WIDTHS: (f32, f32) = (244.0, 400.0);
-/// The button that shows and hides the sidebar.
 pub(super) const TOGGLE_KEY: &str = "sidebar-toggle";
 /// The panel with you in it, at the bottom.
 const YOU_H: f32 = 56.0;
@@ -38,7 +35,6 @@ const NO_VOICE: &str = "Voice packets aren't getting through. The server's UDP p
 
 /// What the sidebar keeps between frames.
 pub(super) struct Sidebar {
-    /// Whether it shows, and how wide the person dragged it.
     pub(super) pane: PaneState,
     /// The nickname as typed in your menu.
     nickname: rune::TextEdit,
@@ -270,8 +266,6 @@ pub(super) fn sidebar(app: &App, ui: &mut Ui) -> El {
         .child(you(app, width, ui))
 }
 
-/// The button at the start of the pane's header that shows and hides the
-/// sidebar. With it hidden, the header leaves room for a Mac's window buttons.
 pub(super) fn show_button(app: &App, ui: &Ui) -> El {
     let open = app.sidebar.pane.is_open();
     let window_buttons = if open { 0.0 } else { ui.cx.titlebar_inset() };

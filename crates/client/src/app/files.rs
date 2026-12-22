@@ -989,6 +989,7 @@ const TILE_W: f32 = 320.0;
 const STAGED_TILE: f32 = 68.0;
 /// The narrowest and widest the channel's files panel gets.
 const DRAWER_W: (f32, f32) = (174.0, 246.0);
+const DRAWER_SHARE_OF_PANE: f32 = 0.34;
 
 /// How a file comes into a list or the chat: it rises a little as it fades in.
 fn arrive() -> Transition {
@@ -1400,8 +1401,10 @@ pub(super) fn drawer(app: &App, ui: &mut Ui) -> Option<El> {
             .scroll_edge_fade(24.0)
             .children(files.recent.iter().map(|file| file_row(files, file, false)))
     };
-    // A third of the pane.
-    let width = ui.cx.layout("main-pane").map_or(DRAWER_W.1, |[_, _, w, _]| (w * 0.34).clamp(DRAWER_W.0, DRAWER_W.1));
+    let width = ui
+        .cx
+        .layout("main-pane")
+        .map_or(DRAWER_W.1, |[_, _, w, _]| (w * DRAWER_SHARE_OF_PANE).clamp(DRAWER_W.0, DRAWER_W.1));
     let drawer = col()
         .key("files-drawer")
         .w(width)
@@ -2038,8 +2041,6 @@ mod tests {
         assert!(rt.state.files.detail.is_none(), "and closes the file");
     }
 
-    /// The channel's files open in a panel beside the chat and its
-    /// composer, not in a band above them.
     #[test]
     fn the_channel_files_sit_beside_the_chat() {
         let mut app = harness::attachment_thread();

@@ -282,7 +282,6 @@ pub(super) fn connected() -> App {
     app
 }
 
-/// Someone on the server with something to say.
 pub(super) struct Talker {
     who: ClientId,
     encoder: opus1::OpusEncoder,
@@ -297,7 +296,6 @@ impl Talker {
         Self { who, encoder, seq: 0 }
     }
 
-    /// Talks for the next 20 ms. A `level` of 1 is as loud as sound gets.
     pub(super) fn say(&mut self, playback: &Playback, level: f32) {
         let tone: Vec<f32> =
             (0..FRAME_SAMPLES).map(|i| (std::f32::consts::TAU * i as f32 / 120.0).sin() * level).collect();
@@ -308,7 +306,6 @@ impl Talker {
     }
 }
 
-/// Marta and Dmitri talk loudly and Mei quietly, for as long as the app lives.
 fn talking() -> App {
     let app = connected();
     let playback = Arc::downgrade(&app.voice.playback);
