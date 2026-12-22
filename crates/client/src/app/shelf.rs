@@ -339,20 +339,43 @@ fn still(still: Option<&rune::Pixels>, watched: bool) -> El {
 mod tests {
     use super::*;
 
-    fn sharers(shelf: &Shelf) -> Vec<ClientId> {
-        shelf.cards.iter().map(|c| c.sharer).collect()
-    }
-
     #[test]
     fn cards_follow_who_shares_in_the_order_they_started() {
-        let mut shelf = Shelf::new();
-        shelf.follow(&[4, 2]);
-        shelf.cards[1].asked = Some(Instant::now());
-        shelf.follow(&[1, 2, 4]);
-        assert_eq!(sharers(&shelf), [4, 2, 1], "a new sharer goes last");
-        shelf.follow(&[1, 2]);
-        assert_eq!(sharers(&shelf), [2, 1], "one stopped");
-        assert!(shelf.cards[0].asked.is_some(), "the others keep their stills");
+        use super::super::harness;
+        use t7_proto::{C2S, S2C};
+        let mut rt = harness::runtime(harness::connected(), harness::LARGE);
+        harness::settle(&mut rt);
+        harness::sent(&rt);
+        // The cards from left to right.
+        let cards = |rt: &harness::Rt| {
+            let mut cards: Vec<(f32, ClientId)> =
+                (1..=10).filter_map(|id| Some((rt.find(&format!("shelf-card-{id}"))?.0, id))).collect();
+            cards.sort_by(|a, b| a.0.total_cmp(&b.0));
+            cards.into_iter().map(|(_, id)| id).collect::<Vec<_>>()
+        };
+        let sharing = |rt: &mut harness::Rt, id, sharing| {
+            rt.update(move |app: &mut App, _| app.on_message(S2C::ClientSharing { id, sharing }));
+            harness::settle(rt);
+        };
+        let moved = |rt: &mut harness::Rt, id, channel| {
+            rt.update(move |app: &mut App, _| app.on_message(S2C::ClientMoved { id, channel }));
+            harness::settle(rt);
+        };
+        // Ola shares in Ranked, and comes over; then Kenji starts, and Marta stops.
+        moved(&mut rt, 4, 2);
+        assert_eq!(cards(&rt), [2, 4]);
+        assert_eq!(harness::sent(&rt), [C2S::Preview { sharer: 4 }], "asked for a still when it appeared");
+        sharing(&mut rt, 3, true);
+        assert_eq!(cards(&rt), [2, 4, 3], "a new sharer goes last");
+        assert_eq!(harness::sent(&rt), [C2S::Preview { sharer: 3 }]);
+        sharing(&mut rt, 2, false);
+        assert_eq!(cards(&rt), [4, 3], "one stopped");
+        assert_eq!(harness::sent(&rt), [], "the others keep their stills");
+        sharing(&mut rt, 1, true);
+        assert_eq!(cards(&rt), [4, 3], "your own screen has no card");
+        assert_eq!(harness::sent(&rt), []);
+        moved(&mut rt, 1, 3);
+        assert!(cards(&rt).is_empty(), "nor do those of a channel you left");
     }
 
     #[test]
@@ -372,14 +395,16 @@ mod tests {
     #[test]
     fn pointing_at_a_card_asks_for_a_fresh_still_once_its_last_is_old() {
         use super::super::harness;
+        use t7_proto::C2S;
         let mut rt = harness::open("54-shelf-three");
-        let asked = |rt: &harness::Rt| rt.state.shelf.cards.iter().find(|c| c.sharer == 3).and_then(|c| c.asked);
-        let before = asked(&rt).expect("asked when it appeared");
+        harness::sent(&rt);
         harness::hover(&mut rt, "shelf-card-3");
-        assert_eq!(asked(&rt), Some(before), "a fresh still isn't old");
+        assert_eq!(harness::sent(&rt), [], "a fresh still isn't old");
         harness::hover(&mut rt, "shelf");
-        rt.state.shelf.cards.iter_mut().for_each(|c| c.asked = before.checked_sub(ASK_AGAIN));
+        for card in &mut rt.state.shelf.cards {
+            card.asked = card.asked.and_then(|at| at.checked_sub(ASK_AGAIN));
+        }
         harness::hover(&mut rt, "shelf-card-3");
-        assert!(asked(&rt).is_some_and(|at| at > before), "asked again");
+        assert_eq!(harness::sent(&rt), [C2S::Preview { sharer: 3 }], "asked again");
     }
 }

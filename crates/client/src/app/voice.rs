@@ -1064,48 +1064,7 @@ fn value_and_el(value: El, action: El) -> El {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
     use super::*;
-
-    #[test]
-    #[ignore = "measures how long opening the audio devices holds the UI thread; run it in release"]
-    fn opening_the_audio_devices_leaves_the_ui_thread_free() {
-        let wake: crate::Wake = Arc::new(|| {});
-        let shared = audio::Shared::new(AudioSettings::default());
-        let playback = audio::Playback::new(wake.clone());
-        let sink: VoiceSink = Arc::new(|_, _| {});
-        let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
-        for run in 0..3 {
-            let t = Instant::now();
-            let names = audio::device_names();
-            let listed = ms(t);
-            let t = Instant::now();
-            let engine = audio::Engine::start(&shared, &playback, sink.clone(), &wake);
-            let opened = ms(t);
-            let t = Instant::now();
-            drop(engine);
-            let closed = ms(t);
-            println!(
-                "on the UI thread, run {run}: list {listed:.1} ms ({} in, {} out), open {opened:.1} ms, close {closed:.1} ms",
-                names.0.len(),
-                names.1.len()
-            );
-        }
-        let mut voice = Voice::new(AudioSettings::default(), playback, sink);
-        for run in 0..3 {
-            let t = Instant::now();
-            voice.open_devices(&wake);
-            let opened = ms(t);
-            let t = Instant::now();
-            voice.close_devices();
-            let closed = ms(t);
-            println!("on its own thread, run {run}: open {opened:.3} ms, close {closed:.3} ms");
-        }
-        if let Some(closing) = voice.closing.take() {
-            closing.join().expect("the devices thread");
-        }
-    }
 
     #[test]
     fn devices_open_after_the_last_ones_close() {
@@ -1133,23 +1092,27 @@ mod tests {
     }
 
     #[test]
-    fn percentages_read_and_write_as_one() {
-        let codec = Percent { max: 200 };
-        assert_eq!(codec.parse_draft("120"), CodecDraft::Valid("120%".into()));
-        assert_eq!(codec.parse_draft("60 %"), CodecDraft::Valid("60%".into()));
-        assert_eq!(codec.parse_draft("201"), CodecDraft::Invalid);
-        assert_eq!(codec.parse_draft("abc"), CodecDraft::Invalid);
-        assert_eq!(codec.commit("250", None).as_deref(), Some("200%"));
-        assert_eq!(codec.commit("x", Some("80%")).as_deref(), Some("80%"));
-        assert_eq!(codec.step(Some("100%"), -3).as_deref(), Some("97%"));
-        assert_eq!(codec.to_f64("75%"), Some(75.0));
-    }
-
-    #[test]
-    fn the_meter_runs_along_the_sensitivity_track() {
-        assert_eq!(sensitivity_fraction(SENSITIVITY_MIN_DB - 30.0), 0.0);
-        assert_eq!(sensitivity_fraction(SENSITIVITY_MAX_DB), 1.0);
-        let middle = f32::midpoint(SENSITIVITY_MIN_DB, SENSITIVITY_MAX_DB);
-        assert!((sensitivity_fraction(middle) - 0.5).abs() < 1e-6);
+    fn a_volume_is_typed_as_a_percentage() {
+        use super::super::harness::{click, named, press, runtime, settle, shows, type_text};
+        use rune::{Key, Mods};
+        let mut rt = runtime((named("05-voice-settings").make)(), named("05-voice-settings").size);
+        settle(&mut rt);
+        for (typed, volume, shown) in
+            [("120", 1.2, "120%"), ("60 %", 0.6, "60%"), ("250", 2.0, "200%"), ("loud", 2.0, "200%"), ("0", 0.0, "0%")]
+        {
+            click(&mut rt, "settings-speakers-volume-value");
+            press(&mut rt, Key::Text("a".into()), Mods::CMD);
+            type_text(&mut rt, typed);
+            press(&mut rt, Key::Enter, Mods::NONE);
+            settle(&mut rt);
+            let set = rt.state.settings.audio.output_volume;
+            assert!((set - volume).abs() < 1e-6, "typing {typed:?} sets {set}, not {volume}");
+            assert!(shows(&rt, shown), "typing {typed:?} shows {shown}");
+        }
+        for (key, volume) in [(Key::Up, 0.01), (Key::Up, 0.02), (Key::Down, 0.01), (Key::Down, 0.0), (Key::Down, 0.0)] {
+            press(&mut rt, key, Mods::NONE);
+            let set = rt.state.settings.audio.output_volume;
+            assert!((set - volume).abs() < 1e-6, "an arrow steps by one: {set}, not {volume}");
+        }
     }
 }

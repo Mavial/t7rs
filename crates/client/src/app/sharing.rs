@@ -377,23 +377,100 @@ mod tests {
     #[test]
     fn screens_sit_side_by_side_until_one_is_picked_to_show_large_above_the_others() {
         let mut rt = screens(&[2, 3, 5]);
-        let grid =
-            [Some([8.0, 8.0, 468.0, 258.0]), Some([484.0, 8.0, 468.0, 258.0]), Some([246.0, 274.0, 468.0, 258.0])];
-        assert_eq!(tiles(&rt, &[2, 3, 5]), grid, "two to a row, the last centred");
+        let grid = tiles(&rt, &[2, 3, 5]);
+        let [Some([x2, y2, w2, h2]), Some([x3, y3, w3, h3]), Some([x5, y5, w5, h5])] = grid[..] else {
+            panic!("all three screens should show: {grid:?}");
+        };
+        assert_eq!((w2, h2), (w3, h3), "equal tiles in the grid");
+        assert_eq!((w2, h2), (w5, h5), "equal tiles in the grid");
+        assert!(y2 == y3 && x2 + w2 < x3, "two to a row");
+        assert!(y5 > y2 + h2 && ((x5 + w5 / 2.0) - 480.0).abs() <= 1.0, "the last centred below");
 
         harness::click(&mut rt, "screen-3");
         harness::settle(&mut rt);
-        let focused =
-            [Some([8.0, 440.0, 163.0, 92.0]), Some([8.0, 8.0, 944.0, 424.0]), Some([179.0, 440.0, 163.0, 92.0])];
-        assert_eq!(tiles(&rt, &[2, 3, 5]), focused, "Kenji's large, the others in a strip under it");
+        let focused = tiles(&rt, &[2, 3, 5]);
+        let [Some([x2, y2, w2, h2]), Some(large), Some([x5, y5, w5, h5])] = focused[..] else {
+            panic!("all three screens should still show: {focused:?}");
+        };
+        assert!(large[1] + large[3] <= y2 && y2 == y5 && x2 + w2 < x5, "Kenji above the strip of others");
+        assert_eq!((w2, h2), (w5, h5), "equal tiles in the strip");
+        assert!(large[2] * large[3] > w2 * h2 * 4.0, "Kenji is much larger than the strip");
 
         harness::click(&mut rt, "screen-5");
         harness::settle(&mut rt);
-        assert_eq!(tile(&rt, 5), Some([8.0, 8.0, 944.0, 424.0]), "a screen in the strip takes its place");
+        assert_eq!(tile(&rt, 5), Some(large), "a screen in the strip takes its place");
+        assert!(tile(&rt, 3).is_some_and(|[_, y, w, h]| y == y2 && (w, h) == (w2, h2)), "Kenji moves into the strip");
 
         harness::click(&mut rt, "screens-show-all");
         harness::settle(&mut rt);
         assert_eq!(tiles(&rt, &[2, 3, 5]), grid, "Show all goes back");
+    }
+
+    /// Every number of screens, side by side and with one shown large, in
+    /// windows from the smallest it goes to a whole display, and full screen:
+    /// each screen shown is inside the window, none covers another, and the
+    /// large one is the largest.
+    #[test]
+    fn screens_never_overlap_or_leave_the_window() {
+        const EVERYONE: [ClientId; 4] = [2, 3, 4, 5];
+        for count in 1..=EVERYONE.len() {
+            let watched = &EVERYONE[..count];
+            for (width, height) in [(480.0, 270.0), (960.0, 540.0), (700.0, 1000.0), (1920.0, 1080.0)] {
+                for (large, full_screen) in [(false, false), (true, false), (true, true)] {
+                    let mut rt = screens(watched);
+                    if large && count > 1 {
+                        harness::click(&mut rt, "screen-3");
+                    }
+                    rt.set_viewport((width, height), 1.0);
+                    rt.set_full_screen(full_screen);
+                    harness::settle(&mut rt);
+                    let case = format!("{count} at {width}x{height}, large {large}, full screen {full_screen}");
+                    let shown: Vec<_> = watched.iter().filter_map(|&s| Some((s, tile(&rt, s)?))).collect();
+                    for (n, &(sharer, [x, y, w, h])) in shown.iter().enumerate() {
+                        assert!(w > 0.0 && h > 0.0, "{case}: {sharer} has no room");
+                        assert!(
+                            x >= 0.0 && y >= 0.0 && x + w <= width && y + h <= height,
+                            "{case}: {sharer} sticks out"
+                        );
+                        for &(other, [ox, oy, ow, oh]) in &shown[..n] {
+                            let apart = x >= ox + ow || ox >= x + w || y >= oy + oh || oy >= y + h;
+                            assert!(apart, "{case}: {sharer} covers {other}");
+                        }
+                    }
+                    // The others keep their strip where there is room for one.
+                    let alone = large && count > 1 && (full_screen || height < 300.0);
+                    if alone {
+                        assert_eq!(shown, [(3, [0.0, 0.0, width, height])], "{case}: it has the window to itself");
+                    } else {
+                        assert_eq!(shown.len(), count, "{case}: everyone is on screen");
+                    }
+                    if large && count > 1 {
+                        let area = |sharer| shown.iter().find(|s| s.0 == sharer).map_or(0.0, |(_, [.., w, h])| w * h);
+                        assert!(watched.iter().all(|&s| s == 3 || area(s) < area(3)), "{case}: 3 is the largest");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The Screens window has keys of its own, and follows the settings.
+    #[test]
+    fn its_keys_enter_and_leave_full_screen() {
+        use crate::bindings::Action;
+        use rune::{Key as K, Mods as M};
+        let mut rt = screens(&[2]);
+        // What the key asks of the system; Rune gives the type no public name.
+        let press = |rt: &mut Rt, key: K| {
+            harness::press(rt, key, M::NONE);
+            rt.core_mut().take_full_screen_request().map(|asked| format!("{asked:?}"))
+        };
+        assert_eq!(press(&mut rt, K::Function(11)).as_deref(), Some("Toggle"));
+        assert_eq!(press(&mut rt, K::Escape).as_deref(), Some("Set(false)"));
+        assert_eq!(press(&mut rt, K::Function(6)), None);
+
+        harness::bind(&mut rt.state, Action::ExitFullscreen, crate::keys::Key::F6, crate::keys::Mods::NONE);
+        assert_eq!(press(&mut rt, K::Escape), None, "Escape is no longer bound");
+        assert_eq!(press(&mut rt, K::Function(6)).as_deref(), Some("Set(false)"));
     }
 
     #[test]
@@ -405,7 +482,11 @@ mod tests {
         rt.state.watching.push(Watching { sharer: 3, frames: Arc::default() });
         rt.invalidate();
         harness::settle(&mut rt);
-        assert_eq!(tiles(&rt, &[2, 3]), [Some([8.0, 8.0, 468.0, 524.0]), Some([484.0, 8.0, 468.0, 524.0])]);
+        let [Some([x2, y2, w2, h2]), Some([x3, y3, w3, h3])] = tiles(&rt, &[2, 3])[..] else {
+            panic!("both watched screens should show");
+        };
+        assert!(y2 == y3 && (w2, h2) == (w3, h3) && x2 + w2 < x3, "two screens sit side by side");
+        assert!(x2 >= 0.0 && y2 >= 0.0 && x3 + w3 <= 960.0 && y3 + h3 <= 540.0);
 
         harness::click(&mut rt, "screen-3");
         harness::settle(&mut rt);

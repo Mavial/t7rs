@@ -56,29 +56,54 @@ impl ParamSets {
 mod tests {
     use super::*;
 
-    #[test]
-    fn splits_units_on_three_and_four_byte_start_codes() {
-        let data = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 0, 0, 0, 1, 0x65, 4, 5];
-        let units: Vec<&[u8]> = units(&data).collect();
-        assert_eq!(units, [&[0x67, 1, 2][..], &[0x68, 3], &[0x65, 4, 5]]);
-        assert!(is_key(&data));
-        assert!(!is_key(&[0, 0, 1, 0x41, 9]));
+    /// Any unit of this kind. As encoders make sure, it has no start code
+    /// inside and doesn't end with a zero.
+    fn unit(kind: u8, rng: &mut fastrand::Rng) -> Vec<u8> {
+        let mut unit = vec![rng.u8(..4) << 5 | kind];
+        for _ in 0..rng.usize(..20) {
+            let zeros = rng.usize(..3);
+            unit.extend_from_slice(&[0, 0][..zeros]);
+            unit.push(rng.u8(2..));
+        }
+        unit
     }
 
+    /// A stream as an encoder writes one: frames of several units after start
+    /// codes of either length, with parameter sets only now and then. The
+    /// units read back as they were written, and once there were any sets,
+    /// every keyframe has the newest ones, so a viewer can start at it.
+    /// Nothing else changes.
     #[test]
-    fn keyframes_without_parameter_sets_get_the_last_ones() {
-        let mut sets = ParamSets::default();
-        let mut first = vec![0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2, 0, 0, 0, 1, 0x65, 3];
-        let original = first.clone();
-        sets.complete(&mut first);
-        assert_eq!(first, original);
+    fn a_viewer_can_start_at_any_keyframe() {
+        let mut rng = fastrand::Rng::with_seed(1);
+        for _ in 0..100 {
+            let (mut sets, mut newest) = (ParamSets::default(), Vec::new());
+            for frame in 0..30 {
+                let key = frame == 0 || rng.u8(..5) == 0;
+                let own_sets = frame == 0 || rng.u8(..5) == 0;
+                let mut written = Vec::new();
+                if own_sets {
+                    newest = vec![unit(SPS, &mut rng), unit(PPS, &mut rng)];
+                    written.clone_from(&newest);
+                }
+                let slice = if key { IDR } else { 1 };
+                written.extend([6, slice, slice].map(|kind| unit(kind, &mut rng)));
+                let mut au = Vec::new();
+                for unit in &written {
+                    au.extend_from_slice(if rng.bool() { &[0, 0, 0, 1] } else { &[0, 0, 1] });
+                    au.extend_from_slice(unit);
+                }
+                assert!(units(&au).eq(written.iter().map(Vec::as_slice)), "{au:?}");
+                assert_eq!(is_key(&au), key, "{au:?}");
 
-        let mut delta = vec![0, 0, 0, 1, 0x41, 4];
-        sets.complete(&mut delta);
-        assert_eq!(delta, [0, 0, 0, 1, 0x41, 4]);
-
-        let mut bare_key = vec![0, 0, 0, 1, 0x65, 5];
-        sets.complete(&mut bare_key);
-        assert_eq!(bare_key, [0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2, 0, 0, 0, 1, 0x65, 5]);
+                let before = au.clone();
+                sets.complete(&mut au);
+                if key && !own_sets {
+                    assert!(units(&au).eq(newest.iter().chain(&written).map(Vec::as_slice)), "{au:?}");
+                } else {
+                    assert_eq!(au, before);
+                }
+            }
+        }
     }
 }

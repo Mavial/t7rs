@@ -68,46 +68,40 @@ fn pixel(luma: u8, [red, green, blue]: [i32; 3]) -> u32 {
 mod tests {
     use super::*;
 
-    fn convert(w: usize, h: usize, y: &[u8], uv: &[u8]) -> Vec<u32> {
-        let mut out = vec![0; w * h];
-        to_rgb(&Nv12 { y, uv, stride: w, width: w, height: h }, &mut out);
-        out
+    /// BT.709 as the standard writes it: studio range in, full range out.
+    fn bt709(y: u8, cb: u8, cr: u8) -> [f64; 3] {
+        let (y, cb, cr) = (f64::from(y), f64::from(cb), f64::from(cr));
+        let (luma, blue, red) = ((y - 16.0) / 219.0, (cb - 128.0) / 224.0, (cr - 128.0) / 224.0);
+        let r = luma + 2.0 * (1.0 - 0.2126) * red;
+        let b = luma + 2.0 * (1.0 - 0.0722) * blue;
+        let g = (luma - 0.2126 * r - 0.0722 * b) / 0.7152;
+        [r, g, b].map(|c| (c * 255.0).clamp(0.0, 255.0))
     }
 
-    fn close(a: u32, b: u32) -> bool {
-        (0..3).all(|i| ((a >> (8 * i)) as u8).abs_diff((b >> (8 * i)) as u8) <= 1)
-    }
-
+    /// Decoded pictures of any size, odd ones too, with rows padded as
+    /// decoders pad them: every pixel is its own brightness with the colour
+    /// its two-by-two block shares.
     #[test]
-    fn studio_swing_primaries_become_full_range_colors() {
-        let cases = [
-            ((16, 128, 128), 0x000000),
-            ((235, 128, 128), 0xffffff),
-            ((63, 102, 240), 0xff0000),
-            ((173, 42, 26), 0x00ff00),
-            ((32, 240, 118), 0x0000ff),
-        ];
-        for ((y, u, v), rgb) in cases {
-            let got = convert(2, 2, &[y; 4], &[u, v])[0];
-            assert!(close(got, rgb), "Y {y} U {u} V {v}: {got:06x}, want {rgb:06x}");
+    fn pictures_get_the_colours_the_standard_gives_them() {
+        let mut rng = fastrand::Rng::with_seed(1);
+        for _ in 0..200 {
+            let (width, height) = (rng.usize(1..40), rng.usize(1..20));
+            let stride = width.next_multiple_of(2) + rng.usize(..9);
+            let mut plane = |rows: usize| -> Vec<u8> {
+                let edges = [0, 16, 128, 235, 240, 255];
+                (0..rows * stride).map(|_| *rng.choice(&edges).filter(|_| rng.bool()).unwrap_or(&rng.u8(..))).collect()
+            };
+            let (y, uv) = (plane(height), plane(height.div_ceil(2)));
+            let mut out = vec![0; width * height];
+            to_rgb(&Nv12 { y: &y, uv: &uv, stride, width, height }, &mut out);
+            for (i, &got) in out.iter().enumerate() {
+                let (column, row) = (i % width, i / width);
+                let chroma = row / 2 * stride + column / 2 * 2;
+                let want = bt709(y[row * stride + column], uv[chroma], uv[chroma + 1]);
+                let [b, g, r, zero] = got.to_le_bytes();
+                let near = [r, g, b].into_iter().zip(want).all(|(got, want)| (f64::from(got) - want).abs() <= 1.0);
+                assert!(near && zero == 0, "{got:06x} at {column}, {row} of {width}x{height}, not {want:?}");
+            }
         }
-    }
-
-    #[test]
-    fn each_two_by_two_block_shares_one_chroma_sample() {
-        let stride = 5;
-        let y = [100, 100, 63, 63, 0, 100, 100, 63, 63, 0];
-        let uv = [128, 128, 102, 240, 0];
-        let mut out = vec![0; 8];
-        to_rgb(&Nv12 { y: &y, uv: &uv, stride, width: 4, height: 2 }, &mut out);
-        let grey = convert(2, 2, &[100; 4], &[128, 128])[0];
-        let red = convert(2, 2, &[63; 4], &[102, 240])[0];
-        assert_eq!(out, [grey, grey, red, red, grey, grey, red, red]);
-    }
-
-    #[test]
-    fn odd_widths_use_the_last_chroma_sample() {
-        let out = convert(3, 1, &[63, 63, 63], &[128, 128, 102, 240]);
-        assert!(close(out[2], 0xff0000), "{:06x}", out[2]);
     }
 }

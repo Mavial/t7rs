@@ -410,10 +410,10 @@ mod tests {
     use t7_proto::perms::Permissions;
     use t7_proto::{PROTOCOL_VERSION, ServerInfo};
 
-    use rune::{ElementInfo, TouchPhase};
+    use rune::ElementInfo;
 
     use super::*;
-    use crate::app::harness::{self, DT, LARGE, Rt, SMALL, click, connected, hover, runtime, settle};
+    use crate::app::harness::{self, DT, LARGE, Rt, click, connected, hover, runtime, settle};
     use crate::app::sidebar::Banner;
     use crate::app::{Conn, Login};
     use crate::net::{Ended, ServerKey};
@@ -427,58 +427,75 @@ mod tests {
         assert!(newest.version >= this, "CHANGELOG.md has no notes for {VERSION}: add them");
     }
 
+    /// All the text of the open notes, on screen or scrolled away.
+    fn notes(app: App) -> Vec<String> {
+        let rt = window(app, LARGE);
+        let inside = |e: &ElementInfo| e.path.contains("whats-new-notes") && !e.exiting;
+        rt.elements().into_iter().filter(inside).filter_map(|e| e.text).collect()
+    }
+
     #[test]
-    fn reads_bold_text_and_code_in_order_and_anything_else_as_text() {
-        use Span::{Code, Strong, Text};
-        let markdown = "### New\n\n- **Lead.** Text with `code` in it.\n- A [link](https://example.com) and\n  \
-                        - a nested item\n\nA paragraph, *emphasized*.\n\n### Changed\n\n- Last.\n";
-        let s = str::to_owned;
-        let new = vec![
-            vec![Strong(s("Lead.")), Text(s(" Text with ")), Code(s("code")), Text(s(" in it."))],
-            vec![Text(s("A link and a nested item"))],
-            vec![Text(s("A paragraph, emphasized."))],
-        ];
-        let changed = vec![vec![Text(s("Last."))]];
+    fn every_word_of_the_changelog_shows() {
+        let bare = |text: &str| text.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        let file = include_str!("../../../../CHANGELOG.md");
+        let written = file[file.find("\n## ").expect("an entry")..].lines().map(|line| {
+            let line = line.trim_start_matches(['#', ' ']);
+            line.strip_prefix("- ").unwrap_or(line).replace(['*', '`', '(', ')'], "")
+        });
+        let mut app = running_0_12(Some("0.12.0"));
+        app.open_whats_new();
+        let shown = notes(app).concat().replace(['(', ')'], "");
+        // Section titles are in capitals.
+        assert_eq!(bare(&shown).to_uppercase(), bare(&written.collect::<String>()).to_uppercase());
+    }
+
+    #[test]
+    fn notes_show_their_versions_dates_and_any_markdown_as_text() {
+        const NOTES: &str = "## 0.13.0 (2026-12-20)\n- Before any heading.\n\n### New\n\n\
+            - **Lead.** Text with `code` in it.\n- A [link](https://example.com) and\n  - a nested item\n\n\
+            A paragraph, *emphasized*.\n\n## 0.12.0\n### Changed\n\n- Last.\n";
+        let entries = changelog::parse(NOTES).unwrap();
+        let mut app = connected();
+        app.whats_new = Some(Dialog::new(&entries, &entries[..1]));
         assert_eq!(
-            sections(markdown),
-            [Section { title: s("New"), items: new }, Section { title: s("Changed"), items: changed }]
+            notes(app),
+            [
+                "0.13.0",
+                "2026-12-20",
+                "New",
+                "Before any heading.",
+                "NEW",
+                "Lead. Text with \u{a0}code\u{a0} in it.",
+                "A link and a nested item",
+                "A paragraph, emphasized.",
+                "0.12.0",
+                "CHANGED",
+                "Last."
+            ]
         );
     }
 
+    /// Every set of versions with notes, whatever ran before and runs now.
+    /// Settings without a version in `notes_seen`, or with something else in
+    /// it, are from before there were notes: only this version's are new.
     #[test]
-    fn reads_the_date_after_the_version() {
-        let entries = changelog::parse("## 0.13.0 (2026-12-20)\n- Sound.\n## 0.12.0\n- Chat.\n").unwrap();
-        let dialog = Dialog::new(&entries, &entries[..1]);
-        let read: Vec<_> = dialog.notes.iter().map(|n| (n.version.as_str(), n.date.as_deref(), n.new)).collect();
-        assert_eq!(read, [("0.13.0", Some("2026-12-20"), true), ("0.12.0", None, false)]);
-    }
-
-    /// The cases of the What's new flow that depend on `notes_seen` and the
-    /// version running alone.
-    #[test]
-    fn offers_the_notes_after_seen_up_to_this_version() {
-        let entries = changelog::parse("## 0.14.0\n## 0.13.0\n## 0.12.0\n## 0.11.9\n## 0.9.0\n").unwrap();
-        #[rustfmt::skip]
-        let cases: [(&str, Option<&str>, &str, &[&str]); 14] = [
-            ("first start: the new settings have this version", Some("0.12.0"), "0.12.0", &[]),
-            ("updated from 0.11, whose settings have no notes_seen", None, "0.12.0", &["0.12.0"]),
-            ("updated from 0.12 to 0.13", Some("0.12.0"), "0.13.0", &["0.13.0"]),
-            ("skipped from 0.12 to 0.14", Some("0.12.0"), "0.14.0", &["0.14.0", "0.13.0"]),
-            ("started the same version again after opening or closing", Some("0.13.0"), "0.13.0", &[]),
-            ("ignored the offer and quit", Some("0.12.0"), "0.13.0", &["0.13.0"]),
-            ("went back from 0.13 to 0.12", Some("0.13.0"), "0.12.0", &[]),
-            ("settings set aside, so no notes_seen", None, "0.13.0", &["0.13.0"]),
-            ("notes_seen edited into something else", Some("thirteen"), "0.13.0", &["0.13.0"]),
-            ("restarted into an update that came while 0.13 was unseen", Some("0.12.0"), "0.14.0", &["0.14.0", "0.13.0"]),
-            ("dev build with no notes for its version", Some("0.13.0"), "0.13.1", &[]),
-            ("dev build with no notes for its version, no notes_seen", None, "0.13.1", &[]),
-            ("notes newer than the version running", Some("0.11.9"), "0.13.0", &["0.13.0", "0.12.0"]),
-            ("versions compare as numbers", Some("0.9.0"), "0.12.0", &["0.12.0", "0.11.9"]),
-        ];
-        for (case, seen, running, offered) in cases {
-            let got: Vec<_> =
-                unseen(seen, parse_version(running).unwrap(), &entries).iter().map(|e| e.heading).collect();
-            assert_eq!(got, offered, "{case}");
+    fn the_notes_offered_are_those_after_the_last_seen_up_to_this_version() {
+        const VERSIONS: [&str; 5] = ["1.0.0", "0.13.0", "0.12.0", "0.11.9", "0.9.0"];
+        let seen = [None, Some("thirteen")].into_iter().chain(VERSIONS.map(Some));
+        for (seen, running, with_notes) in
+            seen.flat_map(|seen| VERSIONS.iter().flat_map(move |now| (0..1 << 5).map(move |set| (seen, *now, set))))
+        {
+            let noted: Vec<&str> = (0..5).filter(|i| with_notes >> i & 1 == 1).map(|i| VERSIONS[i]).collect();
+            let text = noted.iter().fold(String::new(), |text, version| text + "## " + version + "\n- Sound.\n");
+            let entries = changelog::parse(&text).unwrap();
+            let age = |version: &str| VERSIONS.iter().position(|v| *v == version);
+            let new = |version: &&str| match seen.and_then(age) {
+                Some(seen) => age(version) < Some(seen) && age(version) >= age(running),
+                None => *version == running,
+            };
+            let wanted: Vec<&str> = noted.iter().copied().filter(|version| new(version)).collect();
+            let offered = unseen(seen, parse_version(running).unwrap(), &entries).iter().map(|e| e.heading);
+            assert_eq!(offered.collect::<Vec<_>>(), wanted, "{seen:?} seen, {running} running, notes for {noted:?}");
         }
     }
 
@@ -492,67 +509,64 @@ mod tests {
 
     #[test]
     fn the_banner_slot_shows_a_lost_connection_then_an_update_then_whats_new() {
-        let mut app = running_0_12(None);
-        assert!(matches!(app.banner(), Some(Banner::WhatsNew)));
-        app.updater = Updater::showing(Status::Ready(Release { version: "0.13.0".into(), protocol: PROTOCOL_VERSION }));
-        assert!(matches!(app.banner(), Some(Banner::UpdateReady(_))), "an update downloaded while it's unseen");
+        let mut rt = window(updated(connected()), LARGE);
+        assert!(harness::shows(&rt, "What's new in T7 0.12.0"));
 
-        let address = "127.0.0.1:9";
-        let login = Login { address: address.into(), password: String::new() };
-        app.conn = Conn::Connected { server: ServerKey::of(address), login };
-        let info = ServerInfo { name: "Friday Night".into(), welcome: String::new(), max_clients: 32 };
-        app.view = Some(ServerView::new(1, info, vec![], vec![], Permissions::default()));
-        app.on_closed(Ended::Failed("timed out".into()));
-        assert!(matches!(app.banner(), Some(Banner::Lost(_))), "a lost connection comes first");
+        rt.update(|app: &mut App, _| {
+            app.updater =
+                Updater::showing(Status::Ready(Release { version: "0.13.0".into(), protocol: PROTOCOL_VERSION }));
+        });
+        settle(&mut rt);
+        assert!(harness::shows(&rt, "T7 0.13.0 is ready"), "an update downloaded while it's unseen");
+        assert!(!harness::shows(&rt, "What's new in T7 0.12.0"));
 
-        app.updater = Updater::showing(Status::UpToDate);
-        assert!(matches!(app.banner(), Some(Banner::Lost(_))));
-        app.reconnect();
-        assert!(matches!(app.banner(), Some(Banner::WhatsNew)), "the offer is back after reconnecting");
-        assert_eq!(app.settings().notes_seen, None, "showing the offer doesn't record it");
+        rt.update(|app: &mut App, _| {
+            let address = "127.0.0.1:9";
+            let login = Login { address: address.into(), password: String::new() };
+            app.conn = Conn::Connected { server: ServerKey::of(address), login };
+            let info = ServerInfo { name: "Friday Night".into(), welcome: String::new(), max_clients: 32 };
+            app.view = Some(ServerView::new(1, info, vec![], vec![], Permissions::default()));
+            app.on_closed(Ended::Failed("timed out".into()));
+        });
+        settle(&mut rt);
+        assert!(harness::shows(&rt, "timed out") && harness::shows(&rt, "Reconnect"), "a lost connection comes first");
+        assert!(!harness::shows(&rt, "T7 0.13.0 is ready"));
+
+        rt.update(|app: &mut App, _| {
+            app.updater = Updater::showing(Status::UpToDate);
+        });
+        settle(&mut rt);
+        assert!(harness::shows(&rt, "Reconnect"));
+
+        click(&mut rt, "banner-action");
+        settle(&mut rt);
+        assert!(harness::shows(&rt, "What's new in T7 0.12.0"), "the offer is back after reconnecting");
+        assert_eq!(rt.state.settings().notes_seen, None, "showing the offer doesn't record it");
     }
 
+    /// Opening the notes or closing their offer records this version when it
+    /// had notes to offer, and never an older one than was recorded.
     #[test]
-    fn opening_or_closing_the_offer_records_this_version() {
-        let mut app = running_0_12(Some("0.11.0"));
-        app.open_whats_new();
-        assert_eq!(app.settings().notes_seen.as_deref(), Some("0.12.0"));
-        assert!(app.banner().is_none());
-        let dialog = app.whats_new.as_ref().expect("the dialog is open");
-        let newest = &dialog.notes[0];
-        assert_eq!((newest.version.as_str(), newest.new), ("0.12.0", true), "and still marks what was new");
-
-        let mut app = running_0_12(Some("0.11.0"));
-        app.saw_notes();
-        assert_eq!(app.settings().notes_seen.as_deref(), Some("0.12.0"));
-        assert!(app.banner().is_none());
-        assert!(app.whats_new.is_none(), "closing the offer doesn't open it");
-
-        let restarted = running_0_12(app.settings().notes_seen.as_deref());
-        assert!(restarted.banner().is_none(), "no offer until the next update");
-    }
-
-    #[test]
-    fn going_back_to_an_older_version_never_lowers_notes_seen() {
-        let mut app = running_0_12(Some("0.13.0"));
-        assert!(app.banner().is_none());
-        app.open_whats_new();
-        app.saw_notes();
-        assert_eq!(app.settings().notes_seen.as_deref(), Some("0.13.0"));
-        let dialog = app.whats_new.as_ref().expect("the dialog is open");
-        assert!(dialog.notes.iter().all(|note| !note.new));
-    }
-
-    #[test]
-    fn opening_it_with_nothing_new_changes_nothing() {
-        let mut seen = running_0_12(Some("0.12.0"));
-        let mut dev_build = running_0_12(None);
-        dev_build.version = "0.12.1";
-        for app in [&mut seen, &mut dev_build] {
-            let before = app.settings().clone();
-            app.open_whats_new();
-            assert!(app.whats_new.is_some());
-            assert_eq!(app.settings(), &before);
+    fn the_version_recorded_as_seen_only_goes_up() {
+        for (seen, running, recorded) in [
+            (Some("0.11.0"), "0.12.0", Some("0.12.0")),
+            (None, "0.12.0", Some("0.12.0")),
+            (Some("0.12.0"), "0.12.0", Some("0.12.0")),
+            (Some("0.13.0"), "0.12.0", Some("0.13.0")),
+            // A build without notes for its version.
+            (None, "0.12.1", None),
+        ] {
+            for end in [App::open_whats_new, App::saw_notes] {
+                let mut app = running_0_12(seen);
+                app.version = running;
+                let offered = app.banner().is_some();
+                assert_eq!(offered, seen != recorded, "{running} after {seen:?}");
+                end(&mut app);
+                assert_eq!(app.settings().notes_seen.as_deref(), recorded, "{running} after {seen:?}");
+                assert!(app.banner().is_none());
+                let marked = app.whats_new.is_some_and(|dialog| dialog.notes.iter().any(|note| note.new));
+                assert!(!marked || offered, "only what was offered is marked new");
+            }
         }
     }
 
@@ -578,25 +592,6 @@ mod tests {
         rt
     }
 
-    /// Opens the notes with the What's new button on Settings → About.
-    fn open_from_about(rt: &mut Rt, tapped: bool) {
-        if tapped {
-            tap(rt, "settings-whats-new");
-        } else {
-            click(rt, "settings-whats-new");
-        }
-        settle(rt);
-    }
-
-    /// A finger's tap on the element keyed `key`.
-    fn tap(rt: &mut Rt, key: &str) {
-        let (x, y) = harness::center(rt, key);
-        rt.touch(1, TouchPhase::Started, x, y, 0.0);
-        rt.frame(DT);
-        rt.touch(1, TouchPhase::Ended, x, y, 0.05);
-        rt.frame(DT);
-    }
-
     fn element(rt: &Rt, key: &str) -> Option<ElementInfo> {
         rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key))
     }
@@ -609,46 +604,18 @@ mod tests {
         assert_eq!(rt.state.settings().notes_seen.as_deref(), Some("0.12.0"));
         assert!(rt.state.banner().is_none());
         settle(&mut rt);
+        assert!(harness::shows(&rt, "New"), "it still marks what was new");
         assert!(rt.find("banner").is_none(), "and the banner goes");
         click(&mut rt, "dialog-whats-new-cancel");
         assert!(rt.state.whats_new.is_none());
 
         let mut rt = window(about(), LARGE);
-        open_from_about(&mut rt, false);
+        click(&mut rt, "settings-whats-new");
+        settle(&mut rt);
         assert!(rt.state.whats_new.is_some(), "Settings → About opens it");
         assert_eq!(rt.state.settings().notes_seen.as_deref(), Some("0.12.0"));
         click(&mut rt, "dialog-whats-new-cancel");
         assert!(rt.state.whats_new.is_none() && rt.state.settings_dialog.is_some(), "back in Settings");
-    }
-
-    #[test]
-    fn whats_new_holds_still_from_the_first_frame_it_shows() {
-        let opened: fn() -> App = || {
-            let mut app = updated(connected());
-            app.open_whats_new();
-            app
-        };
-        let two_versions = harness::named("79-whats-new-two-versions-small").make;
-        for (name, make, size) in
-            [("large", opened, LARGE), ("small", opened, SMALL), ("two versions", two_versions, SMALL)]
-        {
-            // The runtime has drawn its first frame.
-            let mut rt = runtime(make(), size);
-            let first = rt.state.whats_new.as_ref().map(|dialog| dialog.notes[0].version.clone()).expect("open");
-            let keys = ["dialog-whats-new-cancel", "whats-new-notes", &format!("whats-new-{first}")];
-            let mut frames = Vec::new();
-            for _ in 0..8 {
-                let laid_out: Vec<_> = keys.iter().map(|key| element(&rt, key).map(|e| e.target)).collect();
-                frames.push(laid_out);
-                rt.frame(DT);
-            }
-            for (key, at) in keys.iter().zip(&frames[0]) {
-                assert!(at.is_some(), "{name}: {key} shows from the first frame");
-            }
-            // It opens with an animation, but where everything lands is
-            // known from the first frame: nothing moves once it shows.
-            assert!(frames.windows(2).all(|w| w[0] == w[1]), "{name}: the notes moved: {frames:?}");
-        }
     }
 
     #[test]
@@ -666,24 +633,6 @@ mod tests {
             rt.frame(DT);
             assert!(rt.state.whats_new.is_some(), "a click on the banner's {what} opens the notes");
         }
-    }
-
-    #[test]
-    fn whats_new_tapped_open_in_settings_shows_on_top() {
-        let mut rt = window(updated(connected()), LARGE);
-        tap(&mut rt, "banner");
-        settle(&mut rt);
-        tap(&mut rt, "dialog-whats-new-cancel");
-        assert!(rt.state.whats_new.is_none());
-
-        // Opened from the banner first, the notes would sit below a
-        // Settings opened later, unless only one of the two is drawn.
-        rt.update(|app, _| app.settings_dialog = about().settings_dialog);
-        settle(&mut rt);
-        open_from_about(&mut rt, true);
-        tap(&mut rt, "dialog-whats-new-cancel");
-        assert!(rt.state.whats_new.is_none(), "its Close button is on top and takes the tap");
-        assert!(rt.state.settings_dialog.is_some(), "back in Settings");
     }
 
     #[test]

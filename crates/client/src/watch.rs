@@ -469,87 +469,34 @@ pub(crate) fn alone(app: App) -> rune::App<App> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keys::{Key, Mods};
 
+    /// A stream whose size changes now and then, with a picture cut short
+    /// here and there: the window has the newest whole picture, in its own
+    /// colours, and is told to lay itself out again only for a new size.
     #[test]
-    fn fullscreen_actions_follow_the_live_profile_bindings() {
-        let mut bindings = Bindings::default();
-        let mut hold = None;
-        let down = |key| Input::Key { key, physical: key, pressed: true, repeat: false, mods: Mods::NONE };
-        assert_eq!(fullscreen_action(&bindings, down(Key::F11)), Some(KeyAction::ToggleFullscreen));
-        assert_eq!(fullscreen_action(&bindings, down(Key::Escape)), Some(KeyAction::ExitFullscreen));
-        let f6 = down(Key::F6);
-        let binding = crate::bindings::Binding::Chord(Chord::from_press(f6).unwrap().0);
-        bindings.set(KeyAction::ExitFullscreen, &mut hold, Some(binding)).unwrap();
-        assert_eq!(fullscreen_action(&bindings, down(Key::Escape)), None);
-        assert_eq!(fullscreen_action(&bindings, f6), Some(KeyAction::ExitFullscreen));
-    }
+    fn the_newest_whole_picture_is_shown() {
+        let mut rng = fastrand::Rng::with_seed(1);
+        let (frames, mut rgba) = (Frames::default(), Vec::new());
+        let mut shown: Option<((u32, u32), Vec<u8>)> = None;
+        for n in 0..300 {
+            let (width, height) = rng.choice([(4, 2), (2, 4), (7, 3)]).unwrap();
+            let whole = rng.u8(0..5) != 0;
+            let colors: Vec<[u8; 3]> =
+                (0..if whole { width * height } else { 3 }).map(|_| [rng.u8(..), rng.u8(..), rng.u8(..)]).collect();
+            // The decoder gives 0x00RRGGBB.
+            let pixels = colors.iter().map(|&[r, g, b]| u32::from_be_bytes([0, r, g, b])).collect();
+            let told = frames.show(&Picture { width, height, pixels }, &mut rgba);
 
-    fn area(x: f32, y: f32, width: f32, height: f32) -> Area {
-        Area { x, y, width, height }
-    }
-
-    #[test]
-    fn one_screen_fills_the_window() {
-        assert_eq!(arrange((960.0, 540.0), 1, None, Strip::Shown), [Some(area(0.0, 0.0, 960.0, 540.0))]);
-        assert_eq!(arrange((960.0, 540.0), 1, Some(0), Strip::Shown), [Some(area(0.0, 0.0, 960.0, 540.0))]);
-    }
-
-    #[test]
-    fn two_sit_side_by_side_and_three_or_four_in_two_rows() {
-        assert_eq!(
-            arrange((960.0, 540.0), 2, None, Strip::Shown),
-            [Some(area(8.0, 8.0, 468.0, 524.0)), Some(area(484.0, 8.0, 468.0, 524.0))]
-        );
-        let three = arrange((960.0, 540.0), 3, None, Strip::Shown);
-        assert_eq!(
-            three,
-            [
-                Some(area(8.0, 8.0, 468.0, 258.0)),
-                Some(area(484.0, 8.0, 468.0, 258.0)),
-                Some(area(246.0, 274.0, 468.0, 258.0))
-            ],
-            "last one centered"
-        );
-        let four = arrange((960.0, 540.0), 4, None, Strip::Shown);
-        assert_eq!(four[3], Some(area(484.0, 274.0, 468.0, 258.0)));
-    }
-
-    #[test]
-    fn a_focused_screen_fills_the_window_above_a_strip_of_the_others() {
-        let focused = arrange((960.0, 540.0), 3, Some(1), Strip::Shown);
-        assert_eq!(
-            focused,
-            [
-                Some(area(8.0, 440.0, 163.0, 92.0)),
-                Some(area(8.0, 8.0, 944.0, 424.0)),
-                Some(area(179.0, 440.0, 163.0, 92.0))
-            ]
-        );
-        let full = arrange((1920.0, 1080.0), 3, Some(2), Strip::Hidden);
-        assert_eq!(full, [None, None, Some(area(0.0, 0.0, 1920.0, 1080.0))], "full screen shows only the focused one");
-        let low = arrange((960.0, 270.0), 2, Some(0), Strip::Shown);
-        assert_eq!(low, [Some(area(0.0, 0.0, 960.0, 270.0)), None], "no room for the strip");
-    }
-
-    #[test]
-    fn pictures_reach_rune_as_rgba_and_only_a_new_size_is_news() {
-        let frames = Frames::default();
-        let mut rgba = Vec::new();
-        assert!(!frames.arrived() && !frames.take_news(), "nothing yet");
-        let picture = |width, pixel| Picture { width, height: 1, pixels: vec![pixel; width as usize] };
-        assert!(frames.show(&picture(2, 0x0012_3456), &mut rgba), "the first picture");
-        assert!(frames.arrived() && frames.take_news() && !frames.take_news(), "news once");
-        assert!(!frames.show(&picture(2, 0x00ab_cdef), &mut rgba), "same size: Rune repaints, the view stays");
-        assert_eq!(
-            frames.pixels.to_rgba().map(|(.., rgba)| rgba),
-            Some(vec![0xab, 0xcd, 0xef, 0xFF, 0xab, 0xcd, 0xef, 0xFF])
-        );
-        assert!(frames.show(&picture(3, 0), &mut rgba) && frames.take_news(), "a new size");
-        assert!(
-            !frames.show(&Picture { width: 4, height: 4, pixels: vec![0; 3] }, &mut rgba),
-            "short pictures are dropped"
-        );
-        assert_eq!(frames.pixels.size(), (3, 1));
+            let before = shown.as_ref().map(|(size, _)| *size);
+            if whole {
+                shown = Some(((width, height), colors.iter().flat_map(|&[r, g, b]| [r, g, b, 255]).collect()));
+            }
+            let size = shown.as_ref().map(|(size, _)| *size);
+            assert_eq!(told, size != before, "picture {n}");
+            assert_eq!((frames.take_news(), frames.take_news()), (told, false), "picture {n} is news once");
+            assert_eq!(frames.arrived(), shown.is_some(), "picture {n}");
+            let now = frames.pixels.to_rgba().map(|(width, height, rgba)| ((width, height), rgba));
+            assert_eq!(now.filter(|_| frames.arrived()), shown, "picture {n}");
+        }
     }
 }

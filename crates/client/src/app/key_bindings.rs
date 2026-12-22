@@ -359,11 +359,205 @@ fn background_toggle(app: &App, action: Action, idle: bool) -> El {
 
 #[cfg(test)]
 mod tests {
-    use rune::{Key as K, Mods as M, PhysicalInput, PointerButton};
+    use std::cell::RefCell;
+    use std::collections::{BTreeMap, VecDeque};
+    use std::rc::Rc;
 
-    use super::super::harness::{DT, Rt, center, click, open, press, visible_strings};
+    use rune::{Key as K, KeyEvent, Mods as M, PhysicalInput, PhysicalKeyCode as Code, PointerButton};
+
+    use super::super::App;
+    use super::super::harness::{
+        DT, Rt, SMALL, bind, center, click, connected, open, press, rect, runtime, settle, shows, visible_strings,
+    };
     use crate::audio::PttKey;
-    use crate::bindings::Action;
+    use crate::bindings::{Action, Binding, Bindings, Chord, Hotkey};
+    use crate::hotkey::{Backend, Hotkeys, State};
+    use crate::keys::{Key, Mods};
+
+    const ALT: Mods = Mods { alt: true, ..Mods::NONE };
+
+    /// A key of a US keyboard: where it is, what it types alone and with
+    /// Shift or its name, what T7 calls it in a shortcut and as the key held
+    /// to talk, and Windows' code for it, which settings files keep.
+    type Cap = (Code, K, K, String, String, u16);
+
+    /// The whole keyboard, but for the keys that only modify others.
+    fn keyboard() -> Vec<Cap> {
+        const DIGITS: [(Code, char); 10] = [
+            (Code::Digit0, ')'),
+            (Code::Digit1, '!'),
+            (Code::Digit2, '@'),
+            (Code::Digit3, '#'),
+            (Code::Digit4, '$'),
+            (Code::Digit5, '%'),
+            (Code::Digit6, '^'),
+            (Code::Digit7, '&'),
+            (Code::Digit8, '*'),
+            (Code::Digit9, '('),
+        ];
+        const LETTERS: [Code; 26] = [
+            Code::KeyA,
+            Code::KeyB,
+            Code::KeyC,
+            Code::KeyD,
+            Code::KeyE,
+            Code::KeyF,
+            Code::KeyG,
+            Code::KeyH,
+            Code::KeyI,
+            Code::KeyJ,
+            Code::KeyK,
+            Code::KeyL,
+            Code::KeyM,
+            Code::KeyN,
+            Code::KeyO,
+            Code::KeyP,
+            Code::KeyQ,
+            Code::KeyR,
+            Code::KeyS,
+            Code::KeyT,
+            Code::KeyU,
+            Code::KeyV,
+            Code::KeyW,
+            Code::KeyX,
+            Code::KeyY,
+            Code::KeyZ,
+        ];
+        const SIGNS: [(Code, char, char, &str, u16); 11] = [
+            (Code::Backquote, '`', '~', "Backtick", 0xC0),
+            (Code::Minus, '-', '_', "Minus", 0xBD),
+            (Code::Equal, '=', '+', "Equals", 0xBB),
+            (Code::BracketLeft, '[', '{', "OpenBracket", 0xDB),
+            (Code::BracketRight, ']', '}', "CloseBracket", 0xDD),
+            (Code::Backslash, '\\', '|', "Backslash", 0xDC),
+            (Code::Semicolon, ';', ':', "Semicolon", 0xBA),
+            (Code::Quote, '\'', '"', "Quote", 0xDE),
+            (Code::Comma, ',', '<', "Comma", 0xBC),
+            (Code::Period, '.', '>', "Period", 0xBE),
+            (Code::Slash, '/', '?', "Slash", 0xBF),
+        ];
+        const FUNCTIONS: [Code; 12] = [
+            Code::F1,
+            Code::F2,
+            Code::F3,
+            Code::F4,
+            Code::F5,
+            Code::F6,
+            Code::F7,
+            Code::F8,
+            Code::F9,
+            Code::F10,
+            Code::F11,
+            Code::F12,
+        ];
+        let named = [
+            (Code::Backspace, K::Backspace, "Backspace", "Backspace", 0x08),
+            (Code::Tab, K::Tab, "Tab", "Tab", 0x09),
+            (Code::Enter, K::Enter, "Enter", "Enter", 0x0D),
+            (Code::Escape, K::Escape, "Escape", "Esc", 0x1B),
+            (Code::Space, K::Text(" ".into()), "Space", "Space", 0x20),
+            (Code::PageUp, K::PageUp, "PageUp", "Page Up", 0x21),
+            (Code::PageDown, K::PageDown, "PageDown", "Page Down", 0x22),
+            (Code::End, K::End, "End", "End", 0x23),
+            (Code::Home, K::Home, "Home", "Home", 0x24),
+            (Code::ArrowLeft, K::Left, "Left", "Left", 0x25),
+            (Code::ArrowUp, K::Up, "Up", "Up", 0x26),
+            (Code::ArrowRight, K::Right, "Right", "Right", 0x27),
+            (Code::ArrowDown, K::Down, "Down", "Down", 0x28),
+            (Code::Insert, K::Insert, "Insert", "Insert", 0x2D),
+            (Code::Delete, K::Delete, "Delete", "Delete", 0x2E),
+        ];
+        let text = |c: char| K::Text(c.to_string());
+        let mut keys: Vec<Cap> = Vec::new();
+        for (n, (code, shifted)) in DIGITS.into_iter().enumerate() {
+            let digit = char::from(b'0' + n as u8);
+            keys.push((code, text(digit), text(shifted), digit.into(), digit.into(), digit as u16));
+        }
+        for (n, code) in LETTERS.into_iter().enumerate() {
+            let letter = char::from(b'A' + n as u8);
+            let typed = text(letter.to_ascii_lowercase());
+            keys.push((code, typed, text(letter), letter.into(), letter.into(), letter as u16));
+        }
+        for (code, alone, shifted, name, vk) in SIGNS {
+            keys.push((code, text(alone), text(shifted), name.into(), alone.into(), vk));
+        }
+        for (n, code) in (1..).zip(FUNCTIONS) {
+            let name = format!("F{n}");
+            keys.push((code, K::Function(n), K::Function(n), name.clone(), name, 0x6F + u16::from(n)));
+        }
+        for (code, key, name, label, vk) in named {
+            keys.push((code, key.clone(), key, name.into(), label.into(), vk));
+        }
+        keys
+    }
+
+    /// Presses or releases a key the way the window hears of it: the place on
+    /// the keyboard, what it means with `mods` held, and what it types without.
+    fn key(rt: &mut Rt, (code, alone, shifted, ..): &Cap, mods: M, pressed: bool, repeat: bool) {
+        let key = if mods.shift { shifted.clone() } else { alone.clone() };
+        let base = if let K::Text(text) = alone { text.chars().next() } else { None };
+        let consumed_mods = M::NONE;
+        let event = PhysicalInput::Key { key: *code, mods, pressed, repeat, text: None, consumed_mods };
+        rt.physical_then(event, Some(KeyEvent { key, mods }), base, None);
+    }
+
+    /// Every key of the keyboard, recorded as a shortcut and as the key held
+    /// to talk: T7 shows its name, the shortcut works, and the microphone is
+    /// open for just as long as the key is down, whatever is typed meanwhile
+    /// and even when Shift changes what the key types before it is let go.
+    #[test]
+    fn every_key_can_be_a_shortcut_and_open_the_microphone() {
+        // Any page of Settings will do; this one is quick to draw.
+        let mut rt = open("43-settings-about-updates-small");
+        let shortcut = M { cmd: true, alt: true, shift: true, ..M::NONE };
+        let shift = M { shift: true, ..M::NONE };
+        let keyboard = keyboard();
+        for (n, cap) in keyboard.iter().enumerate() {
+            let (code, .., name, label, vk) = cap;
+            let away = rt.state.settings.status.away;
+            rt.state.record_binding(Action::ToggleAway, M::NONE);
+            for _recorded_then_used in 0..2 {
+                key(&mut rt, cap, shortcut, true, false);
+                key(&mut rt, cap, shortcut, false, false);
+            }
+            rt.frame(DT);
+            let chord = rt.state.settings.bindings.chord(Action::ToggleAway).expect("just recorded");
+            assert_eq!(chord.mods, Mods { command: true, alt: true, shift: true, control: false }, "{code:?}");
+            let shown = chord.label();
+            assert_eq!(shown.rsplit('+').next(), Some(name.as_str()), "{code:?} shows as {shown}");
+            assert_ne!(rt.state.settings.status.away, away, "{shown} toggles away");
+            rt.state.settings.bindings.reset(Action::ToggleAway, &mut None).unwrap();
+
+            // Escape stops a recording; every other key can open the microphone.
+            if *code == Code::Escape {
+                continue;
+            }
+            // With nothing else bound, any key is free.
+            for &action in Action::ALL {
+                rt.state.settings.bindings.set(action, &mut None, None).unwrap();
+            }
+            let open = |rt: &Rt| rt.state.local_ptt.is_down();
+            rt.state.record_binding(Action::HoldToTalk, M::NONE);
+            key(&mut rt, cap, M::NONE, true, false);
+            key(&mut rt, cap, M::NONE, false, false);
+            // Now that it is recorded, it is held while another key is typed.
+            let other = &keyboard[(n + 1) % keyboard.len()];
+            key(&mut rt, cap, M::NONE, true, false);
+            key(&mut rt, cap, M::NONE, true, true);
+            key(&mut rt, other, M::NONE, true, false);
+            key(&mut rt, other, M::NONE, false, false);
+            rt.frame(DT);
+            let hold = rt.state.settings.audio.ptt_key;
+            assert_eq!(hold, Some(PttKey { vk: *vk }), "{code:?}");
+            assert_eq!(Binding::Hold(hold.unwrap()).label(), *label, "{code:?}");
+            assert!(open(&rt), "{label} is held");
+            key(&mut rt, cap, shift, false, false);
+            rt.frame(DT);
+            assert!(!open(&rt), "{label} was let go with Shift down");
+            rt.state.settings.audio.ptt_key = None;
+            rt.state.settings.bindings = Bindings::default();
+        }
+    }
 
     fn away_label(rt: &Rt) -> String {
         rt.state.settings.bindings.get(Action::ToggleAway, None).expect("Toggle away is bound").label()
@@ -410,21 +604,27 @@ mod tests {
 
     #[test]
     #[cfg(any(windows, target_os = "macos"))]
-    fn hold_to_talk_records_a_side_mouse_button() {
+    fn hold_to_talk_records_the_middle_and_side_mouse_buttons() {
         let mut rt = open("47-key-bindings-small");
         assert_eq!(rt.state.settings.audio.ptt_key, None);
-        click(&mut rt, "binding-hold-to-talk");
-        assert!(rt.state.capturing_binding());
-        let (x, y) = center(&rt, "settings-content");
-        rt.button_down(x, y, PointerButton::Back);
-        rt.frame(DT);
-        rt.button_up(x, y, PointerButton::Back);
-        rt.frame(DT);
-        assert!(!rt.state.capturing_binding());
-        assert_eq!(rt.state.settings.audio.ptt_key, Some(PttKey { vk: 0x05 }));
-        rt.settle_all();
-        rt.frame(DT);
-        assert!(visible_strings(&rt).contains("Mouse 4"), "the row shows the button it recorded");
+        for (button, vk, name) in [
+            (PointerButton::Middle, 0x04, "Middle mouse"),
+            (PointerButton::Back, 0x05, "Mouse 4"),
+            (PointerButton::Forward, 0x06, "Mouse 5"),
+        ] {
+            click(&mut rt, "binding-hold-to-talk");
+            assert!(rt.state.capturing_binding());
+            let (x, y) = center(&rt, "settings-content");
+            rt.button_down(x, y, button);
+            rt.frame(DT);
+            rt.button_up(x, y, button);
+            rt.frame(DT);
+            assert!(!rt.state.capturing_binding());
+            assert_eq!(rt.state.settings.audio.ptt_key, Some(PttKey { vk }));
+            rt.settle_all();
+            rt.frame(DT);
+            assert!(visible_strings(&rt).contains(name), "the row shows {name}, the button it recorded");
+        }
     }
 
     #[test]
@@ -442,19 +642,20 @@ mod tests {
         assert!(visible_strings(&rt).contains("A mouse button can't be held to talk on Linux yet."));
     }
 
-    /// Where every drawn element sits, to see whether anything moved.
-    fn layout(rt: &Rt) -> Vec<(String, [f32; 4])> {
-        rt.elements().iter().map(|e| (e.path.clone(), e.rect)).collect()
+    /// Where each message sits, to see whether the chat moved.
+    fn layout(rt: &Rt) -> Vec<[f32; 4]> {
+        let messages = 1..=5;
+        messages.map(|id| rect(rt, &super::super::widgets::key::message(id))).collect()
     }
 
     #[test]
     fn holding_the_middle_button_to_talk_leaves_the_chat_still() {
-        let mut app = super::super::harness::connected();
+        let mut app = connected();
         app.settings.audio.ptt_key = Some(PttKey { vk: 0x04 });
-        let mut rt = super::super::harness::runtime(app, super::super::harness::SMALL);
+        let mut rt = runtime(app, SMALL);
         // A middle press autoscrolls on Windows and Linux.
         rt.core_mut().set_autoscroll_enabled(true);
-        super::super::harness::settle(&mut rt);
+        settle(&mut rt);
         let before = layout(&rt);
         let (x, y) = center(&rt, "chat-scroll");
         rt.button_down(x, y, PointerButton::Middle);
@@ -465,5 +666,105 @@ mod tests {
         rt.button_up(x, y - 120.0, PointerButton::Middle);
         rt.frame(DT);
         assert!(layout(&rt) == before, "holding the button to talk scrolled the chat");
+    }
+
+    #[test]
+    fn a_button_names_the_shortcut_it_has_now() {
+        let mut rt = runtime(connected(), SMALL);
+        let chord = Chord { mods: ALT, key: Key::F6 };
+        for (binding, name) in [
+            (Some(Binding::Chord(chord)), format!("Mute microphone ({})", chord.label())),
+            (None, "Mute microphone".to_owned()),
+        ] {
+            rt.update(move |app: &mut App, _| {
+                app.settings.bindings.set(Action::ToggleMic, &mut None, binding).unwrap();
+            });
+            settle(&mut rt);
+            assert!(shows(&rt, &name), "{name}");
+        }
+    }
+
+    /// The system's side of background shortcuts: what T7 holds there, and
+    /// presses on their way to it.
+    #[derive(Clone, Default)]
+    struct System(Rc<RefCell<Shared>>);
+
+    #[derive(Default)]
+    struct Shared {
+        held: BTreeMap<i32, Hotkey>,
+        presses: VecDeque<i32>,
+    }
+
+    impl Backend for System {
+        fn register(&mut self, id: i32, hotkey: Hotkey) -> Result<(), String> {
+            self.0.borrow_mut().held.insert(id, hotkey);
+            Ok(())
+        }
+
+        fn unregister(&mut self, id: i32) {
+            self.0.borrow_mut().held.remove(&id);
+        }
+
+        fn next_press(&mut self) -> Option<i32> {
+            self.0.borrow_mut().presses.pop_front()
+        }
+    }
+
+    /// While another app has the keyboard, T7 hears only of the shortcuts
+    /// that are on, each does what it does in T7, and one that is off, being
+    /// recorded, or in use inside T7 is left to the other app.
+    #[test]
+    fn background_shortcuts_follow_the_settings() {
+        let system = System::default();
+        let mut rt = open("47-key-bindings-small");
+        rt.state.hotkeys = Hotkeys::with_backend(Box::new(system.clone()));
+        let held = || system.0.borrow().held.clone();
+        let hotkey = |rt: &Rt, action| rt.state.settings.bindings.chord(action).unwrap().hotkey().unwrap();
+        // Presses `hotkey` in the other app; then what T7 mutes.
+        let press = |rt: &mut Rt, hotkey: Hotkey| {
+            let id = held().into_iter().find(|(_, registered)| *registered == hotkey).map(|(id, _)| id);
+            system.0.borrow_mut().presses.extend(id);
+            rt.frame(DT);
+            let status = rt.state.settings.status;
+            (status.muted, status.deafened)
+        };
+        rt.frame(DT);
+        assert_eq!(held().len(), 0, "off until turned on");
+
+        let (mic, sound) = (hotkey(&rt, Action::ToggleMic), hotkey(&rt, Action::ToggleSound));
+        rt.state.settings.background.set(Action::ToggleMic, true);
+        rt.frame(DT);
+        assert_eq!(press(&mut rt, sound), (false, false), "not turned on");
+        assert_eq!(press(&mut rt, mic), (true, false));
+        rt.state.settings.background.set(Action::ToggleSound, true);
+        rt.frame(DT);
+        assert_eq!(press(&mut rt, sound), (true, true));
+        assert_eq!(press(&mut rt, mic), (false, true));
+        assert_eq!(press(&mut rt, sound), (false, false));
+
+        // A press that was on its way when its shortcut changed.
+        let old = *held().iter().find(|(_, registered)| **registered == mic).unwrap().0;
+        bind(&mut rt.state, Action::ToggleMic, Key::F6, ALT);
+        system.0.borrow_mut().presses.push_back(old);
+        rt.frame(DT);
+        assert!(!rt.state.settings.status.muted, "the old shortcut no longer works");
+        assert_eq!(press(&mut rt, mic), (false, false));
+        let new = hotkey(&rt, Action::ToggleMic);
+        assert_eq!(press(&mut rt, new), (true, false));
+
+        rt.state.record_binding(Action::ToggleAway, M::NONE);
+        rt.frame(DT);
+        assert_eq!(held().len(), 0, "while a shortcut is recorded");
+        rt.state.stop_recording();
+
+        bind(&mut rt.state, Action::ToggleMic, Key::F11, Mods::NONE);
+        rt.frame(DT);
+        assert_eq!(held().into_values().collect::<Vec<_>>(), [sound], "F11 also opens full screen");
+        let State::Failed(why) = rt.state.hotkeys.state(Action::ToggleMic) else { panic!("it can't be used") };
+        assert!(why.contains(Action::ToggleFullscreen.label()), "{why}");
+
+        rt.state.settings.background.set(Action::ToggleSound, false);
+        rt.frame(DT);
+        assert_eq!(held().len(), 0, "turned off again");
     }
 }

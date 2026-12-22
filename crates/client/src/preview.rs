@@ -50,29 +50,23 @@ fn thumbnail(picture: &Picture, size: [usize; 2]) -> Image {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::screen::scale::tests::{drawn_slowly, some_picture};
 
-    fn picture(width: u32, height: u32, pixel: u32) -> Picture {
-        Picture { width, height, pixels: vec![pixel; (width * height) as usize] }
-    }
-
+    /// The still on a card is the whole screen in its own colours, with black
+    /// where its shape leaves room, and nothing see-through.
     #[test]
-    fn a_wide_screen_fills_the_still() {
-        let still = thumbnail(&picture(1920, 1080, 0x0012_3456), [176, 99]);
-        assert_eq!(still.size, [176, 99]);
-        assert!(still.pixels.iter().all(|&p| p == [0x12, 0x34, 0x56, 0xFF]));
-    }
-
-    const WHITE: [u8; 4] = [0xFF; 4];
-    const BLACK: [u8; 4] = [0, 0, 0, 0xFF];
-
-    #[test]
-    fn a_square_screen_gets_black_bars_at_the_sides() {
-        let still = thumbnail(&picture(1000, 1000, 0x00FF_FFFF), [320, 180]);
-        let row = &still.pixels[..320];
-        let white = row.iter().filter(|&&p| p == WHITE).count();
-        assert_eq!(white, 180);
-        assert_eq!(row[69], BLACK);
-        assert_eq!(row[70], WHITE);
-        assert_eq!(row[250], BLACK);
+    fn a_still_shows_the_whole_screen_in_its_own_colours() {
+        let mut rng = fastrand::Rng::with_seed(1);
+        for _ in 0..200 {
+            let picture = some_picture(&mut rng);
+            let size = [rng.usize(1..40), rng.usize(1..40)];
+            let still = thumbnail(&picture, size);
+            assert_eq!(still.size, size);
+            for (&[r, g, b, alpha], (rgb, off)) in still.pixels.iter().zip(drawn_slowly(&picture, size[0], size[1])) {
+                let near =
+                    [r, g, b].into_iter().zip(rgb).all(|(got, want)| (f64::from(got) - want).abs() <= off + 1e-6);
+                assert!(near && alpha == 255, "{:?}, not {rgb:?}", [r, g, b, alpha]);
+            }
+        }
     }
 }

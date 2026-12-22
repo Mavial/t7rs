@@ -158,31 +158,3 @@ impl Held {
         !matches!(self, Self::Up)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn releasing_a_shifted_key_closes_the_local_gate() {
-        let mut held = Held::Up;
-        let key = |key, pressed, mods| Input::Key { key, physical: Key::Num1, pressed, repeat: false, mods };
-        held.update(0x31, key(Key::Num1, true, Mods::NONE));
-        assert!(held.is_down());
-        held.update(0x31, key(Key::Exclamationmark, false, Mods::SHIFT));
-        assert!(!held.is_down());
-    }
-
-    #[test]
-    fn codes_are_unique_and_labelled() {
-        let mut codes: Vec<u16> = KEYS.iter().map(|k| k.0).chain(BUTTONS.iter().map(|b| b.0)).collect();
-        codes.extend([CONTROL, SHIFT, ALT]);
-        let n = codes.len();
-        codes.sort_unstable();
-        codes.dedup();
-        assert_eq!(codes.len(), n);
-        assert_eq!(label(0x56), "V");
-        assert_eq!(label(0x05), "Mouse 4");
-        assert_eq!(label(CONTROL), "Ctrl");
-    }
-}

@@ -259,18 +259,56 @@ mod tests {
     use t7_proto::S2C;
     use t7_proto::perms::{ChannelPerms, Perm, Permissions, Perms};
 
-    use super::super::harness::{DT, LARGE, connected, ringed, runtime, settle};
-    use super::*;
+    use t7_proto::{C2S, ChannelKind, ChannelSettings, PasswordChange};
 
+    use super::super::harness::{DT, LARGE, bind, click, connected, press, ringed, runtime, sent, settle, type_text};
+    use super::*;
+    use crate::bindings::Action;
+    use crate::keys::{Key, Mods};
+
+    /// Each dialog has the caret in its first field, waits for what it can't
+    /// do without, and sends what was typed when its button or the key bound
+    /// to it is pressed.
     #[test]
-    fn a_dialog_opens_with_its_first_field_ringed() {
+    fn a_dialog_opens_ready_to_type_and_sends_what_was_typed() {
         type Open = fn(&mut App);
-        let dialogs: [(Open, &str); 7] = [
-            (|app| app.open_kick(4, false), "dialog-moderation-reason"),
-            (|app| app.open_ban(4), "dialog-moderation-reason"),
-            (|app| app.open_poke(4), "dialog-poke-message"),
-            (|app| app.open_create_channel(Some(2)), "channel-name"),
-            (|app| app.open_edit_channel(2), "channel-name"),
+        let settings = |name: &str, topic: &str| ChannelSettings {
+            name: name.into(),
+            topic: topic.into(),
+            max_clients: None,
+            password: PasswordChange::Keep,
+        };
+        let create =
+            |parent, settings| C2S::CreateChannel { parent, settings, temporary: false, kind: ChannelKind::Voice };
+        let kick = |from_server| C2S::Kick { target: 4, from_server, reason: "hey".into() };
+        let ban = C2S::Ban { target: 4, duration_secs: Some(86_400), reason: "hey".into(), include_ip: true };
+        let edited = C2S::EditChannel { id: 2, settings: settings("Gameshey", "Ranked tonight at 9") };
+        let dialogs: [(Open, &str, Action, C2S, bool); 9] = [
+            (|app| app.open_kick(4, false), "dialog-moderation-reason", Action::KickChannel, kick(false), false),
+            (|app| app.open_kick(4, true), "dialog-moderation-reason", Action::KickServer, kick(true), false),
+            (|app| app.open_ban(4), "dialog-moderation-reason", Action::Ban, ban, false),
+            (
+                |app| app.open_poke(4),
+                "dialog-poke-message",
+                Action::SendPoke,
+                C2S::Poke { target: 4, message: "hey".into() },
+                false,
+            ),
+            (
+                |app| app.open_create_channel(None),
+                "channel-name",
+                Action::CreateChannel,
+                create(None, settings("hey", "")),
+                true,
+            ),
+            (
+                |app| app.open_create_channel(Some(2)),
+                "channel-name",
+                Action::CreateSubchannel,
+                create(Some(2), settings("hey", "")),
+                true,
+            ),
+            (|app| app.open_edit_channel(2), "channel-name", Action::EditChannel, edited, false),
             (
                 |app| {
                     // Santi may skip passwords; someone who may only join is asked for one.
@@ -280,10 +318,19 @@ mod tests {
                     app.join_channel(4);
                 },
                 "dialog-channel-password",
+                Action::JoinPassword,
+                C2S::JoinChannel { channel: 4, password: Some("hey".into()) },
+                true,
             ),
-            (|app| app.open_claim_ownership(), "dialog-channel-token"),
+            (
+                |app| app.open_claim_ownership(),
+                "dialog-channel-token",
+                Action::ClaimOwnership,
+                C2S::ClaimOwnership { token: "hey".into() },
+                true,
+            ),
         ];
-        for (open, field) in dialogs {
+        for (open, field, action, message, needs_text) in dialogs {
             let mut rt = runtime(connected(), LARGE);
             settle(&mut rt);
             rt.update(move |app: &mut App, _| open(app));
@@ -291,7 +338,33 @@ mod tests {
             for _ in 0..10 {
                 rt.frame(DT);
             }
-            assert!(ringed(&rt, field), "{field} has the caret and shows it with the focus ring");
+            assert!(ringed(&rt, field), "{field} shows the focus ring");
+            assert!(rt.elements().iter().any(|e| e.focused && e.path.contains(field)), "{field} has the caret");
+
+            let button = match field.strip_prefix("dialog-").and_then(|field| field.split('-').next()) {
+                Some(kind) => format!("dialog-{kind}-submit"),
+                None => "dialog-channel-submit".to_owned(),
+            };
+            sent(&rt);
+            if needs_text {
+                click(&mut rt, &button);
+                assert_eq!(sent(&rt), [], "{action:?} with nothing typed");
+                rt.update(move |app: &mut App, _| open(app));
+                settle(&mut rt);
+            }
+            type_text(&mut rt, "hey");
+            settle(&mut rt);
+            click(&mut rt, &button);
+            assert_eq!(sent(&rt), std::slice::from_ref(&message), "{action:?} by its button");
+
+            bind(&mut rt.state, action, Key::F6, Mods::NONE);
+            rt.update(move |app: &mut App, _| open(app));
+            settle(&mut rt);
+            type_text(&mut rt, "hey");
+            press(&mut rt, rune::Key::Enter, rune::Mods::NONE);
+            assert_eq!(sent(&rt), [], "{action:?} no longer has Enter");
+            press(&mut rt, rune::Key::Function(6), rune::Mods::NONE);
+            assert_eq!(sent(&rt), [message], "{action:?} by its key");
         }
     }
 }

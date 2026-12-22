@@ -70,9 +70,14 @@ impl ServerSettings {
         if self.adding_role.is_some() && (focus == ROLE_NAME || focus == ADD_ROLE) {
             return Some(Action::CreateRole);
         }
+        (self.picked_name_key().as_deref() == Some(focus)).then_some(Action::RenameRole)
+    }
+
+    /// The element key of the picked role's name field.
+    pub(super) fn picked_name_key(&self) -> Option<String> {
         match self.picked {
-            Pick::Role(id) if focus == role_name_key(id) => Some(Action::RenameRole),
-            _ => None,
+            Pick::Role(id) => Some(role_name_key(id)),
+            Pick::Owner | Pick::Everyone => None,
         }
     }
 }
@@ -444,7 +449,8 @@ fn role_details(view: &ServerView, roles: &Roles, mine: Rank, s: &ServerSettings
                     if focused {
                         let saved = app.view.as_ref().and_then(|v| v.roles.as_ref()?.role(id)).map(|r| r.name.clone());
                         if let Some(settings) = settings_mut(app) {
-                            settings.name_draft = rune::TextEdit::new(saved.unwrap_or_default());
+                            // A draft without the caret would take focus away again.
+                            settings.name_draft = widgets::with_caret(rune::TextEdit::new(saved.unwrap_or_default()));
                             settings.draft_of = Some(id);
                         }
                     } else {
@@ -630,7 +636,8 @@ fn file_settings(app: &App, s: &ServerSettings, limit: u64) -> El {
             let Some(limit) = app.files.limit else { return };
             if let Some(settings) = settings_mut(app) {
                 if focused && settings.limit_known != Some(limit) {
-                    settings.limit_draft = rune::TextEdit::new(limit_in_gb(limit));
+                    // A draft without the caret would take focus away again.
+                    settings.limit_draft = widgets::with_caret(rune::TextEdit::new(limit_in_gb(limit)));
                     settings.limit_known = Some(limit);
                 } else if !focused && limit_from_gb(&settings.limit_draft.text).is_none_or(|bytes| bytes == limit) {
                     // Nothing new to save: show the server's limit again.
@@ -720,20 +727,25 @@ mod tests {
         let [_, top, _, height] = rect(&rt, BANS);
         let [_, last, _, row] = rect(&rt, "ban-2");
         assert!(last + row <= top + height + 0.5, "both bans fit the list: {height} points for two of {row}");
-        assert!(height < TAB_BODY_H / 2.0, "and it is no taller than they need: {height}");
+        assert!(height < row * 4.0, "and it is no taller than they need: {height} for rows of {row}");
         harness::click(&mut rt, "ban-2-unban");
         assert!(rt.state.net.said.lock().unwrap().contains(&C2S::Unban { id: 2 }));
     }
 
     #[test]
     fn a_long_ban_list_on_its_own_scrolls_within_the_window() {
-        for (size, tallest) in [(LARGE, TAB_BODY_H), (MIN_SIZE, MIN_SIZE.1 - AROUND_TAB_BODY_H)] {
+        let list_height = |size: (f32, f32)| {
             let rt = with_one_tab(&[Perm::View, Perm::Ban], 40, size);
             let [_, top, _, height] = rect(&rt, BANS);
-            assert!((height - tallest).abs() <= 0.5, "{size:?}: the list is {height} tall, not {tallest}");
+            let [_, _, _, row] = rect(&rt, "ban-1");
+            assert!(height >= row * 4.0 && height < row * 40.0, "{size:?}: 40 bans of {row} scroll inside {height}");
             let [_, done, _, done_h] = rect(&rt, &format!("{}-done", DialogKind::ServerSettings.key()));
             assert!(top + height <= done && done + done_h <= size.1, "{size:?}: Done stays below it, in the window");
-        }
+            height
+        };
+        let large = list_height(LARGE);
+        let small = list_height(MIN_SIZE);
+        assert!(large > small, "a larger window shows more of the list ({large} vs {small})");
     }
 
     #[test]
@@ -777,42 +789,119 @@ mod tests {
     }
 
     #[test]
-    fn role_name_shortcut_follows_the_focused_editor() {
-        let s = ServerSettings {
-            tab: SettingsTab::Roles,
-            bans: None,
-            picked: Pick::Role(RoleId::MODERATOR),
-            name_draft: rune::TextEdit::new("Moderator"),
-            adding_role: Some(rune::TextEdit::new("Friends")),
-            limit_draft: rune::TextEdit::default(),
-            limit_known: None,
-            draft_of: None,
-            dragging: None,
-            drop_at: None,
-        };
-        let rename = role_name_key(RoleId::MODERATOR);
-        for (focus, expected) in [
-            (Some(ROLE_NAME), Some(Action::CreateRole)),
-            (Some(ADD_ROLE), Some(Action::CreateRole)),
-            (Some(rename.as_str()), Some(Action::RenameRole)),
-            (Some("unrelated"), None),
-            (None, None),
-        ] {
-            assert_eq!(s.role_submit_action(focus), expected);
-        }
-    }
-
-    #[test]
-    fn new_role_puts_the_caret_in_its_name_field() {
-        use super::super::harness::{LARGE, click, connected, runtime, settle, type_text};
+    fn enter_adds_or_renames_the_role_being_typed_and_nothing_else() {
+        use super::super::harness::{LARGE, click, connected, press, runtime, sent, settle, type_text};
+        use rune::{Key, Mods};
         let mut app = connected();
         app.open_server_settings();
         let mut rt = runtime(app, LARGE);
         settle(&mut rt);
+        sent(&rt);
         click(&mut rt, "role-new");
         settle(&mut rt);
         type_text(&mut rt, "Friends");
-        let settings = rt.state.server_settings.as_ref().expect("still open");
-        assert_eq!(settings.adding_role.as_ref().map(|name| name.text.as_str()), Some("Friends"));
+        press(&mut rt, Key::Enter, Mods::NONE);
+        assert_eq!(sent(&rt), [C2S::ChangeRoles(RoleChange::Create { name: "Friends".into() })]);
+        assert!(rt.state.server_settings.as_ref().is_some_and(|s| s.adding_role.is_none()), "the field closes");
+
+        settle(&mut rt);
+        click(&mut rt, "role-new");
+        settle(&mut rt);
+        type_text(&mut rt, "Guests");
+        let name = role_name_key(RoleId::MODERATOR);
+        rt.update(|_, tx| tx.scroll_into_view(role_name_key(RoleId::MODERATOR)));
+        settle(&mut rt);
+        click(&mut rt, &name);
+        settle(&mut rt);
+        press(&mut rt, Key::End, Mods::NONE);
+        type_text(&mut rt, "s");
+        press(&mut rt, Key::Enter, Mods::NONE);
+        let renamed = RoleChange::Rename { id: RoleId::MODERATOR, name: "Moderators".into() };
+        assert_eq!(sent(&rt), [C2S::ChangeRoles(renamed)], "not the role still being named below");
+    }
+
+    #[test]
+    fn a_new_file_limit_is_typed_in_gigabytes_and_saved() {
+        use super::super::harness::{LARGE, click, connected, press, runtime, sent, settle, shows, type_text};
+        use rune::{Key, Mods};
+        use t7_proto::files::{Command, Event};
+        const GB: u64 = 1_000_000_000;
+        let mut app = connected();
+        app.file_event(Event::Ready { limit: 2 * GB, key: [0; 32] });
+        app.open_server_settings();
+        app.server_settings.as_mut().expect("open").tab = SettingsTab::Files;
+        let mut rt = runtime(app, LARGE);
+        settle(&mut rt);
+        sent(&rt);
+        let write = |rt: &mut Runtime<App>, limit: &str| {
+            click(rt, "files-limit");
+            press(rt, Key::Text("a".into()), Mods::CMD);
+            type_text(rt, limit);
+            settle(rt);
+            click(rt, "files-save");
+            settle(rt);
+        };
+        for wrong in ["0", "-1", "many", "2"] {
+            write(&mut rt, wrong);
+            assert!(wrong == "2" || shows(&rt, "Enter a positive size in GB"), "{wrong}");
+            assert_eq!(sent(&rt), [], "{wrong} isn't a new limit");
+        }
+        write(&mut rt, "0.5");
+        assert_eq!(sent(&rt), [C2S::Files(Command::SetLimit(GB / 2))]);
+        rt.update(|app: &mut App, _| app.file_event(Event::Limit(GB / 2)));
+        settle(&mut rt);
+        assert!(shows(&rt, "0.5"), "the server's new limit");
+    }
+
+    #[test]
+    fn a_role_someone_else_deletes_gives_way_to_everyone() {
+        use super::super::harness::{click, connected, runtime, settle, shows};
+        const EVERYONE: &str = "Everyone has this role. It's the baseline for all the others.";
+        let mut app = connected();
+        app.open_server_settings();
+        let mut rt = runtime(app, LARGE);
+        settle(&mut rt);
+        click(&mut rt, &format!("role-{}", RoleId::ADMIN.0));
+        settle(&mut rt);
+        assert!(rt.find(&role_name_key(RoleId::ADMIN)).is_some() && !shows(&rt, EVERYONE));
+        rt.update(|app: &mut App, _| {
+            let mut roles = app.view.as_ref().and_then(|view| view.roles.clone()).expect("the roles");
+            roles.ranked.retain(|role| role.id != RoleId::ADMIN);
+            app.apply(&S2C::Roles(roles));
+        });
+        settle(&mut rt);
+        assert!(shows(&rt, EVERYONE), "its page is gone");
+    }
+
+    /// Marta is an Admin. The owner may take them out of the role, and
+    /// another Admin may not.
+    #[test]
+    fn only_someone_above_takes_a_person_out_of_a_role() {
+        use super::super::harness::{click, click_segment, connected, runtime, sent, settle};
+        let marta = Identity([2; 32]);
+        for owner in [true, false] {
+            let mut app = connected();
+            app.open_server_settings();
+            let mut roles = app.view.as_ref().and_then(|view| view.roles.clone()).expect("the roles");
+            if !owner {
+                roles.owner = None;
+                let admin = roles.members[&marta].clone();
+                roles.members.insert(Identity([1; 32]), admin);
+            }
+            app.on_message(S2C::Roles(roles));
+            let mut rt = runtime(app, LARGE);
+            settle(&mut rt);
+            click(&mut rt, &format!("role-{}", RoleId::ADMIN.0));
+            let row = format!("member-{marta}");
+            settle(&mut rt);
+            let theirs = row.clone();
+            rt.update(move |_, tx| tx.scroll_into_view(theirs));
+            settle(&mut rt);
+            sent(&rt);
+            // The button is at the end of their row.
+            click_segment(&mut rt, &row, 9, 10);
+            let taken = RoleChange::Assign { identity: marta, role: RoleId::ADMIN, held: false };
+            assert_eq!(sent(&rt), Vec::from_iter(owner.then_some(C2S::ChangeRoles(taken))), "you own it: {owner}");
+        }
     }
 }

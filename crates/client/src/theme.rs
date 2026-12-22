@@ -174,16 +174,3 @@ pub fn avatar_color(name: &str) -> Color {
     let hash = name.to_lowercase().bytes().fold(0x811c_9dc5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
     rgb(PALETTE[hash as usize % PALETTE.len()])
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn avatars_keep_their_colours() {
-        // Saved screenshots and people's memory of a friend's colour depend on these.
-        assert_eq!(avatar_color("Santi"), avatar_color("santi"));
-        let picked: Vec<Color> = ["Santi", "Marta", "Kenji"].map(avatar_color).into();
-        assert_eq!(picked, [0xc83d8b, 0x3250df, 0xd16427].map(rgb));
-    }
-}

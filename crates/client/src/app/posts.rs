@@ -465,65 +465,67 @@ pub(super) fn delete_dialog(app: &App, ui: &mut Ui) {
 
 #[cfg(test)]
 mod tests {
+    use t7_proto::S2C;
     use t7_proto::perms::{ChannelPerms, Permissions, Perms};
-    use t7_proto::{ChannelInfo, ChannelKind, ClientInfo, ClientStatus, Identity, ServerInfo, Speech};
 
     use super::super::harness;
     use super::*;
 
-    const HERE: u32 = 1;
-
-    fn view(server: &[Perm], here: &[Perm]) -> ServerView {
-        let channel = ChannelInfo {
-            id: HERE,
-            parent: None,
-            name: "Lobby".into(),
-            topic: String::new(),
-            max_clients: None,
-            order: 0,
-            temporary: false,
-            has_password: false,
-            default: true,
-            owner: None,
-            moderators: Vec::new(),
-            kind: ChannelKind::Voice,
-            overrides: Vec::new(),
-        };
-        let me = ClientInfo {
-            id: 1,
-            nickname: "me".into(),
-            channel: HERE,
-            status: ClientStatus::default(),
-            role: None,
-            identity: Identity([1; 32]),
-            speech: Speech::Allowed,
-            sharing: false,
-        };
-        let channels = [(HERE, ChannelPerms { perms: Perms::of(here), rename: false })].into();
-        let permissions = Permissions { server: Perms::of(server), channels };
-        let info = ServerInfo { name: "T7".into(), welcome: String::new(), max_clients: 8 };
-        ServerView::new(1, info, vec![channel], vec![me], permissions)
+    /// Whether the message on screen offers to edit it, and to delete it.
+    fn offered(rt: &mut harness::Rt, id: u64) -> (bool, bool) {
+        let key = widgets::key::message(id);
+        assert!(rt.find(&key).is_some(), "message {id} is on screen");
+        let button = |what| rt.find(&format!("{key}-{what}")).is_some();
+        let by_hover = (button("edit"), button("delete"));
+        harness::right_click(rt, &key);
+        harness::settle(rt);
+        let by_menu = (rt.find("menu-message-edit").is_some(), rt.find("menu-message-delete").is_some());
+        assert_eq!(by_hover, by_menu, "a right click offers what the toolbar does");
+        harness::press(rt, rune::Key::Escape, rune::Mods::NONE);
+        harness::settle(rt);
+        by_hover
     }
 
+    /// Every set of the permissions that bear on it, for your own message
+    /// and someone else's, in your channel, on the server and in private.
+    /// Where the message isn't, you may do exactly what the set leaves out.
     #[test]
-    fn rights_follow_authorship_and_manage_messages_where_it_was_posted() {
-        let (here, server) = (Some(Scope::Channel(HERE)), Some(Scope::Server));
-        let sender = view(&[Perm::SendMessages], &[Perm::SendMessages]);
-        assert_eq!(Rights::of(&sender, true, here), Rights { edit: true, delete: true });
-        assert_eq!(Rights::of(&sender, false, here), Rights::default());
-        let muted = view(&[], &[]);
-        assert_eq!(Rights::of(&muted, true, here), Rights { edit: false, delete: true }, "can't send, can delete");
-        let manager = view(&[], &[Perm::ManageMessages]);
-        assert_eq!(Rights::of(&manager, false, here), Rights { edit: true, delete: true });
-        assert_eq!(Rights::of(&manager, false, server), Rights::default(), "only in that channel");
-        let admin = view(&[Perm::ManageMessages], &[]);
-        assert_eq!(Rights::of(&admin, false, None), Rights::default(), "private messages stay their authors'");
-    }
-
-    /// Where the element keyed `key` sits: x, y, width and height.
-    fn rect(rt: &harness::Rt, key: &str) -> [f32; 4] {
-        let shown = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting);
-        shown.unwrap_or_else(|| panic!("no element keyed {key} on screen")).rect
+    fn you_may_change_your_own_messages_and_moderators_everyones() {
+        use t7_proto::perms::Perm::{ManageMessages, SendMessages};
+        const HERE: u32 = 2;
+        const NONE: (bool, bool) = (false, false);
+        let mut app = harness::connected();
+        let message = |id, who: u8, chat| {
+            let post = Post { id, author: Identity([who; 32]), mine: who == 1, chat, text: Some("hi".into()) };
+            let name = if who == 1 { "Santi" } else { "Marta" };
+            let at = chrono::Local::now().naive_local();
+            Line::new(at, LineKind::Msg { name: name.into(), post }, "hi".into())
+        };
+        let chats = [Chat::Server, Chat::Channel(HERE), Chat::Private(Identity([2; 32]))];
+        for (tab, chat) in app.tabs.iter_mut().zip(chats) {
+            tab.lines = vec![message(100, 1, chat), message(200, 2, chat)];
+        }
+        app.shelf.folded.insert(HERE);
+        let mut rt = harness::runtime(app, harness::LARGE);
+        let all = [SendMessages, ManageMessages];
+        for (server, here) in [(&all[..0], &all[..]), (&all[..1], &all[1..]), (&all[1..], &all[..1]), (&all, &all[..0])]
+        {
+            let channel = ChannelPerms { perms: Perms::of(here), rename: false };
+            let permissions = Permissions { server: Perms::of(server), channels: [(HERE, channel)].into() };
+            rt.update(move |app: &mut App, _| {
+                app.view.as_mut().expect("connected").apply(&S2C::Permissions(permissions));
+            });
+            for (tab, may) in [server, here, server].into_iter().enumerate() {
+                rt.update(move |app: &mut App, _| app.active_tab = tab);
+                harness::settle(&mut rt);
+                let private = tab == 2;
+                let manages = !private && may.contains(&ManageMessages);
+                let own = (may.contains(&SendMessages) || manages, true);
+                let case = format!("tab {tab}, {server:?} on the server and {here:?} in the channel");
+                assert_eq!(offered(&mut rt, 100), own, "your own: {case}");
+                assert_eq!(offered(&mut rt, 200), if manages { (true, true) } else { NONE }, "Marta's: {case}");
+            }
+        }
     }
 
     #[test]
@@ -548,7 +550,7 @@ mod tests {
         for _ in 0..30 {
             rt.frame(harness::DT);
         }
-        let ([_, top, _, height], [_, y, _, h]) = (rect(&rt, "chat-scroll"), rect(&rt, EDITOR));
+        let ([_, top, _, height], [_, y, _, h]) = (harness::rect(&rt, "chat-scroll"), harness::rect(&rt, EDITOR));
         assert!(y >= top && y + h <= top + height, "scrolled into view: {y}+{h} in {top}+{height}");
         harness::type_text(&mut rt, "!");
         harness::press(&mut rt, Key::Enter, Mods::SHIFT);
@@ -577,14 +579,57 @@ mod tests {
     }
 
     #[test]
-    fn emptying_a_message_asks_to_delete_it() {
-        let mut app = harness::connected();
-        let mut editing = Editing::new(Owned::Message(harness::post_of(&app, 2)));
-        editing.text = rune::TextEdit::new("  ".to_owned());
-        app.editing = Some(editing);
-        app.save_edit();
-        assert!(app.editing.is_none());
-        assert!(app.deleting.as_ref().is_some_and(|target| target.is_message(2)));
-        assert!(app.net.said.lock().unwrap().is_empty(), "nothing goes before you confirm");
+    fn the_buttons_on_a_message_edit_and_delete_that_one() {
+        let mut rt = harness::runtime(harness::connected(), harness::LARGE);
+        harness::settle(&mut rt);
+        harness::sent(&rt);
+        let key = widgets::key::message(2);
+        for close in ["dialog-delete-post-cancel", "dialog-delete-post-submit"] {
+            harness::hover(&mut rt, &key);
+            harness::click(&mut rt, &format!("{key}-delete"));
+            harness::settle(&mut rt);
+            assert_eq!(harness::sent(&rt), [], "nothing goes before you confirm");
+            let shown = rt.elements().into_iter().filter(|e| e.path.contains("dialog-delete-post"));
+            let shown: Vec<_> = shown.filter_map(|e| e.text).collect();
+            for what in ["Santi", "two minutes, grabbing a drink"] {
+                assert!(shown.iter().any(|text| text == what), "the question shows {what:?}: {shown:?}");
+            }
+            harness::click(&mut rt, close);
+            harness::settle(&mut rt);
+            let said = harness::sent(&rt);
+            assert_eq!(said, if close.ends_with("submit") { vec![C2S::DeleteText { id: 2 }] } else { vec![] });
+        }
+        harness::hover(&mut rt, &key);
+        harness::click(&mut rt, &format!("{key}-edit"));
+        harness::settle(&mut rt);
+        harness::type_text(&mut rt, "!");
+        harness::press(&mut rt, rune::Key::Enter, rune::Mods::NONE);
+        let content = Content::Text("two minutes, grabbing a drink!".into());
+        assert_eq!(harness::sent(&rt), [C2S::EditText { id: 2, content }]);
+    }
+
+    #[test]
+    fn a_file_gets_a_new_name_only_if_every_computer_can_save_it() {
+        let app = harness::attachment_thread();
+        // The newest, so it is in view.
+        let Some(LineKind::File(file)) = app.tabs[1].lines.last().map(|line| &line.kind) else { panic!("a file") };
+        let file = file.clone();
+        let id = file.attachment.key.id;
+        let mut rt = harness::runtime(app, harness::LARGE);
+        harness::settle(&mut rt);
+        rt.update(move |app: &mut App, _| app.editing = Some(Editing::new(Owned::File(file))));
+        harness::settle(&mut rt);
+        harness::sent(&rt);
+        for (name, fine) in [("a/b.pdf", false), ("CON.pdf", false), ("", false), ("notes v2.pdf", true)] {
+            harness::click(&mut rt, EDITOR_NAME);
+            harness::press(&mut rt, rune::Key::Text("a".into()), rune::Mods::CMD);
+            harness::press(&mut rt, rune::Key::Backspace, rune::Mods::NONE);
+            harness::type_text(&mut rt, name);
+            harness::settle(&mut rt);
+            assert_eq!(harness::shows(&rt, "That file name is not supported"), !fine, "{name:?}");
+            harness::press(&mut rt, rune::Key::Enter, rune::Mods::NONE);
+            let edit = fine.then(|| C2S::Files(Command::Edit { id, name: name.to_owned(), caption: String::new() }));
+            assert_eq!(harness::sent(&rt), Vec::from_iter(edit), "{name:?}");
+        }
     }
 }

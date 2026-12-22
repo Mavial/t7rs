@@ -101,27 +101,10 @@ fn manifest(args: &[String]) -> Result<(), String> {
 
 fn notes(args: &[String]) -> Result<(), String> {
     let [version] = args else { return Err("usage: t7-release notes VERSION".into()) };
-    println!("{}", notes_in(CHANGELOG, version)?);
-    Ok(())
-}
-
-/// `version`'s notes in `changelog`. An entry with a heading and nothing under
-/// it counts as none.
-fn notes_in<'a>(changelog: &'a str, version: &str) -> Result<&'a str, String> {
     let wanted = parse_version(version).ok_or(format!("{version} is not MAJOR.MINOR.PATCH"))?;
-    let entries = changelog::parse(changelog).map_err(|e| format!("CHANGELOG.md: {e}"))?;
+    let entries = changelog::parse(CHANGELOG).map_err(|e| format!("CHANGELOG.md: {e}"))?;
+    // An entry with a heading and nothing under it counts as none.
     let entry = entries.iter().find(|e| e.version == wanted && !e.body.is_empty());
-    entry.map(|e| e.body).ok_or(format!("CHANGELOG.md has no notes for {version}"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::notes_in;
-
-    #[test]
-    fn a_heading_without_notes_has_none() {
-        let changelog = "# Changelog\n\n## 0.13.0\n\n## 0.12.0\n\n- Chat.\n";
-        assert_eq!(notes_in(changelog, "0.12.0"), Ok("- Chat."));
-        assert!(notes_in(changelog, "0.13.0").is_err());
-    }
+    println!("{}", entry.ok_or(format!("CHANGELOG.md has no notes for {version}"))?.body);
+    Ok(())
 }

@@ -220,13 +220,28 @@ impl Decoder {
 mod tests {
     use super::*;
 
+    /// Whatever is shared, it is encoded in even dimensions as 4:2:0 needs, no
+    /// larger than it is or than the quality allows, as large as that leaves,
+    /// and in its own shape.
     #[test]
-    fn large_sources_scale_down_to_fit_and_small_ones_stay() {
-        assert_eq!(fit((2560, 1440), (1920, 1080)), (1920, 1080));
-        assert_eq!(fit((3440, 1440), (1920, 1080)), (1920, 804));
-        assert_eq!(fit((1080, 1920), (1920, 1080)), (608, 1080));
-        assert_eq!(fit((1001, 701), (1920, 1080)), (1000, 700));
-        assert_eq!(fit((1920, 1080), (1280, 720)), (1280, 720));
-        assert_eq!(fit((0, 0), (1280, 720)), (2, 2));
+    fn a_share_keeps_its_shape_inside_the_quality_chosen() {
+        let mut rng = fastrand::Rng::with_seed(1);
+        for _ in 0..5000 {
+            let source = (rng.u32(0..5000), rng.u32(0..5000));
+            let quality = rng.choice([Quality::P720_30, Quality::P1080_30, Quality::P1080_60]).unwrap();
+            let max = quality.params().max;
+            let (w, h) = fit(source, max);
+            let case = format!("{source:?} in {max:?} is {w}x{h}");
+            assert!(w % 2 == 0 && h % 2 == 0 && w >= 2 && h >= 2, "{case}");
+            assert!(w <= max.0 && h <= max.1 && w <= source.0.max(2) && h <= source.1.max(2), "{case}");
+            if source.0 < 2 || source.1 < 2 {
+                continue;
+            }
+            let largest = w + 1 >= max.0.min(source.0) || h + 1 >= max.1.min(source.1);
+            assert!(largest, "{case}: it could be larger");
+            // Both sides shrink alike, each rounded by a pixel at most.
+            let [w, h, sw, sh] = [w, h, source.0, source.1].map(i64::from);
+            assert!(w == 2 || h == 2 || (w * sh - h * sw).abs() <= sw + sh, "{case}: out of shape");
+        }
     }
 }

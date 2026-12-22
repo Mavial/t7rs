@@ -240,49 +240,77 @@ fn code_text(node: &Node, out: &mut String) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use rune::ClipboardContent;
 
+    use crate::app::App;
+    use crate::app::chat::{Line, LineKind};
+    use crate::app::harness::{Rt, connected, post_of, press, runtime, settle, shows, visible_strings};
+
+    /// What the chat shows for a message: its lines, how many code blocks
+    /// it has, and the picture it links to.
     #[test]
-    fn code_blocks_stay_in_the_markdown_document() {
-        for (source, count) in [
-            ("    alpha\n    beta\n", 1),
-            ("> ```python\n> print(1)\n> ```", 1),
-            ("- item\n\n      nested\n      code\n", 1),
-            ("```\na\n```\n```\nb\n```", 2),
+    fn a_message_shows_as_it_was_written() {
+        for (message, lines, blocks, picture) in [
+            ("line one\n  line two\n\nlast", &["line one", "  line two", "last"][..], 0, None),
+            ("**line one**\nline two", &["line one", "line two"], 0, None),
+            ("    alpha\n    beta\n", &["alpha", "beta"], 1, None),
+            ("> ```python\n> print(1)\n> ```", &["print(1)"], 1, None),
+            ("- item\n\n      nested\n      code\n", &["item", "nested", "code"], 1, None),
+            ("```\na\n```\n```\nb\n```", &["a", "b"], 2, None),
+            ("see https://example.org/cat.png!", &["see https://example.org/cat.png!"], 0, Some("cat.png")),
+            ("```\nhttps://example.org/in-code.png\n```", &["https://example.org/in-code.png"], 1, None),
+            ("```\na\n```\nhttps://example.org/after.png", &["a"], 1, Some("after.png")),
+            ("`https://example.org/in-code.png` [photo](https://example.org/p.png)", &[], 0, Some("p.png")),
+            ("ftp://example.org/cat.png https://me@example.org/cat.png", &[], 0, None),
         ] {
-            let body = Body::parse(source.into());
-            let blocks = Parser::new(&body.markdown).filter(|e| matches!(e, Event::Start(Tag::CodeBlock(_)))).count();
-            assert_eq!(blocks, count, "{}", body.markdown);
+            let mut app = connected();
+            let (post, now) = (post_of(&app, 1), chrono::Local::now().naive_local());
+            app.tabs[1].lines = vec![Line::new(now, LineKind::Msg { name: "Marta".into(), post }, message.into())];
+            let mut rt = runtime(app, (1100.0, 900.0));
+            settle(&mut rt);
+            for line in lines {
+                assert!(shows(&rt, line), "{message:?} shows {line:?}: {:?}", visible_strings(&rt));
+            }
+            let shown = rt.elements();
+            let copies =
+                shown.iter().filter(|e| e.role == "button" && e.accessible_name.as_deref() == Some("Copy code"));
+            assert_eq!(copies.count(), blocks, "code blocks in {message:?}");
+            let linked = shown.iter().find_map(|e| e.key.as_deref()?.strip_prefix("linked-https://example.org/"));
+            assert_eq!(linked, picture, "the picture under {message:?}");
         }
     }
 
     #[test]
-    fn styled_clipboard_text_and_editor_code_keep_their_structure() {
-        let html = r#"<p><b>Review</b> <span style="font-style: italic">this</span></p><pre>fn f() {
+    fn formatted_text_is_pasted_as_markdown_except_into_code() {
+        const REVIEW: &str = r#"<p><b>Review</b> <span style="font-style: italic">this</span></p><pre>fn f() {
     println!("**literal**");
 }</pre>"#;
-        let markdown = from_html(html).unwrap();
-        assert!(markdown.contains("**Review**") && markdown.contains("*this*"), "{markdown}");
-        assert!(markdown.contains("```\nfn f() {\n    println!(\"**literal**\");\n}\n```"), "{markdown}");
-        let editor =
+        // As VS Code puts a copied selection on the clipboard.
+        const EDITOR: &str =
             r#"<div style="white-space: pre"><div><span>line one</span></div><div>    line two &lt; 3</div></div>"#;
-        let markdown = from_html(editor).unwrap();
-        assert_eq!(markdown, "```\nline one\n    line two < 3\n```");
-    }
-
-    #[test]
-    fn preserves_chat_newlines_and_only_previews_urls_outside_code() {
-        let plain = "line one\n  line two\n\nlast";
-        let body = Body::parse(plain.into());
-        assert_eq!(body.text, plain);
-        let body = Body::parse("**line one**\nline two\n\n```\nhttps://example.org/in-code\n```".into());
-        assert!(body.text.starts_with("**line one**\\\nline two"));
-        assert!(body.link.is_none());
-        let body = Body::parse("`https://example.org/in-code` [photo](https://example.org/p.png)".into());
-        assert_eq!(body.link.unwrap().path(), "/p.png");
-        let draft = "🐈\n```rust\n";
-        assert!(in_code(draft, draft.chars().count()));
-        let draft = format!("{draft}    body\n```\n");
-        assert!(!in_code(&draft, draft.chars().count()));
+        let review = "**Review** *this*\n\n```\nfn f() {\n    println!(\"**literal**\");\n}\n```";
+        // The caret is at the bar.
+        for (draft, html, pasted) in [
+            ("|", REVIEW, review),
+            ("|", EDITOR, "```\nline one\n    line two < 3\n```"),
+            ("🐈\n```rust\n|", REVIEW, "plain"),
+            ("🐈\n```rust\n    body\n```\n|", REVIEW, review),
+            ("run `cargo |` first", REVIEW, "plain"),
+            ("`|", "<script>alert(1)</script>", "plain"),
+        ] {
+            let (before, after) = draft.split_once('|').expect("a caret");
+            let mut app = connected();
+            app.input = rune::TextEdit::new(format!("{before}{after}"));
+            app.input.focused = true;
+            let mut rt: Rt = runtime(app, (1100.0, 900.0));
+            settle(&mut rt);
+            for _ in after.chars() {
+                press(&mut rt, rune::Key::Left, rune::Mods::NONE);
+            }
+            rt.paste_content(ClipboardContent::new("plain").with_html(html));
+            settle(&mut rt);
+            let App { input, .. } = &rt.state;
+            assert_eq!(input.text, format!("{before}{pasted}{after}"), "{html} into {draft:?}");
+        }
     }
 }

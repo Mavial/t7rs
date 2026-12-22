@@ -1,2 +1,0 @@
-scene	string	reason
-67-message-toolbar	Delete	The toolbar's tooltip is drawn on hover, but Rune lists tooltips apart from rt.elements(); the button's accessible name is "Delete message", as in egui

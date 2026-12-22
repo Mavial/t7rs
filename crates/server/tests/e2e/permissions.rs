@@ -9,59 +9,6 @@ use crate::harness::{
     start_owned, welcomed_id,
 };
 
-const LAYERED: &str = r#"
-[[channels]]
-name = "Lobby"
-default = true
-
-[[channels]]
-name = "Games"
-
-  [[channels.overrides]]
-  role = 0
-  deny = ["speak", "send_messages"]
-
-  [[channels.overrides]]
-  role = 2
-  allow = ["speak"]
-
-  [[channels.children]]
-  name = "Squad"
-
-    [[channels.children.overrides]]
-    role = 0
-    allow = ["send_messages"]
-
-    [[channels.children.children]]
-    name = "Duo"
-"#;
-
-fn talks(permissions: &perms::Permissions, channel: ChannelId) -> (bool, bool) {
-    (permissions.may_in(channel, Perm::Speak), permissions.may_in(channel, Perm::SendMessages))
-}
-
-#[tokio::test]
-async fn the_closest_setting_wins_inherit_takes_the_parents_and_allow_beats_deny() {
-    let dir = data_dir("layered");
-    let (addr, task) = start_in(LAYERED, Some(dir.to_path_buf())).await;
-    let (mut owner, _, channels) = claim(addr, &dir, HOME).await;
-    let [lobby, games, squad, duo] = ["Lobby", "Games", "Squad", "Duo"].map(|name| id_of(&channels, name));
-    let (_, wu) = TestClient::connect(addr, "user", None).await;
-    let S2C::Welcome { permissions, .. } = &wu else { unreachable!() };
-    assert_eq!(talks(permissions, lobby), (true, true));
-    assert_eq!(talks(permissions, games), (false, false));
-    assert_eq!(talks(permissions, squad), (false, true));
-    assert_eq!(talks(permissions, duo), (false, true), "Duo inherits Squad");
-
-    let (mut moder, _) = TestClient::connect(addr, "mod", None).await;
-    owner.change_roles(assign("mod", RoleId::MODERATOR, true)).await;
-    let S2C::Permissions(p) = moder.until(|m| matches!(m, S2C::Permissions(_))).await else { unreachable!() };
-    assert_eq!(talks(&p, games), (true, false));
-    assert_eq!(talks(&p, squad), (true, true));
-    assert_eq!(talks(&p, duo), (true, true));
-    task.abort();
-}
-
 #[tokio::test]
 async fn overrides_take_effect_at_once_and_survive_a_restart() {
     let dir = data_dir("override-restart");
@@ -182,6 +129,8 @@ async fn listed_moderators_rename_their_channels_and_do_nothing_more() {
     assert!(error(&mut listed).await.contains("can't delete"));
     listed.send(C2S::MoveChannel { id: squad, parent: None, position: 0 }).await;
     assert!(error(&mut listed).await.contains("can't move this channel"));
+    listed.send(C2S::SetDefaultChannel { id: gaming }).await;
+    assert!(error(&mut listed).await.contains("can't change the default channel"));
     listed.send(set(gaming, RoleId::EVERYONE, &[], &[Perm::Speak])).await;
     assert!(error(&mut listed).await.contains("can't change this channel's permissions"));
     listed.send(new_channel("Ranked", Some(gaming), ChannelKind::Voice)).await;

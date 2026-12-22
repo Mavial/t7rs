@@ -1792,7 +1792,6 @@ fn edit_detail(editing: &Editing, ui: &mut Ui) {
 mod tests {
     use super::*;
     use crate::app::harness::{self, DT, LARGE, Rt, click, settle};
-    use rune::{Cx, Env, Runtime};
     use t7_proto::{Identity, files::Attachment};
 
     /// A file `name` posted by Marta in `channel`.
@@ -1842,14 +1841,6 @@ mod tests {
             .rect
     }
 
-    /// Only the composer's staged files, as the composer places them.
-    fn staged_view(app: &App, cx: &mut Cx<App>) -> El {
-        let mut layer = Vec::new();
-        let mut ui = Ui { cx, layer: &mut layer };
-        let body = col().w_full().h_full().padding(space::XL).children(staged(app, &mut ui));
-        rune_kit::root(body, layer)
-    }
-
     fn filled(w: usize, h: usize, rgb: [u8; 3]) -> Image {
         Image { size: [w, h], pixels: vec![[rgb[0], rgb[1], rgb[2], 255]; w * h] }
     }
@@ -1857,8 +1848,8 @@ mod tests {
     #[test]
     fn pasted_images_wait_above_the_message_until_removed() {
         let (app, _) = with_files();
-        let mut rt = Runtime::new(app, staged_view, LARGE, Env::new(true, 1.0));
-        rt.frame(0.0);
+        let mut rt = harness::runtime(app, LARGE);
+        settle(&mut rt);
         let wake = rt.state.wake.clone();
         rt.state.files.paste(&wake, filled(640, 240, [21, 215, 93]));
         rt.state.files.paste(&wake, filled(80, 240, [38, 102, 212]));
@@ -1867,6 +1858,8 @@ mod tests {
         assert!(rt.state.files.staged.iter().all(|file| file.size > 0), "both are ready to send");
 
         let (first, second) = (rect(&rt, "staged-0"), rect(&rt, "staged-1"));
+        let composer = rect(&rt, super::super::shortcuts::COMPOSER);
+        assert!(first[1] + first[3] <= composer[1] + 0.5, "staged above the message: {first:?} {composer:?}");
         assert!(second[0] >= first[0] + first[2], "the tiles sit side by side: {first:?} {second:?}");
         assert!((first[1] - second[1]).abs() < 1.0);
 
@@ -1941,41 +1934,80 @@ mod tests {
         assert!(!rt.state.files.dialog);
     }
 
+    /// Your channel's files in the library, as pages and posts come in.
     #[test]
-    fn a_live_post_keeps_older_pages_and_the_next_cursor() {
-        let make = |n: u8, channel| ChannelFile {
-            channel,
-            attachment: Attachment {
-                key: Cursor { posted_ms: u64::from(n), id: [n; 16] },
-                author: Identity([0; 32]),
-                nickname: "Mira".into(),
-                name: format!("{n}.png"),
-                size: 1,
-                caption: String::new(),
-            },
+    fn the_library_stays_in_order_and_takes_what_its_search_and_channel_allow() {
+        const OTHER: ChannelId = 1;
+        let (mut app, here) = with_files();
+        app.file_event(Event::Access { readable: vec![OTHER, here], can_post_here: true });
+        let asked = |rt: &Rt| {
+            harness::sent(rt).into_iter().rev().find_map(|said| match said {
+                C2S::Files(Command::List { request, channel, before, query }) => {
+                    Some((request, channel, before, query))
+                }
+                _ => None,
+            })
         };
-        let rows: Vec<_> = (2..=49).rev().map(|n| make(n, 1)).collect();
-        let next = rows.last().map(|f| f.attachment.key);
-        let mut lib = Library { rows, next, scope: Some(1), query: rune::TextEdit::new("MIRA"), ..Default::default() };
-        let post = make(50, 1);
-        lib.posted(&post, "Lobby");
-        lib.posted(&post, "Lobby");
-        lib.posted(&make(50, 2), "Studio");
-        assert_eq!(lib.rows.len(), 49);
-        assert_eq!(lib.rows[0], post);
-        assert_eq!(lib.next, next);
+        let mut rt = harness::runtime(app, (1100.0, 1400.0));
+        settle(&mut rt);
+        click(&mut rt, "files-all");
+        settle(&mut rt);
+        harness::sent(&rt);
+        rt.update(move |app: &mut App, _| app.files.scope_library(Some(here), &app.net));
+        click(&mut rt, "files-search");
+        harness::type_text(&mut rt, "MARTA");
+        let started = Instant::now();
+        let (request, channel, before, query) = loop {
+            assert!(started.elapsed() < Duration::from_secs(10), "it never searched");
+            std::thread::sleep(Duration::from_millis(20));
+            rt.update(|app: &mut App, _| {
+                app.poll_file_workers();
+            });
+            rt.frame(DT);
+            if let Some(list) = asked(&rt).filter(|(.., query)| !query.is_empty()) {
+                break list;
+            }
+        };
+        assert_eq!((channel, before, query.as_str()), (Some(here), None, "MARTA"));
 
-        let delayed = make(1, 1);
-        lib.posted(&delayed, "Lobby");
-        lib.insert(delayed.clone());
-        lib.insert(make(0, 1));
-        assert_eq!(lib.rows.len(), 51);
-        assert_eq!(lib.rows[49], delayed);
-        assert_eq!(lib.rows[50].attachment.key.posted_ms, 0);
+        // The names on screen, from the top.
+        let listed = |rt: &Rt| {
+            let mut rows: Vec<(f32, u8)> =
+                (0..=60).filter_map(|n| Some((rt.find(&key::file(&posted(here, n, "")))?.1, n))).collect();
+            rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+            rows.into_iter().map(|(_, n)| n).collect::<Vec<_>>()
+        };
+        let tell = |rt: &mut Rt, event: Event| {
+            rt.update(move |app: &mut App, _| app.file_event(event));
+            settle(rt);
+        };
+        let page = |numbers: &[u8]| numbers.iter().map(|&n| posted(here, n, "a.png")).collect::<Vec<_>>();
+        let next = Some(posted(here, 10, "").attachment.key);
+        tell(&mut rt, Event::Page { request: request + 100, files: page(&[60]), next: None });
+        assert!(listed(&rt).is_empty(), "an answer to another question");
+        tell(&mut rt, Event::Page { request, files: page(&[30, 20, 10]), next });
+        assert_eq!(listed(&rt), [30, 20, 10]);
+
+        for file in [posted(here, 50, "a.png"), posted(here, 50, "a.png"), posted(here, 25, "delayed.png")] {
+            tell(&mut rt, Event::Posted(file));
+        }
+        let mut by_another = posted(here, 51, "a.png");
+        by_another.attachment.nickname = "Kenji".into();
+        tell(&mut rt, Event::Posted(by_another));
+        tell(&mut rt, Event::Posted(posted(OTHER, 52, "a.png")));
+        assert_eq!(listed(&rt), [50, 30, 25, 20, 10], "each once, newest first, only what was searched for");
+        assert!(rt.find(&key::file(&posted(OTHER, 52, ""))).is_none(), "nor another channel's");
+
+        click(&mut rt, "files-more");
+        let (request, _, before, _) = asked(&rt).expect("the next page");
+        assert_eq!(before, next, "live posts don't move where the next page starts");
+        tell(&mut rt, Event::Page { request, files: page(&[10, 5]), next: None });
+        assert_eq!(listed(&rt), [50, 30, 25, 20, 10, 5]);
+        assert!(rt.find("files-more").is_none(), "that was the last page");
     }
 
     /// While a file is being edited, Escape leaves only the edit, and a click
-    /// on the dimmed window around it closes the file as well, as in egui.
+    /// on the dimmed window around it closes the file as well.
     #[test]
     fn a_click_outside_the_file_edit_closes_the_file() {
         let editing = || {

@@ -9,7 +9,7 @@ use t7_server::config::DEFAULT_CONFIG;
 
 use crate::harness::{
     ADMIN_IP, ELSEWHERE, Got, HOME, PRIVATE, TestClient, Voice, assign, claim, data_dir, error, id_of, key, rejected,
-    set, settings, start_in, start_owned, welcomed_id,
+    set, settings, start_dual_stack, start_in, start_owned, welcomed_id,
 };
 
 #[tokio::test]
@@ -172,26 +172,6 @@ async fn ip_bans_eject_everyone_at_that_address() {
 }
 
 #[tokio::test]
-async fn moderators_dont_rearrange_channels() {
-    let (addr, mut admin, _, channels) = start_owned("rearrange", HOME).await;
-    let afk = id_of(&channels, "AFK");
-    let (mut moder, _) = TestClient::connect(addr, "mod", None).await;
-    admin.send(C2S::SetModerator { channel: afk, identity: key("mod").identity(), moderator: true }).await;
-    let mut before = moder.channels().await;
-
-    moder.send(C2S::MoveChannel { id: afk, parent: None, position: 0 }).await;
-    assert!(error(&mut moder).await.contains("can't move this channel"));
-    moder.send(C2S::SetDefaultChannel { id: afk }).await;
-    assert!(error(&mut moder).await.contains("can't change the default channel"));
-
-    let (_, welcome) = TestClient::connect(addr, "later", None).await;
-    let S2C::Welcome { channels: mut after, .. } = welcome else { panic!("not welcomed: {welcome:?}") };
-    before.sort_by_key(|c| c.id);
-    after.sort_by_key(|c| c.id);
-    assert_eq!(after, before, "the channel tree changed");
-}
-
-#[tokio::test]
 #[cfg_attr(target_os = "macos", ignore = "needs loopback aliases 127.0.0.2-4, see README")]
 async fn temporary_bans_end() {
     let (addr, mut admin, _, _) = start_owned("temp-bans", ADMIN_IP).await;
@@ -243,9 +223,11 @@ async fn moderators_and_bans_survive_a_restart() {
     task.abort();
     drop(admin);
 
-    let (addr, task) = start_in(DEFAULT_CONFIG, Some(dir.to_path_buf())).await;
-    let (_, reply) = TestClient::connect(addr, "mallory", None).await;
-    assert!(rejected(&reply).contains("spam"), "the ban was lost: {reply:?}");
+    let (addr, task) = start_dual_stack(DEFAULT_CONFIG, &dir).await;
+    for nick in ["mallory", "mallory's new key"] {
+        let (_, reply) = TestClient::connect(addr, nick, None).await;
+        assert!(rejected(&reply).contains("spam"), "{nick} got in: {reply:?}");
+    }
     let (mut admin, welcome) = TestClient::connect_from(addr, ADMIN_IP, "admin", &key("admin")).await;
     let S2C::Welcome { channels, .. } = welcome else { panic!("not welcomed: {welcome:?}") };
     assert_eq!(channels.iter().find(|c| c.id == gaming).unwrap().moderators, [key("mod").identity()]);
@@ -262,6 +244,76 @@ async fn moderators_and_bans_survive_a_restart() {
     let saved = std::fs::read_to_string(dir.join("channels.toml")).unwrap();
     assert!(!saved.contains("moderators"), "{saved}");
     task.abort();
+}
+
+async fn bans(admin: &mut TestClient) -> Vec<BanInfo> {
+    admin.sync().await;
+    admin.send(C2S::ListBans).await;
+    match admin.until(|m| matches!(m, S2C::Bans(_))).await {
+        S2C::Bans(list) => list,
+        _ => unreachable!(),
+    }
+}
+
+#[tokio::test]
+async fn a_ban_says_how_long_and_its_id_is_never_used_again() {
+    let dir = data_dir("ban-ids");
+    let (addr, task) = start_in(DEFAULT_CONFIG, Some(dir.to_path_buf())).await;
+    let (mut admin, _, _) = claim(addr, &dir, HOME).await;
+    let mut newest = 0;
+    let lengths = [
+        (Some(59), "for less than a minute"),
+        (Some(60), "for 1 minute"),
+        (Some(3_599), "for 59 minutes"),
+        (Some(7_200), "for 2 hours"),
+        (Some(86_400 * 7), "for 7 days"),
+        (None, "for good"),
+    ];
+    for (duration_secs, length) in lengths {
+        let (mut mallory, welcome) = TestClient::connect(addr, "mallory", None).await;
+        let target = welcomed_id(&welcome);
+        admin.send(C2S::Ban { target, duration_secs, reason: String::new(), include_ip: false }).await;
+        let kicked = mallory.until(|m| matches!(m, S2C::ClientKicked { .. })).await;
+        assert!(matches!(kicked, S2C::ClientKicked { reason, .. } if reason == format!("banned {length}")));
+        let list = bans(&mut admin).await;
+        assert!(list.len() == 1 && list[0].id > newest, "{list:?} after ban {newest}");
+        newest = list[0].id;
+        let (_, reply) = TestClient::connect(addr, "mallory", None).await;
+        assert!(rejected(&reply).starts_with("You are banned from this server."), "{reply:?}");
+        let (_, reply) = TestClient::connect(addr, "someone else", None).await;
+        welcomed_id(&reply);
+        admin.send(C2S::Unban { id: newest }).await;
+        assert_eq!(admin.until(|m| matches!(m, S2C::Bans(_))).await, S2C::Bans(vec![]));
+        admin.send(C2S::Unban { id: newest }).await;
+        assert_eq!(error(&mut admin).await, "that ban has already ended");
+    }
+
+    // The newest ban runs out while the server is stopped, and the file is
+    // from before the next id was kept in it.
+    let ban = async |admin: &mut TestClient, addr, duration_secs| {
+        let (mut mallory, welcome) = TestClient::connect(addr, "mallory", None).await;
+        let target = welcomed_id(&welcome);
+        admin.send(C2S::Ban { target, duration_secs, reason: String::new(), include_ip: false }).await;
+        mallory.closed().await;
+        bans(admin).await.pop().expect("the ban")
+    };
+    let last = ban(&mut admin, addr, Some(60)).await;
+    task.abort();
+    drop(admin);
+    let file = dir.join("bans.toml");
+    let saved = std::fs::read_to_string(&file).unwrap();
+    let ran_out = saved.replace(&format!("expires_unix = {}", last.expires_unix.unwrap()), "expires_unix = 1");
+    let older: Vec<&str> = ran_out.lines().filter(|l| !l.starts_with("next_id")).collect();
+    assert!(ran_out != saved && older.len() < saved.lines().count(), "{saved}");
+    for text in [ran_out.clone(), older.join("\n")] {
+        std::fs::write(&file, &text).unwrap();
+        let (addr, task) = start_in(DEFAULT_CONFIG, Some(dir.to_path_buf())).await;
+        let (mut admin, _) = TestClient::connect(addr, "admin", None).await;
+        assert_eq!(bans(&mut admin).await, [], "it ran out");
+        let next = ban(&mut admin, addr, None).await;
+        assert!(next.id > last.id, "ban {} came back from {text}", last.id);
+        task.abort();
+    }
 }
 
 #[tokio::test]

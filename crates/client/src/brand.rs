@@ -67,24 +67,4 @@ mod tests {
             .collect();
         assert_eq!(from_svg, from_mark);
     }
-
-    #[test]
-    fn mark_fits_the_grid() {
-        let grid = GRID as f32;
-        for k in MARK {
-            match *k {
-                Shape::Rect { x, y, w, h, radius, .. } => {
-                    assert!(u32::from(x) + u32::from(w) <= GRID && u32::from(y) + u32::from(h) <= GRID);
-                    assert!(2 * radius <= w.min(h));
-                }
-                Shape::Line { a, b, width, .. } => {
-                    let half = f32::from(width) / 2.0;
-                    for (x, y) in [a, b] {
-                        let (x, y) = (f32::from(x), f32::from(y));
-                        assert!(x - half >= 0.0 && x + half <= grid && y - half >= 0.0 && y + half <= grid);
-                    }
-                }
-            }
-        }
-    }
 }

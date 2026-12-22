@@ -73,15 +73,3 @@ fn default_roles() {
     assert_eq!(listed("Moderator"), added(moderator, roles.everyone));
     assert_eq!(listed("Admin"), added(admin, moderator));
 }
-
-#[test]
-fn ban_tests_skipped_on_macos() {
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/e2e");
-    let skipped: usize = std::fs::read_dir(dir)
-        .expect("the e2e tests exist")
-        .map(|f| std::fs::read_to_string(f.expect("readable").path()).expect("readable"))
-        .map(|text| text.matches("#[cfg_attr(target_os = \"macos\", ignore").count())
-        .sum();
-    let word = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"][skipped];
-    says(&format!("On macOS, {word} end-to-end ban tests are skipped"));
-}

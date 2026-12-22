@@ -225,205 +225,80 @@ impl Assembler {
 mod tests {
     use super::*;
 
-    fn au(frame: u32, key: bool, len: usize) -> AccessUnit {
-        AccessUnit { frame, key, data: (0..len).map(|i| (i * 7 + frame as usize) as u8).collect() }
-    }
-
-    fn deliver(asm: &mut Assembler, au: &AccessUnit, parts: &[usize]) -> Vec<Assembled> {
-        let all: Vec<VideoPart<'_>> = packetize(au).collect();
-        parts.iter().filter_map(|&i| asm.push(all[i], Instant::now())).collect()
-    }
-
-    fn whole(asm: &mut Assembler, au: &AccessUnit) -> Vec<Assembled> {
-        let n = packetize(au).count();
-        deliver(asm, au, &(0..n).collect::<Vec<_>>())
-    }
-
+    /// A sharer's frames of any size at any time, some held up on the way,
+    /// sent whenever the pacer says something is due. Each frame leaves whole,
+    /// in order and spread evenly over the frame interval, in small bursts;
+    /// frames nobody could decode, or that a keyframe replaces, don't leave.
     #[test]
-    fn parts_fill_datagrams_and_rejoin() {
-        let unit = au(3, true, 2 * MAX_VIDEO_PAYLOAD + 1);
-        let parts: Vec<VideoPart<'_>> = packetize(&unit).collect();
-        assert_eq!(parts.len(), 3);
-        assert!(parts.iter().enumerate().all(|(i, p)| p.part as usize == i && p.parts == 3 && p.frame == 3 && p.key));
-        assert_eq!(
-            parts.iter().map(|p| p.payload.len()).collect::<Vec<_>>(),
-            [MAX_VIDEO_PAYLOAD, MAX_VIDEO_PAYLOAD, 1]
-        );
-        assert_eq!(packetize(&au(0, false, MAX_VIDEO_PAYLOAD)).count(), 1);
-        assert_eq!(whole(&mut Assembler::default(), &unit), [Assembled::Frame(unit)]);
-    }
+    fn frames_leave_whole_in_order_and_evenly_spread() {
+        for seed in 0..60 {
+            let mut rng = fastrand::Rng::with_seed(seed);
+            let start = Instant::now() + Duration::from_secs(1);
+            let mut pacer = Pacer::default();
+            // By frame: when it came, how many parts, and how many left.
+            let mut came: Vec<Option<(Instant, usize, usize)>> = Vec::new();
+            let mut waiting: VecDeque<usize> = VecDeque::new();
+            let mut broken = false;
+            let mut now = start;
+            let mut resumed = start;
+            for frame in 0..60u32 {
+                let key = rng.u8(..) < 40;
+                let len = match rng.u8(..) {
+                    0..30 => MAX_ACCESS_UNIT,
+                    30..45 => MAX_ACCESS_UNIT + 1,
+                    45..90 => rng.usize(1..=MAX_ACCESS_UNIT),
+                    _ => rng.usize(1..=4 * MAX_VIDEO_PAYLOAD),
+                };
+                let age = STALE_AFTER * rng.u32(0..=110) / 100;
+                let au = AccessUnit { frame, key, data: vec![frame as u8; len] };
+                let queued = len <= MAX_ACCESS_UNIT && (key || !broken && age <= STALE_AFTER);
+                let expected = match () {
+                    () if len > MAX_ACCESS_UNIT => Pushed::TooLarge,
+                    () if queued => Pushed::Queued,
+                    () if broken => Pushed::Skipped,
+                    () => Pushed::Stale,
+                };
+                assert_eq!(pacer.push(au, now.checked_sub(age).unwrap(), now), expected, "seed {seed}, frame {frame}");
+                broken = !queued;
+                if queued && key {
+                    waiting.retain(|&f| came[f].is_some_and(|(.., left)| left > 0));
+                }
+                came.push(queued.then(|| (now, len.div_ceil(MAX_VIDEO_PAYLOAD), 0)));
+                if queued {
+                    waiting.push_back(frame as usize);
+                }
 
-    #[test]
-    fn reordered_and_duplicated_parts_make_one_frame() {
-        let mut asm = Assembler::default();
-        let unit = au(0, true, 4 * MAX_VIDEO_PAYLOAD);
-        assert_eq!(deliver(&mut asm, &unit, &[2, 0, 2, 3, 0]), []);
-        assert_eq!(deliver(&mut asm, &unit, &[1]), [Assembled::Frame(unit.clone())]);
-        assert_eq!(deliver(&mut asm, &unit, &[1, 3]), [], "late duplicates");
-    }
-
-    #[test]
-    fn a_lost_part_holds_frames_until_a_keyframe() {
-        let mut asm = Assembler::default();
-        let (key, next) = (au(0, true, 3 * MAX_VIDEO_PAYLOAD), au(1, false, 3 * MAX_VIDEO_PAYLOAD));
-        assert_eq!(whole(&mut asm, &key), [Assembled::Frame(key)]);
-        assert_eq!(deliver(&mut asm, &next, &[0, 2]), []);
-        let after = au(2, false, MAX_VIDEO_PAYLOAD + 1);
-        assert_eq!(whole(&mut asm, &after), [Assembled::NeedKeyframe]);
-        assert_eq!(asm.abandoned(), 1);
-        assert_eq!(deliver(&mut asm, &next, &[1]), [], "too late");
-        assert_eq!(whole(&mut asm, &au(3, false, 10)), [Assembled::NeedKeyframe]);
-        let (key, next) = (au(4, true, 10), au(5, false, 10));
-        assert_eq!(whole(&mut asm, &key), [Assembled::Frame(key)]);
-        assert_eq!(whole(&mut asm, &next), [Assembled::Frame(next)]);
-    }
-
-    #[test]
-    fn a_keyframe_in_one_part_still_counts_the_frame_it_replaced() {
-        let mut asm = Assembler::default();
-        let (key, next) = (au(0, true, 10), au(1, false, 3 * MAX_VIDEO_PAYLOAD));
-        assert_eq!(whole(&mut asm, &key), [Assembled::Frame(key)]);
-        assert_eq!(deliver(&mut asm, &next, &[0]), []);
-        let key = au(2, true, 10);
-        assert_eq!(whole(&mut asm, &key), [Assembled::Frame(key)]);
-        assert_eq!(asm.abandoned(), 1);
-    }
-
-    #[test]
-    fn a_wholly_lost_frame_holds_the_next() {
-        let mut asm = Assembler::default();
-        let (key, next) = (au(0, true, 10), au(1, false, 10));
-        assert_eq!(whole(&mut asm, &key), [Assembled::Frame(key)]);
-        assert_eq!(whole(&mut asm, &next), [Assembled::Frame(next)]);
-        assert_eq!(whole(&mut asm, &au(3, false, 10)), [Assembled::NeedKeyframe]);
-    }
-
-    #[test]
-    fn nothing_comes_out_before_the_first_keyframe() {
-        let mut asm = Assembler::default();
-        assert_eq!(whole(&mut asm, &au(7, false, 10)), [Assembled::NeedKeyframe]);
-        let key = au(8, true, MAX_VIDEO_PAYLOAD + 1);
-        assert_eq!(whole(&mut asm, &key), [Assembled::Frame(key)]);
-    }
-
-    #[test]
-    fn parts_that_disagree_with_their_frame_are_dropped() {
-        let mut asm = Assembler::default();
-        let unit = au(0, true, 2 * MAX_VIDEO_PAYLOAD);
-        let first = packetize(&unit).next().unwrap();
-        assert_eq!(asm.push(first, Instant::now()), None);
-        assert_eq!(asm.push(VideoPart { part: 1, parts: 5, ..first }, Instant::now()), None, "another part count");
-        assert_eq!(
-            asm.push(VideoPart { part: 1, key: false, ..first }, Instant::now()),
-            None,
-            "not a keyframe after all"
-        );
-        assert_eq!(asm.push(VideoPart { part: 9, parts: 2, ..first }, Instant::now()), None, "past the last part");
-        assert_eq!(deliver(&mut asm, &unit, &[1]), [Assembled::Frame(unit)]);
-    }
-
-    #[test]
-    fn a_frame_missing_parts_is_given_up_on_after_its_deadline() {
-        let t0 = Instant::now();
-        let mut asm = Assembler::default();
-        let (key, next) = (au(0, true, 10), au(1, false, 3 * MAX_VIDEO_PAYLOAD));
-        assert_eq!(whole(&mut asm, &key), [Assembled::Frame(key)]);
-        let parts: Vec<VideoPart<'_>> = packetize(&next).collect();
-        assert_eq!(asm.push(parts[0], t0), None);
-        let t1 = t0 + PART_GAP_TIMEOUT * 3 / 4;
-        assert_eq!(asm.push(parts[2], t1), None);
-        assert_eq!(asm.deadline(), Some(t1 + PART_GAP_TIMEOUT), "from its latest part: it may still be coming in");
-        asm.give_up_if_overdue(t0 + PART_GAP_TIMEOUT);
-        assert!(!asm.waiting_for_keyframe());
-        asm.give_up_if_overdue(t1 + PART_GAP_TIMEOUT);
-        assert_eq!(asm.abandoned(), 1, "the screen went still: no newer frame says it was lost");
-        assert!(asm.waiting_for_keyframe());
-        assert_eq!(asm.deadline(), None);
-        assert_eq!(asm.push(parts[1], t1 + PART_GAP_TIMEOUT), None, "too late");
-    }
-
-    #[test]
-    fn a_stale_frame_is_dropped_with_the_ones_after_it_until_a_keyframe() {
-        let t0 = Instant::now();
-        let late = t0 + STALE_AFTER + Duration::from_millis(1);
-        let mut pacer = Pacer::default();
-        assert_eq!(pacer.push(au(0, false, 10), t0, late), Pushed::Stale, "held up on the way");
-        assert_eq!(pacer.push(au(1, false, 10), late, late), Pushed::Skipped, "can't be decoded without it");
-        assert_eq!(pacer.push(au(2, false, 10), t0, late), Pushed::Skipped);
-        assert_eq!(pacer.next_at(), None);
-        assert_eq!(pacer.push(au(3, true, 10), t0, late), Pushed::Queued, "a keyframe is never too old");
-        assert_eq!(pacer.push(au(4, false, 10), late, late), Pushed::Queued);
-        let mut out = Vec::new();
-        pacer.send_due(late, |p| out.push(p.frame));
-        assert_eq!(out, [3, 4]);
-    }
-
-    #[test]
-    fn a_keyframe_drops_older_frames_not_started_yet() {
-        let t0 = Instant::now();
-        let mut pacer = Pacer::default();
-        pacer.push(au(0, false, 4 * MAX_VIDEO_PAYLOAD), t0, t0);
-        assert_eq!(sends(&mut pacer, t0, &[0]), [1]);
-        pacer.push(au(1, false, 10), t0, t0);
-        pacer.push(au(2, true, 10), t0, t0);
-        let mut out = Vec::new();
-        pacer.send_due(t0, |p| out.push((p.frame, p.part)));
-        assert_eq!(out, [(0, 1), (0, 2), (0, 3), (2, 0)], "the frame being sent finishes; the one after it goes");
-    }
-
-    fn sends(pacer: &mut Pacer, t0: Instant, at: &[u64]) -> Vec<usize> {
-        at.iter()
-            .map(|&ms| {
-                let mut n = 0;
-                pacer.send_due(t0 + Duration::from_millis(ms), |_| n += 1);
-                n
-            })
-            .collect()
-    }
-
-    #[test]
-    fn a_frame_leaves_spread_over_the_frame_interval() {
-        let t0 = Instant::now();
-        let mut pacer = Pacer::default();
-        assert_eq!(pacer.push(au(0, false, 16 * MAX_VIDEO_PAYLOAD), t0, t0), Pushed::Queued);
-        assert_eq!(pacer.next_at(), Some(t0));
-        assert_eq!(sends(&mut pacer, t0, &[0, 0, 7, 15]), [1, 0, 7, 8]);
-        assert_eq!(pacer.next_at(), None, "all 16 sent by 15 ms");
-        assert_eq!(pacer.push(au(1, true, MAX_ACCESS_UNIT + 1), t0, t0), Pushed::TooLarge, "too large to number");
-        assert_eq!(pacer.next_at(), None);
-    }
-
-    #[test]
-    fn a_newer_frame_sends_the_rest_of_the_older_at_once() {
-        let t0 = Instant::now();
-        let mut pacer = Pacer::default();
-        let (older, newer) = (au(0, true, 16 * MAX_VIDEO_PAYLOAD), au(1, false, 16 * MAX_VIDEO_PAYLOAD));
-        pacer.push(older.clone(), t0, t0);
-        assert_eq!(sends(&mut pacer, t0, &[0]), [1]);
-        let t1 = t0 + Duration::from_millis(1);
-        pacer.push(newer.clone(), t1, t1);
-        assert_eq!(pacer.next_at(), Some(t0), "the older is due at once");
-        let mut out = Vec::new();
-        pacer.send_due(t0 + Duration::from_millis(1), |p| out.push((p.frame, p.part)));
-        let rest_of_older = (1..16).map(|i| (0, i));
-        assert_eq!(out, rest_of_older.chain([(1, 0)]).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn a_large_frame_leaves_a_burst_at_a_time_in_order() {
-        let t0 = Instant::now();
-        let mut pacer = Pacer::default();
-        let unit = au(0, true, MAX_ACCESS_UNIT);
-        pacer.push(unit.clone(), t0, t0);
-        let late = t0 + FRAME_PACE;
-        let mut asm = Assembler::default();
-        let mut out = Vec::new();
-        let mut bursts = 0;
-        while pacer.next_at().is_some_and(|at| at <= late) {
-            pacer.send_due(late, |p| out.extend(asm.push(p, late)));
-            bursts += 1;
+                let next_frame = now + Duration::from_micros(rng.u64(0..40_000));
+                // Now and then the thread that sends is held up, and frames wait.
+                if rng.u8(0..4) == 0 {
+                    (now, resumed) = (next_frame, next_frame);
+                    continue;
+                }
+                while let Some(due) = pacer.next_at().filter(|&at| at <= next_frame) {
+                    now = now.max(due);
+                    let mut burst = 0;
+                    pacer.send_due(now, |part| {
+                        let sending = *waiting.front().expect("nothing else to send");
+                        let superseded = waiting.len() > 1;
+                        let (since, parts, left) = came[sending].as_mut().unwrap();
+                        let what = (part.frame as usize, usize::from(part.part), usize::from(part.parts));
+                        assert_eq!(what, (sending, *left, *parts), "seed {seed}: out of order");
+                        let share = FRAME_PACE.mul_f64(*left as f64 / *parts as f64);
+                        let early = (*since + share).saturating_duration_since(now);
+                        assert!(superseded || early < Duration::from_micros(1), "seed {seed}: {early:?} early");
+                        *left += 1;
+                        if *left == *parts {
+                            let late = now.saturating_duration_since((*since + FRAME_PACE).max(resumed));
+                            assert!(superseded || late.is_zero(), "seed {seed}: {late:?} late");
+                            waiting.pop_front();
+                        }
+                        burst += 1;
+                    });
+                    assert!((1..=32).contains(&burst), "seed {seed}: {burst} parts at once");
+                }
+                assert!(waiting.len() <= 1, "seed {seed}: a frame that a newer one overtook leaves at once");
+                now = next_frame;
+            }
         }
-        assert_eq!(bursts, MAX_ACCESS_UNIT.div_ceil(MAX_VIDEO_PAYLOAD).div_ceil(MAX_BURST));
-        assert_eq!(out, [Assembled::Frame(unit)]);
     }
 }

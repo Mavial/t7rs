@@ -471,64 +471,102 @@ fn poke_line(poke: &PokeAlert, named: bool) -> El {
 
 #[cfg(test)]
 mod tests {
+    use t7_proto::S2C;
+
     use super::*;
 
-    fn poke(from: ClientId, name: &str) -> PokeAlert {
-        PokeAlert { from, name: name.into(), message: String::new(), time: "20:21".into() }
-    }
-
     #[test]
-    fn a_second_poke_stacks_on_the_card_and_reply_opens_a_private_chat() {
-        use super::super::harness::{LARGE, click, connected, runtime, settle, shows};
+    fn pokes_stack_on_one_card_that_answers_the_newest_or_joins_them() {
+        use super::super::harness::{LARGE, click, connected, runtime, sent, settle, shows};
         let mut rt = runtime(connected(), LARGE);
         settle(&mut rt);
-        rt.state.on_poked(4, "come help in Ranked".into());
-        settle(&mut rt);
-        assert!(shows(&rt, "Ola poked you") && shows(&rt, "come help in Ranked"));
-        rt.state.on_poked(2, "we're starting!".into());
-        settle(&mut rt);
-        assert!(shows(&rt, "Marta and Ola poked you"), "the newest poker leads the one card");
-        assert!(shows(&rt, "we're starting!") && shows(&rt, "come help in Ranked"), "both pokes stay on it");
+        for (from, message, title) in [
+            (4, "come help in Ranked", "Ola poked you"),
+            (4, "", "Ola poked you 2 times"),
+            (3, "", "Kenji and Ola poked you"),
+            (2, "we're starting!", "Marta and 2 others poked you"),
+        ] {
+            rt.state.on_poked(from, message.into());
+            settle(&mut rt);
+            assert!(shows(&rt, title), "{title}");
+            assert!(shows(&rt, message) || message.is_empty(), "{message}");
+        }
+        assert!(shows(&rt, "and 1 earlier"), "the oldest gives way");
         click(&mut rt, "poke-reply");
         settle(&mut rt);
-        assert!(rt.state.pokes.is_empty(), "answering clears the card");
+        assert!(rt.find("poke-card").is_none(), "answering clears the card");
         let tab = &rt.state.tabs[rt.state.active_tab];
         assert_eq!(tab.peer, Some(t7_proto::Identity([2; 32])), "Reply talks to the newest poker, Marta");
+
+        rt.state.on_poked(2, String::new());
+        settle(&mut rt);
+        assert!(rt.find("poke-join").is_none(), "Marta is where you are");
+        rt.state.on_poked(4, String::new());
+        settle(&mut rt);
+        sent(&rt);
+        click(&mut rt, "poke-join");
+        settle(&mut rt);
+        assert_eq!(sent(&rt), [C2S::JoinChannel { channel: 3, password: None }], "Ola is in Ranked");
+        assert!(rt.find("poke-card").is_none());
+    }
+
+    /// You, Marta and Kenji are in Games, and Ola is in Ranked.
+    #[test]
+    fn a_kick_is_told_where_it_concerns_you() {
+        use super::super::harness::connected;
+        let [me, marta, kenji, ola]: [ClientId; 4] = [1, 2, 3, 4];
+        for (who, by, from_server, reason, server_tab, channel_tab) in [
+            (me, marta, false, "", None, Some("Marta kicked you from the channel")),
+            (me, marta, true, "spam", Some("Marta kicked you from the server: spam"), None),
+            (kenji, marta, false, "spam", None, Some("Kenji was kicked from the channel by Marta: spam")),
+            (
+                kenji,
+                marta,
+                true,
+                "",
+                Some("Kenji was kicked from the server by Marta"),
+                Some("Kenji was kicked from the server by Marta"),
+            ),
+            (ola, marta, false, "", None, None),
+            (ola, me, false, "", Some("Ola was kicked from Ranked by Santi"), None),
+            (ola, marta, true, "", Some("Ola was kicked from the server by Marta"), None),
+        ] {
+            let mut app = connected();
+            let before = [app.tabs[0].lines.len(), app.tabs[1].lines.len()];
+            app.on_message(S2C::ClientKicked { id: who, by, from_server, reason: reason.into() });
+            for (tab, told) in [server_tab, channel_tab].into_iter().enumerate() {
+                let new: Vec<_> = app.tabs[tab].lines[before[tab]..].iter().map(|line| line.shown().0).collect();
+                assert_eq!(
+                    new,
+                    Vec::from_iter(told),
+                    "{who} kicked by {by}, from the server: {from_server}, tab {tab}"
+                );
+            }
+        }
     }
 
     #[test]
-    fn the_card_names_the_newest_poker_and_counts_the_rest() {
-        let title = |pokes: &[PokeAlert]| {
-            let title = card_title(pokes.iter());
-            title.newest_poker + &title.rest
-        };
-        assert_eq!(title(&[poke(2, "Marta")]), "Marta poked you");
-        assert_eq!(title(&[poke(2, "Marta"), poke(2, "Marta")]), "Marta poked you 2 times");
-        assert_eq!(title(&[poke(3, "Kenji"), poke(2, "Marta")]), "Marta and Kenji poked you");
-        let three = [poke(4, "Ola"), poke(3, "Kenji"), poke(2, "Marta"), poke(3, "Kenji")];
-        assert_eq!(title(&three), "Kenji and 2 others poked you");
-    }
-
-    #[test]
-    fn the_ban_button_says_how_long() {
-        assert_eq!(ban_button(Some(86_400)), "Ban for 1 day");
-        assert_eq!(ban_button(None), "Ban permanently");
-    }
-
-    #[test]
-    fn kicking_or_poking_opens_with_the_caret_in_the_text_field() {
-        use super::super::harness::{LARGE, connected, runtime, settle, type_text};
+    fn the_ban_button_says_how_long_the_ban_it_sends_lasts() {
+        use super::super::harness::{LARGE, click, click_segment, connected, runtime, sent, settle, shows};
+        const DAY: u64 = 86_400;
         let mut rt = runtime(connected(), LARGE);
         settle(&mut rt);
-        rt.state.open_kick(4, false);
-        settle(&mut rt);
-        type_text(&mut rt, "afk");
-        let Some(Moderation::Kick { reason, .. }) = &rt.state.moderation else { panic!("the kick is open") };
-        assert_eq!(reason.text, "afk", "typing right away gives the reason");
-        rt.state.moderation = None;
-        rt.state.open_poke(4);
-        settle(&mut rt);
-        type_text(&mut rt, "hey");
-        assert_eq!(rt.state.poke_form.as_ref().expect("the poke is open").message.text, "hey");
+        for (picked, button, duration_secs) in [
+            (None, "Ban for 1 day", Some(DAY)),
+            (Some(0), "Ban for 1 hour", Some(DAY / 24)),
+            (Some(2), "Ban for 1 week", Some(7 * DAY)),
+            (Some(3), "Ban permanently", None),
+        ] {
+            rt.state.open_ban(4);
+            settle(&mut rt);
+            if let Some(length) = picked {
+                click_segment(&mut rt, "dialog-moderation-length", length, 4);
+            }
+            settle(&mut rt);
+            assert!(shows(&rt, button), "{button}");
+            sent(&rt);
+            click(&mut rt, "dialog-moderation-submit");
+            assert_eq!(sent(&rt), [C2S::Ban { target: 4, duration_secs, reason: String::new(), include_ip: true }]);
+        }
     }
 }

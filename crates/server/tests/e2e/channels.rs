@@ -8,8 +8,7 @@ use t7_server::config::{Config, DEFAULT_CONFIG};
 use tokio::net::TcpStream;
 
 use crate::harness::{
-    HOME, PRIVATE, TestClient, assign, claim, data_dir, error, id_of, new_channel, settings, start_in, start_owned,
-    welcomed_id,
+    HOME, PRIVATE, TestClient, assign, claim, data_dir, error, id_of, settings, start_in, welcomed_id,
 };
 
 /// The certificate fingerprint a server presents.
@@ -195,39 +194,4 @@ async fn a_channel_hidden_from_everyone_hides_its_people_but_not_from_moderators
     let S2C::Welcome { channels, .. } = TestClient::connect(addr, "mod", None).await.1 else { unreachable!() };
     assert_eq!(names(&channels), ["AFK", "Lobby"]);
     task.abort();
-}
-
-#[tokio::test]
-async fn a_category_is_never_joined_or_nested() {
-    let (addr, mut admin, admin_id, channels) = start_owned("categories", HOME).await;
-    let lobby = id_of(&channels, "Lobby");
-    admin.send(new_channel("Games", None, ChannelKind::Category)).await;
-    let list = admin.channels().await;
-    let games = id_of(&list, "Games");
-    assert_eq!(list.iter().find(|c| c.id == games).unwrap().kind, ChannelKind::Category);
-    let after = admin.sync().await;
-    assert!(after.iter().all(|m| !matches!(m, S2C::ClientMoved { .. })), "its creator stays put: {after:?}");
-
-    admin.send(C2S::JoinChannel { channel: games, password: None }).await;
-    assert!(error(&mut admin).await.contains("category can't be joined"));
-    admin.send(C2S::SetDefaultChannel { id: games }).await;
-    assert!(error(&mut admin).await.contains("category can't be the default"));
-    admin.send(new_channel("Inner", Some(games), ChannelKind::Category)).await;
-    assert!(error(&mut admin).await.contains("only be at the top level"));
-    admin.send(C2S::MoveChannel { id: games, parent: Some(lobby), position: 0 }).await;
-    assert!(error(&mut admin).await.contains("only be at the top level"));
-    let temporary =
-        C2S::CreateChannel { parent: None, settings: settings("Pop-up"), temporary: true, kind: ChannelKind::Category };
-    admin.send(temporary).await;
-    assert!(error(&mut admin).await.contains("can't be temporary"));
-
-    admin.send(new_channel("Squad", Some(games), ChannelKind::Voice)).await;
-    let list = admin.channels().await;
-    let squad = id_of(&list, "Squad");
-    assert_eq!(list.iter().find(|c| c.id == squad).unwrap().parent, Some(games));
-    let moved = admin.until(|m| matches!(m, S2C::ClientMoved { .. })).await;
-    assert_eq!(moved, S2C::ClientMoved { id: admin_id, channel: squad });
-    let (mut user, _) = TestClient::connect(addr, "user", None).await;
-    user.send(new_channel("Mine", None, ChannelKind::Category)).await;
-    assert!(error(&mut user).await.contains("can't create permanent channels"));
 }

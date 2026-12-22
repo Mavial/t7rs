@@ -669,17 +669,343 @@ impl Drop for AbortOnDrop {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::screen::packet::{PART_GAP_TIMEOUT, packetize};
+    use std::collections::{BTreeSet, HashMap};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
+    use super::*;
+    use crate::screen::packet::{FRAME_PACE, PART_GAP_TIMEOUT, STALE_AFTER, packetize};
+
+    /// Whatever way a server's address is typed, T7 calls the address the
+    /// standard library reads in it, on T7's port when none is given, and
+    /// knows it as the same server.
     #[test]
-    fn default_port() {
-        assert_eq!(with_default_port("example.com"), "example.com:9988");
-        assert_eq!(with_default_port(" example.com:1234 "), "example.com:1234");
-        assert_eq!(with_default_port("::1"), "[::1]:9988");
-        assert_eq!(with_default_port("[::1]:5"), "[::1]:5");
+    fn however_an_address_is_typed_it_names_one_server() {
+        let mut rng = fastrand::Rng::with_seed(1);
+        for _ in 0..500 {
+            let ip = match rng.u8(0..4) {
+                0 => IpAddr::V4(Ipv4Addr::from_bits(rng.u32(..))),
+                1 => IpAddr::V6(Ipv6Addr::LOCALHOST),
+                // Runs of zeros, written as "::".
+                2 => IpAddr::V6(Ipv6Addr::from_bits(rng.u128(..) & 0xffff_0000_0000_0000_0000_0000_0000_ffff)),
+                _ => IpAddr::V6(Ipv6Addr::from_bits(rng.u128(..))),
+            };
+            let port = rng.u16(1..);
+            let on = |port| SocketAddr::new(ip, port);
+            let spaced = |typed: String| format!("  {typed} ");
+            assert_eq!(with_default_port(&spaced(ip.to_string())).parse(), Ok(on(DEFAULT_PORT)), "{ip}");
+            assert_eq!(with_default_port(&spaced(on(port).to_string())).parse(), Ok(on(port)), "{ip} on {port}");
+            let typed = ip.to_string().to_uppercase();
+            assert_eq!(ServerKey::of(&typed), ServerKey::of(&on(DEFAULT_PORT).to_string()));
+            assert_eq!(ServerKey::of(&typed) == ServerKey::of(&on(port).to_string()), port == DEFAULT_PORT);
+        }
+        assert_eq!(with_default_port("example.com"), format!("example.com:{DEFAULT_PORT}"));
+        assert_eq!(ServerKey::of(" Example.COM "), ServerKey::of("example.com:9988"));
     }
 
+    // ---- watching a screen over a bad network -------------------------------
+
+    /// How long a datagram or a request is under way, in milliseconds.
+    const TRIP: u64 = 20;
+    const FRAME_GAP: u64 = 33;
+    const KEYFRAME_INTERVAL: u64 = voice::KEYFRAME_INTERVAL.as_millis() as u64;
+    /// Once the network is well again, a screen is live after this long: a
+    /// last broken frame is given up on, a keyframe is asked for as soon as
+    /// the last request allows, and it is made and arrives.
+    const RECOVERY: u64 = PART_GAP_TIMEOUT.as_millis() as u64
+        + KEYFRAME_INTERVAL
+        + 2 * TRIP
+        + FRAME_GAP
+        + FRAME_PACE.as_millis() as u64
+        + 10;
+
+    /// One datagram of video: a part of a frame, by its place in what was
+    /// made. A strange one disagrees with the frame it claims to be part of.
+    #[derive(Clone, Copy)]
+    struct Datagram {
+        frame: usize,
+        part: usize,
+        strange: Option<u8>,
+    }
+
+    /// Someone sharing their screen: their encoder, their pacer, and the
+    /// network between them and the person watching.
+    struct Sharer {
+        pacer: Pacer,
+        made: Arc<Mutex<Vec<AccessUnit>>>,
+        key_wanted: bool,
+        next_frame: u64,
+        /// What is on its way, by when it arrives.
+        under_way: BTreeMap<(u64, u64), Datagram>,
+        sent: u64,
+        arrived: HashMap<usize, BTreeSet<usize>>,
+    }
+
+    /// What the network and the two computers are like right now.
+    #[derive(Clone, Copy)]
+    enum Weather {
+        /// Datagrams swap places and come twice, but none is lost.
+        Clear,
+        /// This part of a thousand is lost, some come very late or mangled,
+        /// and both computers fall behind now and then.
+        Rough(u32),
+    }
+
+    impl Sharer {
+        fn new(now: u64) -> Self {
+            Self {
+                pacer: Pacer::default(),
+                made: Arc::default(),
+                key_wanted: true,
+                next_frame: now,
+                under_way: BTreeMap::new(),
+                sent: 0,
+                arrived: HashMap::new(),
+            }
+        }
+
+        /// Makes the frame due at `now`, if any, and sends what the pacer
+        /// says is due. A still screen makes a frame only when asked for a keyframe.
+        fn step(&mut self, now: u64, start: Instant, still: bool, weather: Weather, rng: &mut fastrand::Rng) {
+            let clock = start + Duration::from_millis(now);
+            let rough = matches!(weather, Weather::Rough(_));
+            if now >= self.next_frame && (!still || self.key_wanted) {
+                self.next_frame = now + FRAME_GAP;
+                let key = std::mem::take(&mut self.key_wanted);
+                let too_large = rough && rng.u8(..) == 0;
+                let size = match (key, rng.u8(..)) {
+                    _ if too_large => voice::MAX_ACCESS_UNIT + 1,
+                    (true, _) => rng.usize(1..100_000),
+                    (false, 0..20) => rng.usize(1..40_000),
+                    (false, _) => rng.usize(1..4_000),
+                };
+                let mut made = self.made.lock().unwrap();
+                let frame = made.len() as u32;
+                let data = (0..size).map(|i| (i ^ (i >> 8)) as u8 ^ frame as u8).collect();
+                let au = AccessUnit { frame, key, data };
+                made.push(au.clone());
+                let held_up = if rough && rng.u8(..) < 5 { STALE_AFTER * 2 } else { Duration::ZERO };
+                if let Pushed::TooLarge | Pushed::Stale =
+                    self.pacer.push(au, clock.checked_sub(held_up).unwrap(), clock)
+                {
+                    self.key_wanted = true;
+                }
+            }
+            if self.pacer.next_at().is_some_and(|at| at <= clock) {
+                let (under_way, sent) = (&mut self.under_way, &mut self.sent);
+                self.pacer.send_due(clock, |part| {
+                    // How long each copy of this part takes, and the one that is mangled.
+                    let copies = match weather {
+                        Weather::Clear => {
+                            let again = (rng.u8(..) < 10).then(|| TRIP + rng.u64(0..60));
+                            [Some(TRIP + rng.u64(0..4)), again, None]
+                        }
+                        Weather::Rough(loss) => {
+                            let late = if rng.u8(..) < 10 { 200 } else { 4 };
+                            let arrives = rng.u32(..1000) >= loss;
+                            let mangled = (rng.u8(..) < 3).then(|| rng.u64(0..60));
+                            [arrives.then(|| TRIP + rng.u64(0..late)), None, mangled]
+                        }
+                    };
+                    for (copy, trip) in copies.into_iter().enumerate() {
+                        let Some(trip) = trip else { continue };
+                        *sent += 1;
+                        let strange = (copy == 2).then(|| rng.u8(..));
+                        let datagram = Datagram { frame: part.frame as usize, part: usize::from(part.part), strange };
+                        under_way.insert((now + trip, *sent), datagram);
+                    }
+                });
+            }
+        }
+
+        /// Hands the viewer what arrives by `now`, and says which frame that
+        /// completes, if one.
+        fn arrive(&mut self, from: ClientId, now: u64, start: Instant, viewer: &mut Viewer) -> Option<u32> {
+            let mut completed = None;
+            while let Some(entry) = self.under_way.first_entry().filter(|e| e.key().0 <= now) {
+                let datagram = entry.remove();
+                let au = self.made.lock().unwrap()[datagram.frame].clone();
+                let mut part = packetize(&au).nth(datagram.part).expect("a part of the frame");
+                match datagram.strange.map(|way| way % 3) {
+                    // A frame of one part has nothing to disagree with.
+                    Some(0) if part.parts > 1 => part.key = !part.key,
+                    Some(1) => part.parts += 1,
+                    Some(_) => part.part = part.parts,
+                    None => {
+                        let arrived = self.arrived.entry(datagram.frame).or_default();
+                        let was_new = arrived.insert(datagram.part);
+                        if was_new && arrived.len() == usize::from(part.parts) {
+                            completed = Some(part.frame);
+                        }
+                    }
+                }
+                viewer.push(from, part, start + Duration::from_millis(now));
+            }
+            completed
+        }
+    }
+
+    /// Everything a watched screen's sink was offered, and whether it took it.
+    type Shown = Arc<Mutex<Vec<(u32, bool)>>>;
+
+    /// A sink that checks each frame as it comes: exactly what was made, never
+    /// one twice or an older one, and one that can be decoded after the last
+    /// it took. It takes nothing while `busy`.
+    fn checked_sink(made: Arc<Mutex<Vec<AccessUnit>>>, busy: Arc<AtomicBool>) -> (ScreenSink, Shown) {
+        let shown = Shown::default();
+        let log = shown.clone();
+        let sink: ScreenSink = Box::new(move |au| {
+            let mut log = log.lock().unwrap();
+            assert!(au == made.lock().unwrap()[au.frame as usize], "frame {} is not what was made", au.frame);
+            let last = log.last().copied();
+            assert!(last.is_none_or(|(frame, _)| frame < au.frame), "frame {} after {last:?}", au.frame);
+            let follows = last.is_some_and(|(frame, taken)| taken && frame + 1 == au.frame);
+            assert!(au.key || follows, "frame {} can't be decoded after {last:?}", au.frame);
+            let taken = !busy.load(Relaxed);
+            log.push((au.frame, taken));
+            taken
+        });
+        (sink, shown)
+    }
+
+    /// Two screens watched at once for 40 seconds, one over a good network
+    /// and one over a network that goes bad and gets well again, with a
+    /// preview asked for now and then. The bad one never shows a frame it
+    /// can't decode, asks for keyframes no more often than the server allows,
+    /// and is live again soon after the network is. The good one misses nothing.
+    #[test]
+    fn a_watched_screen_recovers_from_whatever_the_network_does() {
+        const GOOD: ClientId = 1;
+        const BAD: ClientId = 2;
+        const NOBODY: ClientId = 3;
+        for seed in 0..12 {
+            let mut rng = fastrand::Rng::with_seed(seed);
+            let start = Instant::now() + Duration::from_secs(1);
+            let at = |ms: u64| start + Duration::from_millis(ms);
+            let mut viewer = Viewer::default();
+            let mut sharers = BTreeMap::new();
+            let mut shown = HashMap::new();
+            let busy = Arc::new(AtomicBool::new(false));
+            let watch = |viewer: &mut Viewer, sharers: &mut BTreeMap<_, _>, shown: &mut HashMap<_, _>, id, now| {
+                let sharer = Sharer::new(now);
+                let busy = if id == BAD { busy.clone() } else { Arc::default() };
+                let (sink, log) = checked_sink(sharer.made.clone(), busy);
+                viewer.watched.insert(id, Watched::new(sink, at(now)));
+                sharers.insert(id, sharer);
+                shown.insert(id, log);
+            };
+            watch(&mut viewer, &mut sharers, &mut shown, GOOD, 0);
+            watch(&mut viewer, &mut sharers, &mut shown, BAD, 0);
+            let mut requests: Vec<(u64, ClientId)> = Vec::new();
+            let mut last_ask = BTreeMap::from([(GOOD, 0), (BAD, 0)]);
+            let mut asked = 0;
+            let (mut weather, mut clear_since, mut turns) = (Weather::Clear, 0, 1000);
+            let (mut still, mut ended) = (false, None);
+            let preview = Arc::new(Mutex::new(None));
+
+            for now in 0..40_000 {
+                if now == turns {
+                    turns = now + rng.u64(RECOVERY + 300..3000);
+                    weather = match weather {
+                        Weather::Clear => Weather::Rough(rng.u32(1..100)),
+                        Weather::Rough(_) => {
+                            clear_since = now;
+                            Weather::Clear
+                        }
+                    };
+                    busy.store(false, Relaxed);
+                    still = rng.bool();
+                    // Now and then the share ends as the network gets well.
+                    if matches!(weather, Weather::Clear) && ended.is_none() && rng.u8(..) < 80 {
+                        viewer.share_ended(BAD);
+                        ended = Some((now, shown[&BAD].lock().unwrap().len()));
+                    }
+                }
+                if let Weather::Rough(_) = weather
+                    && rng.u8(..) == 0
+                {
+                    busy.store(rng.bool(), Relaxed);
+                }
+                match ended {
+                    // Nothing of the old share is under way any more: a new one starts.
+                    Some((then, seen)) if now == then + 250 => {
+                        assert_eq!(shown[&BAD].lock().unwrap().len(), seen, "seed {seed}: shown after the share ended");
+                        watch(&mut viewer, &mut sharers, &mut shown, BAD, now);
+                        last_ask.insert(BAD, now);
+                        (ended, clear_since) = (None, now);
+                    }
+                    _ => {}
+                }
+
+                requests.retain(|&(when, from)| {
+                    let due = when <= now;
+                    if due {
+                        sharers.get_mut(&from).unwrap().key_wanted = true;
+                    }
+                    !due
+                });
+                sharers.get_mut(&GOOD).unwrap().step(now, start, false, Weather::Clear, &mut rng);
+                if ended.is_none() {
+                    sharers.get_mut(&BAD).unwrap().step(now, start, still, weather, &mut rng);
+                }
+
+                for (&id, sharer) in &mut sharers {
+                    let completed = sharer.arrive(id, now, start, &mut viewer);
+                    let well = id == GOOD
+                        || ended.is_none() && matches!(weather, Weather::Clear) && now > clear_since + RECOVERY;
+                    if let Some(frame) = completed.filter(|_| well) {
+                        let last = shown[&id].lock().unwrap().last().copied();
+                        assert_eq!(last, Some((frame, true)), "seed {seed}, {now} ms: {id}'s screen isn't live");
+                    }
+                }
+
+                // As the session does when the viewer says something is due.
+                if viewer.due().is_some_and(|due| due <= at(now)) {
+                    viewer.give_up_on_overdue_frames(at(now));
+                    for from in viewer.ask(at(now)) {
+                        assert_eq!(from, BAD, "seed {seed}, {now} ms: nothing of the good one was lost");
+                        assert!(ended.is_none(), "seed {seed}: asked someone who stopped sharing");
+                        let before = last_ask.insert(from, now).unwrap();
+                        assert!(now - before >= KEYFRAME_INTERVAL, "seed {seed}: asked at {before} and {now} ms");
+                        requests.push((now + TRIP, from));
+                        asked += 1;
+                    }
+                    assert!(viewer.due().is_none_or(|due| due > at(now)), "seed {seed}: due again at once");
+                }
+
+                // A preview of either screen is one whole keyframe, beside the watch or not.
+                if now % 5000 == 2500 {
+                    assert!(viewer.previews.is_empty(), "seed {seed}: a preview never came");
+                    let got = preview.clone();
+                    let made = sharers[&GOOD].made.clone();
+                    let from = made.lock().unwrap().len() as u32;
+                    let sink: PreviewSink = Box::new(move |au| {
+                        assert!(au.key && au.frame >= from && au == made.lock().unwrap()[au.frame as usize]);
+                        assert_eq!(got.lock().unwrap().replace(au.frame), None, "one preview at a time");
+                    });
+                    viewer.previews.insert(GOOD, Asked { sink, assembler: Assembler::default() });
+                    requests.push((now + TRIP, GOOD));
+                    // One for a share that ends first never comes, nor does one from someone else.
+                    let sink: PreviewSink = Box::new(|_| panic!("a preview from nobody"));
+                    viewer.previews.insert(NOBODY, Asked { sink, assembler: Assembler::default() });
+                    viewer.share_ended(NOBODY);
+                }
+                if now % 5000 == 4000 {
+                    assert!(preview.lock().unwrap().take().is_some(), "seed {seed}: no preview by {now} ms");
+                }
+            }
+
+            let good = shown[&GOOD].lock().unwrap();
+            assert!(
+                good.iter().enumerate().all(|(i, &(frame, _))| i as u32 == frame),
+                "seed {seed}: a frame is missing"
+            );
+            assert!(good.len() > 1000 && asked > 5, "seed {seed}: {} shown, {asked} asked for", good.len());
+        }
+    }
+
+    /// A server that speaks a newer protocol than this T7 says so instead of
+    /// a welcome, over a real connection.
     #[test]
     fn a_server_that_needs_a_newer_protocol_says_which() {
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -703,180 +1029,5 @@ mod tests {
             }
         };
         assert!(matches!(ended, Ended::Outdated { min_protocol } if min_protocol == PROTOCOL_VERSION + 1));
-    }
-
-    #[test]
-    fn one_pin_per_server() {
-        assert_eq!(ServerKey::of(" Example.COM "), ServerKey::of("example.com:9988"));
-        assert_ne!(ServerKey::of("example.com:9989"), ServerKey::of("example.com:9988"));
-    }
-
-    const NOBODY: [ClientId; 0] = [];
-
-    fn au(frame: u32, key: bool) -> AccessUnit {
-        AccessUnit { frame, key, data: vec![1] }
-    }
-
-    fn sink(take: fn(u32) -> bool) -> (ScreenSink, Arc<Mutex<Vec<u32>>>) {
-        let got = Arc::new(Mutex::new(Vec::new()));
-        let sink_got = got.clone();
-        let sink: ScreenSink = Box::new(move |au| {
-            let taken = take(au.frame);
-            if taken {
-                sink_got.lock().unwrap().push(au.frame);
-            }
-            taken
-        });
-        (sink, got)
-    }
-
-    fn watching(at: Instant, take: fn(u32) -> bool) -> (Viewer, Arc<Mutex<Vec<u32>>>) {
-        let (sink, got) = sink(take);
-        (Viewer { watched: BTreeMap::from([(1, Watched::new(sink, at))]), ..Viewer::default() }, got)
-    }
-
-    fn ask_preview(viewer: &mut Viewer, sharer: ClientId) -> Arc<Mutex<Vec<u32>>> {
-        let got = Arc::new(Mutex::new(Vec::new()));
-        let sink_got = got.clone();
-        let sink: PreviewSink = Box::new(move |au| sink_got.lock().unwrap().push(au.frame));
-        viewer.previews.insert(sharer, Asked { sink, assembler: Assembler::default() });
-        got
-    }
-
-    fn push(viewer: &mut Viewer, from: ClientId, au: &AccessUnit) {
-        packetize(au).for_each(|part| viewer.push(from, part, Instant::now()));
-    }
-
-    #[test]
-    fn a_watch_asks_for_a_keyframe_on_a_timer_until_one_comes() {
-        let start = Instant::now();
-        let after = |interval: u32, ms: u64| start + voice::KEYFRAME_INTERVAL * interval + Duration::from_millis(ms);
-        let (mut viewer, got) = watching(start, |_| true);
-        assert_eq!(viewer.due(), Some(after(1, 0)), "starting to watch asked");
-        assert_eq!(viewer.ask(after(0, 249)), NOBODY);
-        assert_eq!(viewer.ask(after(1, 0)), [1], "a still screen sends nothing: ask again");
-        assert_eq!(viewer.ask(after(1, 1)), NOBODY, "asked just now");
-        assert_eq!(viewer.ask(after(2, 3)), [1], "that keyframe was lost");
-
-        push(&mut viewer, 2, &au(0, true));
-        assert_eq!(viewer.due(), Some(after(3, 3)), "from someone else: still waiting");
-        push(&mut viewer, 1, &au(5, true));
-        assert_eq!(viewer.due(), None, "no timer once a keyframe came");
-        assert_eq!(viewer.ask(after(9, 0)), NOBODY);
-        assert_eq!(*got.lock().unwrap(), [5]);
-    }
-
-    #[test]
-    fn lost_video_asks_for_a_keyframe_at_most_once_per_interval() {
-        let start = Instant::now();
-        let after = |interval: u32, ms: u64| start + voice::KEYFRAME_INTERVAL * interval + Duration::from_millis(ms);
-        let (mut viewer, got) = watching(start, |_| true);
-        push(&mut viewer, 1, &au(0, true));
-        push(&mut viewer, 1, &au(2, false));
-        assert_eq!(viewer.due(), Some(after(1, 0)), "frame 1 is lost, but the watch asked just now");
-        assert_eq!(viewer.ask(after(3, 0)), [1], "due since long ago: ask at once");
-        push(&mut viewer, 1, &au(3, false));
-        assert_eq!(viewer.ask(after(3, 100)), NOBODY, "asked 100 ms ago");
-        assert_eq!(viewer.ask(after(4, 0)), [1]);
-        push(&mut viewer, 1, &au(4, true));
-        push(&mut viewer, 1, &au(5, false));
-        assert_eq!(viewer.due(), None);
-        assert_eq!(*got.lock().unwrap(), [0, 4, 5], "only what can be decoded");
-
-        push(&mut viewer, 1, &au(7, false));
-        viewer.share_ended(2);
-        assert!(viewer.due().is_some(), "someone else's share ended");
-        viewer.share_ended(1);
-        assert_eq!(viewer.due(), None, "the watch ended with the share");
-    }
-
-    #[test]
-    fn a_last_frame_missing_parts_asks_for_a_keyframe_without_a_newer_frame() {
-        let start = Instant::now();
-        let (mut viewer, got) = watching(start, |_| true);
-        push(&mut viewer, 1, &au(0, true));
-        let last = AccessUnit { frame: 1, key: false, data: vec![0; 2 * voice::MAX_VIDEO_PAYLOAD] };
-        let first = packetize(&last).next().unwrap();
-        let arrived = start + voice::KEYFRAME_INTERVAL;
-        viewer.push(1, first, arrived);
-        let deadline = arrived + PART_GAP_TIMEOUT;
-        assert_eq!(viewer.due(), Some(deadline), "the rest of the frame may still come");
-        viewer.give_up_on_overdue_frames(arrived + PART_GAP_TIMEOUT / 2);
-        assert_eq!(viewer.ask(arrived + PART_GAP_TIMEOUT / 2), NOBODY);
-        viewer.give_up_on_overdue_frames(deadline);
-        assert_eq!(viewer.ask(deadline), [1], "it didn't, and the screen went still");
-        assert_eq!(viewer.due(), Some(deadline + voice::KEYFRAME_INTERVAL));
-        assert_eq!(*got.lock().unwrap(), [0]);
-    }
-
-    #[test]
-    fn a_frame_the_sink_cannot_take_makes_the_screen_wait_for_a_keyframe() {
-        let start = Instant::now();
-        let (mut viewer, got) = watching(start, |frame| frame != 1);
-        push(&mut viewer, 1, &au(0, true));
-        assert_eq!(viewer.due(), None);
-        push(&mut viewer, 1, &au(1, false));
-        assert_eq!(viewer.due(), Some(start + voice::KEYFRAME_INTERVAL), "not taken: wait for a keyframe");
-        push(&mut viewer, 1, &au(2, false));
-        push(&mut viewer, 1, &au(3, true));
-        push(&mut viewer, 1, &au(4, false));
-        assert_eq!(viewer.due(), None);
-        assert_eq!(*got.lock().unwrap(), [0, 3, 4]);
-    }
-
-    #[test]
-    fn each_screen_watched_asks_for_its_own_keyframes() {
-        let start = Instant::now();
-        let at = |ms: u64| start + Duration::from_millis(ms);
-        let mut viewer = Viewer::default();
-        let (sink_1, got_1) = sink(|_| true);
-        let (sink_2, got_2) = sink(|_| true);
-        viewer.watched.insert(1, Watched::new(sink_1, at(0)));
-        viewer.watched.insert(2, Watched::new(sink_2, at(100)));
-        assert_eq!(viewer.due(), Some(at(250)), "the first watch asks first");
-        assert_eq!(viewer.ask(at(250)), [1]);
-        assert_eq!(viewer.ask(at(350)), [2]);
-        assert_eq!(viewer.ask(at(600)), [1, 2], "both still waiting");
-
-        push(&mut viewer, 1, &au(0, true));
-        push(&mut viewer, 2, &au(4, false));
-        assert_eq!(viewer.ask(at(900)), [2], "only the screen without a keyframe");
-        push(&mut viewer, 2, &au(5, true));
-        assert_eq!(viewer.due(), None);
-        assert_eq!(*got_1.lock().unwrap(), [0]);
-        assert_eq!(*got_2.lock().unwrap(), [5]);
-
-        push(&mut viewer, 1, &au(2, false));
-        viewer.share_ended(1);
-        assert_eq!(viewer.due(), None, "the screen that lost a frame stopped sharing");
-        push(&mut viewer, 2, &au(6, false));
-        assert_eq!(*got_2.lock().unwrap(), [5, 6], "the other screen plays on");
-    }
-
-    #[test]
-    fn a_preview_takes_the_first_keyframe_once() {
-        let mut viewer = Viewer::default();
-        let got = ask_preview(&mut viewer, 1);
-        push(&mut viewer, 1, &au(3, false));
-        push(&mut viewer, 2, &au(4, true));
-        assert_eq!(*got.lock().unwrap(), NOBODY, "not a keyframe, or someone else's");
-        push(&mut viewer, 1, &au(5, true));
-        push(&mut viewer, 1, &au(6, true));
-        assert_eq!(*got.lock().unwrap(), [5], "once");
-
-        let got = ask_preview(&mut viewer, 1);
-        viewer.share_ended(1);
-        push(&mut viewer, 1, &au(0, true));
-        assert_eq!(*got.lock().unwrap(), NOBODY, "the share ended before the keyframe came");
-    }
-
-    #[test]
-    fn a_watched_screen_also_gives_its_keyframe_to_a_preview() {
-        let (mut viewer, watched) = watching(Instant::now(), |_| true);
-        let still = ask_preview(&mut viewer, 1);
-        push(&mut viewer, 1, &au(0, true));
-        push(&mut viewer, 1, &au(1, false));
-        assert_eq!(*watched.lock().unwrap(), [0, 1]);
-        assert_eq!(*still.lock().unwrap(), [0]);
     }
 }

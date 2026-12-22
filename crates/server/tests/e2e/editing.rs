@@ -6,6 +6,7 @@ use t7_proto::perms::{Perm, RoleId};
 use t7_proto::*;
 
 use crate::harness::{HOME, TestClient, assign, error, id_of, key, set, start_owned};
+use crate::history::history;
 
 pub(crate) fn text(t: &str) -> Content {
     Content::Text(t.into())
@@ -97,6 +98,8 @@ async fn others_need_manage_messages_and_a_higher_role() {
     bob.sync().await;
     bob.send(C2S::EditText { id, content: text("tidied") }).await;
     assert_eq!(edited(&mut alice).await, S2C::TextEdited { id, content: text("tidied"), by: Some("bob".into()) });
+    let (kept, _) = history(&mut alice, Chat::Server, None).await;
+    assert_eq!((kept[0].id, &kept[0].edited), (id, &Edited::By("bob".into())), "also for whoever reads it later");
     bob.send(C2S::DeleteText { id }).await;
     assert_eq!(deleted(&mut alice).await, S2C::TextDeleted { id });
 }

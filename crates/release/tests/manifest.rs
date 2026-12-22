@@ -5,7 +5,7 @@ use std::process::Command;
 use ed25519_dalek::{Signature, SigningKey, Verifier};
 use sha2::{Digest, Sha256};
 use t7_proto::PROTOCOL_VERSION;
-use t7_proto::update::{Manifest, from_hex, signed_message, to_hex};
+use t7_proto::update::{Manifest, from_hex, to_hex};
 
 #[test]
 fn the_manifest_names_the_protocol_and_signs_each_build() {
@@ -34,7 +34,8 @@ fn the_manifest_names_the_protocol_and_signs_each_build() {
     assert_eq!(asset.url, "https://example.com/v9.9.9/t7-linux");
     assert_eq!(asset.sha256, to_hex(&Sha256::digest(b"pretend executable")));
     let signature: [u8; 64] = from_hex(&asset.signature).unwrap().try_into().unwrap();
-    let signed = signed_message("9.9.9", "linux-x86_64", &asset.sha256);
+    // Written out: clients already installed check a new release against this text.
+    let signed = format!("t7-update\n9.9.9\nlinux-x86_64\n{}", asset.sha256);
     let key = SigningKey::from_bytes(&seed).verifying_key();
     key.verify(signed.as_bytes(), &Signature::from_bytes(&signature)).expect("signed with the release key");
 }

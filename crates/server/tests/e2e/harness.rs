@@ -36,12 +36,9 @@ pub(crate) const ELSEWHERE: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 3);
 
 impl TestClient {
     pub(crate) async fn connect(addr: SocketAddr, nick: &str, pw: Option<&str>) -> (Self, S2C) {
-        Self::connect_as(addr, nick, pw, PROTOCOL_VERSION).await
-    }
-    pub(crate) async fn connect_as(addr: SocketAddr, nick: &str, pw: Option<&str>, protocol: u16) -> (Self, S2C) {
         let c = Self::open(addr, HOME).await;
         let proof = key(nick).prove(&c.exporter);
-        c.hello(nick, pw, protocol, proof).await
+        c.hello(nick, pw, PROTOCOL_VERSION, proof).await
     }
     /// From another loopback address, with any key.
     pub(crate) async fn connect_from(addr: SocketAddr, from: Ipv4Addr, nick: &str, key: &IdentityKey) -> (Self, S2C) {
@@ -136,12 +133,20 @@ pub(crate) async fn start(cfg_text: &str) -> SocketAddr {
 
 /// A server keeping its files in `dir`; abort the task to stop it.
 pub(crate) async fn start_in(cfg_text: &str, dir: Option<PathBuf>) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    serve(cfg_text, dir, None).await
+    serve("127.0.0.1", cfg_text, dir, None).await
+}
+
+/// The same, listening on IPv6 too, where IPv4 clients come from mapped
+/// addresses. The returned address is the IPv4 one.
+pub(crate) async fn start_dual_stack(cfg_text: &str, dir: &Path) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let (addr, task) = serve("[::]", cfg_text, Some(dir.to_path_buf()), None).await;
+    ((HOME, addr.port()).into(), task)
 }
 
 /// Starts a server; `owned` is removed once the server task ends, which at the
 /// latest is when the test's runtime shuts down.
 async fn serve(
+    ip: &str,
     cfg_text: &str,
     dir: Option<PathBuf>,
     owned: Option<DataDir>,
@@ -149,7 +154,7 @@ async fn serve(
     let cfg: Config = toml::from_str(cfg_text).unwrap();
     // The server also binds UDP on the TCP port's number, so pick a port free for both.
     let listener = loop {
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let l = tokio::net::TcpListener::bind(format!("{ip}:0")).await.unwrap();
         if std::net::UdpSocket::bind(l.local_addr().unwrap()).is_ok() {
             break l;
         }
@@ -264,7 +269,7 @@ pub(crate) async fn claim(addr: SocketAddr, dir: &Path, from: Ipv4Addr) -> (Test
 pub(crate) async fn start_owned(test: &str, from: Ipv4Addr) -> (SocketAddr, TestClient, ClientId, Vec<ChannelInfo>) {
     let dir = data_dir(test);
     let path = dir.to_path_buf();
-    let (addr, _) = serve(DEFAULT_CONFIG, Some(path.clone()), Some(dir)).await;
+    let (addr, _) = serve("127.0.0.1", DEFAULT_CONFIG, Some(path.clone()), Some(dir)).await;
     let (owner, id, channels) = claim(addr, &path, from).await;
     (addr, owner, id, channels)
 }
