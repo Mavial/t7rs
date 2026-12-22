@@ -267,3 +267,52 @@ fn message(row: &Row<'_>) -> rusqlite::Result<Message> {
         edited,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[test]
+    fn pages_advance_past_a_full_batch_of_unreadable_rows() {
+        let mut history = History::open(None, &HashSet::new()).unwrap();
+        let author = Identity([1; 32]);
+        let add = |history: &mut History, from: Option<&str>, text: &str| {
+            history.add(&Kept::Server, from, author, "alice", Content::Text(text.to_owned())).unwrap().id
+        };
+
+        for i in 0..10 {
+            add(&mut history, Some("hidden"), &format!("older-hidden-{i}"));
+        }
+        let mut visible: Vec<MessageId> = (0..PAGE).map(|i| add(&mut history, None, &format!("public-{i}"))).collect();
+        for i in 0..80 {
+            add(&mut history, Some("hidden"), &format!("newer-hidden-{i}"));
+        }
+
+        let bounded_readable = |limit: usize| {
+            let checks = Cell::new(0usize);
+            move |from: Option<&str>| {
+                let n = checks.get() + 1;
+                assert!(n <= limit, "page re-scanned rows without advancing its cursor");
+                checks.set(n);
+                from.is_none()
+            }
+        };
+
+        let (page, more) = history.page(&Kept::Server, None, bounded_readable(150)).unwrap();
+        let ids: Vec<MessageId> = page.iter().map(|m| m.id).collect();
+        assert_eq!(ids, visible);
+        assert!(!more, "unreadable older rows must not set `more`");
+
+        // Adding one more readable message spans the 80-row hidden gap and spills onto a second page.
+        visible.push(add(&mut history, None, "public-newest"));
+        let (page1, more1) = history.page(&Kept::Server, None, bounded_readable(151)).unwrap();
+        assert_eq!(page1.iter().map(|m| m.id).collect::<Vec<_>>(), visible[1..]);
+        assert!(more1);
+
+        let (page2, more2) = history.page(&Kept::Server, Some(page1[0].id), bounded_readable(151)).unwrap();
+        assert_eq!(page2.iter().map(|m| m.id).collect::<Vec<_>>(), visible[..1]);
+        assert!(!more2);
+    }
+}

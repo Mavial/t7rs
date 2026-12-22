@@ -613,3 +613,28 @@ pub fn validate_nickname(raw: &str) -> Result<String, &'static str> {
     }
     Ok(name)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rejects_oversized_frames() {
+        for bad in [MAX_FRAME_LEN + 1, u32::MAX as usize] {
+            let header = (bad as u32).to_le_bytes();
+            let mut cursor = std::io::Cursor::new(&header[..]);
+            let mut scratch = Vec::new();
+            let err = read_frame::<_, C2S>(&mut cursor, &mut scratch).await.unwrap_err();
+            assert!(matches!(err, FrameError::TooLarge(n) if n == bad), "len {bad}: {err:?}");
+            assert_eq!(scratch.capacity(), 0, "oversized header allocated before rejecting");
+        }
+
+        // Exact MAX_FRAME_LEN is accepted (postcard encodes length 262_141 in 3 varint bytes).
+        let exact = "x".repeat(MAX_FRAME_LEN - 3);
+        let framed = encode_frame(&exact);
+        assert_eq!(framed.len(), 4 + MAX_FRAME_LEN);
+        let mut scratch = Vec::new();
+        let decoded: String = read_frame(&mut std::io::Cursor::new(framed), &mut scratch).await.unwrap();
+        assert_eq!(decoded, exact);
+    }
+}

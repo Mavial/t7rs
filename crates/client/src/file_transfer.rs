@@ -335,6 +335,132 @@ mod tests {
     use t7_proto::{PROTOCOL_VERSION, S2C};
     use tokio::net::TcpListener;
 
+    #[tokio::test]
+    async fn download_rejects_malformed_or_truncated_streams() {
+        let run_download = |frames: Vec<Reply>, expected_size: u64| async move {
+            let mut wire = Vec::new();
+            for frame in &frames {
+                write_frame(&mut wire, frame).await.unwrap();
+            }
+            let mut out = Vec::new();
+            let (_cancel, Cancellation { state, .. }) = cancellation();
+            let mut progress = Progress { emit: |_| {}, last: Instant::now(), state };
+            let result = download(&mut wire.as_slice(), &mut out, &mut Vec::new(), expected_size, &mut progress).await;
+            (result, out)
+        };
+
+        let first = vec![0xAB; CHUNK_BYTES];
+        let second = vec![0xCD; 17];
+        let mut expected = first.clone();
+        expected.extend_from_slice(&second);
+        let (ok, out) =
+            run_download(vec![Reply::Chunk(first), Reply::Chunk(second), Reply::Done], expected.len() as u64).await;
+        assert_eq!(ok, Ok(()));
+        assert_eq!(out, expected);
+
+        let (empty, _) = run_download(vec![Reply::Chunk(Vec::new()), Reply::Chunk(vec![1]), Reply::Done], 1).await;
+        assert!(empty.is_err(), "empty chunk must be rejected");
+
+        let (oversized, _) =
+            run_download(vec![Reply::Chunk(vec![1; CHUNK_BYTES + 1]), Reply::Done], CHUNK_BYTES as u64 + 1).await;
+        assert!(oversized.is_err(), "chunk larger than CHUNK_BYTES must be rejected");
+
+        let (overflow, _) =
+            run_download(vec![Reply::Chunk(vec![1; 4]), Reply::Chunk(vec![2; 4]), Reply::Done], 6).await;
+        assert!(overflow.is_err(), "chunks exceeding declared size must be rejected");
+
+        let (truncated, _) = run_download(vec![Reply::Chunk(vec![1; 3]), Reply::Done], 6).await;
+        assert!(truncated.is_err(), "premature Done must be rejected");
+
+        let (unexpected, _) = run_download(vec![Reply::Finalizing, Reply::Done], 0).await;
+        assert!(unexpected.is_err(), "unexpected reply must be rejected");
+
+        let (server_err, _) = run_download(vec![Reply::Error("denied".into())], 4).await;
+        assert_eq!(server_err, Err("denied".into()));
+    }
+
+    #[tokio::test]
+    async fn upload_checks_size_keepalives_and_cancel_boundary() {
+        let collect_uploads = |mut server: tokio::io::DuplexStream| async move {
+            let mut scratch = Vec::new();
+            let mut frames = Vec::new();
+            while let Ok(frame) = read_frame::<_, Upload>(&mut server, &mut scratch).await {
+                let finished = matches!(frame, Upload::Finish);
+                frames.push(frame);
+                if finished {
+                    let _ = write_frame(&mut server, &Reply::Done).await;
+                    break;
+                }
+            }
+            frames
+        };
+
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let peer = tokio::spawn(collect_uploads(server));
+        let (_cancel, Cancellation { state, .. }) = cancellation();
+        let mut progress = Progress { emit: |_| {}, last: Instant::now(), state };
+        let grown = upload(client, Cursor::new(b"12345".to_vec()), 4, &mut progress).await;
+        assert!(grown.is_err(), "grown file must be rejected");
+        let frames = peer.await.unwrap();
+        assert!(!frames.iter().any(|f| matches!(f, Upload::Finish)), "grown file must not send Finish");
+
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let peer = tokio::spawn(collect_uploads(server));
+        let (_cancel, Cancellation { state, .. }) = cancellation();
+        let mut progress = Progress { emit: |_| {}, last: Instant::now(), state };
+        let shrunk = upload(client, Cursor::new(b"123".to_vec()), 6, &mut progress).await;
+        assert!(shrunk.is_err(), "shrunk file must be rejected");
+        let frames = peer.await.unwrap();
+        assert!(!frames.iter().any(|f| matches!(f, Upload::Finish)), "shrunk file must not send Finish");
+
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        let peer = tokio::spawn(async move {
+            let mut scratch = Vec::new();
+            assert!(
+                matches!(read_frame::<_, Upload>(&mut server, &mut scratch).await.unwrap(), Upload::Chunk(b) if b == b"data")
+            );
+            assert!(matches!(read_frame::<_, Upload>(&mut server, &mut scratch).await.unwrap(), Upload::Finish));
+            write_frame(&mut server, &Reply::Finalizing).await.unwrap();
+            write_frame(&mut server, &Reply::Finalizing).await.unwrap();
+            write_frame(&mut server, &Reply::Done).await.unwrap();
+        });
+        let (cancel, Cancellation { state, .. }) = cancellation();
+        let finalized = std::sync::atomic::AtomicBool::new(false);
+        let mut progress = Progress {
+            emit: |update| {
+                if matches!(update, Update::Progress { finalizing: true, .. }) {
+                    finalized.store(true, Ordering::Release);
+                    assert!(!cancel.request(), "cancel must be refused once finalizing");
+                }
+            },
+            last: Instant::now(),
+            state,
+        };
+        assert_eq!(upload(client, Cursor::new(b"data".to_vec()), 4, &mut progress).await, Ok(()));
+        peer.await.unwrap();
+        assert!(finalized.load(Ordering::Acquire));
+        assert!(!cancel.request());
+
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        let peer = tokio::spawn(async move {
+            write_frame(&mut server, &Reply::Error("quota".into())).await.unwrap();
+        });
+        let (_cancel, Cancellation { state, .. }) = cancellation();
+        let mut progress = Progress { emit: |_| {}, last: Instant::now(), state };
+        assert_eq!(upload(client, Cursor::new(b"data".to_vec()), 4, &mut progress).await, Err("quota".into()));
+        peer.await.unwrap();
+
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let peer = tokio::spawn(collect_uploads(server));
+        let (cancel, Cancellation { state, .. }) = cancellation();
+        assert!(cancel.request());
+        let mut progress = Progress { emit: |_| {}, last: Instant::now(), state };
+        let canceled = upload(client, Cursor::new(b"data".to_vec()), 4, &mut progress).await;
+        assert!(canceled.is_err(), "canceled upload must not finalize");
+        let frames = peer.await.unwrap();
+        assert!(!frames.iter().any(|f| matches!(f, Upload::Finish)), "canceled upload must not send Finish");
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     #[ignore = "set T7_TEST_VIDEO to a small MP4 with a Windows thumbnail provider"]

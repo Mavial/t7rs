@@ -301,4 +301,77 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn a_frame_missing_parts_is_given_up_on_after_its_deadline() {
+        let t0 = Instant::now();
+        let mut assembler = Assembler::default();
+        assert_eq!(assembler.deadline(), None);
+
+        let key = VideoPart { frame: 0, part: 0, parts: 1, key: true, payload: b"key" };
+        assert!(matches!(assembler.push(key, t0), Some(Assembled::Frame(_))));
+        assert!(!assembler.waiting_for_keyframe());
+        assert_eq!(assembler.deadline(), None);
+
+        let p0 = VideoPart { frame: 1, part: 0, parts: 3, key: false, payload: b"a" };
+        assert_eq!(assembler.push(p0, t0), None);
+        assert_eq!(assembler.deadline(), Some(t0 + PART_GAP_TIMEOUT));
+
+        assembler.give_up_if_overdue((t0 + PART_GAP_TIMEOUT).checked_sub(Duration::from_millis(1)).unwrap());
+        assert!(!assembler.waiting_for_keyframe());
+        assert_eq!(assembler.deadline(), Some(t0 + PART_GAP_TIMEOUT));
+
+        let t1 = t0 + PART_GAP_TIMEOUT / 2;
+        let p1 = VideoPart { frame: 1, part: 1, parts: 3, key: false, payload: b"b" };
+        assert_eq!(assembler.push(p1, t1), None);
+        assert_eq!(assembler.deadline(), Some(t1 + PART_GAP_TIMEOUT));
+
+        assembler.give_up_if_overdue(t0 + PART_GAP_TIMEOUT);
+        assert!(!assembler.waiting_for_keyframe());
+
+        assembler.give_up_if_overdue(t1 + PART_GAP_TIMEOUT);
+        assert_eq!(assembler.deadline(), None);
+        assert!(assembler.waiting_for_keyframe());
+
+        let p2 = VideoPart { frame: 1, part: 2, parts: 3, key: false, payload: b"c" };
+        assert_eq!(assembler.push(p2, t1 + PART_GAP_TIMEOUT + Duration::from_millis(5)), None);
+        assert_eq!(assembler.deadline(), None);
+        assert!(assembler.waiting_for_keyframe());
+
+        let delta = VideoPart { frame: 2, part: 0, parts: 1, key: false, payload: b"d" };
+        assert_eq!(
+            assembler.push(delta, t1 + PART_GAP_TIMEOUT + Duration::from_millis(10)),
+            Some(Assembled::NeedKeyframe)
+        );
+
+        let recovery = VideoPart { frame: 3, part: 0, parts: 1, key: true, payload: b"k2" };
+        assert!(matches!(
+            assembler.push(recovery, t1 + PART_GAP_TIMEOUT + Duration::from_millis(20)),
+            Some(Assembled::Frame(au)) if au.frame == 3 && au.key && au.data == b"k2"
+        ));
+        assert!(!assembler.waiting_for_keyframe());
+    }
+
+    #[test]
+    fn parts_that_disagree_with_their_frame_are_dropped() {
+        let now = Instant::now();
+        let mut assembler = Assembler::default();
+        let p0 = VideoPart { frame: 0, part: 0, parts: 2, key: true, payload: b"head" };
+        assert_eq!(assembler.push(p0, now), None);
+
+        let wrong_count = VideoPart { part: 1, parts: 5, payload: b"bad1", ..p0 };
+        assert_eq!(assembler.push(wrong_count, now), None);
+
+        let wrong_key = VideoPart { part: 1, key: false, payload: b"bad2", ..p0 };
+        assert_eq!(assembler.push(wrong_key, now), None);
+
+        let out_of_range = VideoPart { part: 9, parts: 2, payload: b"bad3", ..p0 };
+        assert_eq!(assembler.push(out_of_range, now), None);
+
+        let p1 = VideoPart { part: 1, payload: b"tail", ..p0 };
+        assert_eq!(
+            assembler.push(p1, now),
+            Some(Assembled::Frame(AccessUnit { frame: 0, key: true, data: b"headtail".to_vec() }))
+        );
+    }
 }

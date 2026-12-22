@@ -2056,4 +2056,29 @@ mod tests {
             assert!(y < drawer[1] + drawer[3] && drawer[1] < y + h, "{part} sits beside the files");
         }
     }
+
+    #[test]
+    fn file_limits_parse_format_and_reject_overflow() {
+        assert_eq!(limit_from_gb("2"), Some(2_000_000_000));
+        assert_eq!(limit_from_gb(" 2.5 "), Some(2_500_000_000));
+        assert_eq!(limit_from_gb(".05"), Some(50_000_000));
+        assert_eq!(limit_from_gb("0.000000001"), Some(1));
+        assert_eq!(limit_from_gb("9223372036.854775807"), Some(MAX_LIMIT));
+
+        for invalid in
+            ["", ".", "0", "0.0", "-1", "1.+5", "1.2.3", "0.0000000001", "9223372036.854775808", "99999999999"]
+        {
+            assert_eq!(limit_from_gb(invalid), None, "{invalid:?} should be rejected");
+        }
+
+        assert_eq!(limit_in_gb(2_000_000_000), "2");
+        assert_eq!(limit_in_gb(2_500_000_000), "2.5");
+        assert_eq!(limit_in_gb(50_000_000), "0.05");
+        assert_eq!(limit_in_gb(1), "0.000000001");
+        assert_eq!(limit_in_gb(MAX_LIMIT), "9223372036.854775807");
+
+        for bytes in [1, 50_000_000, 123_456_789, 2_500_000_000, MAX_LIMIT] {
+            assert_eq!(limit_from_gb(&limit_in_gb(bytes)), Some(bytes));
+        }
+    }
 }
