@@ -19,6 +19,7 @@ use super::chat::TabKind;
 use super::key_bindings::key_identity;
 use super::markdown;
 use super::posts::Outcome;
+use super::server_settings::{ROLE_NAME, ServerSettings};
 use crate::bindings::{Action, Chord, Scope};
 use crate::keys::{Input, Key, Mods};
 use crate::ptt;
@@ -94,7 +95,7 @@ impl App {
             return true;
         }
         let Some((chord, repeat)) = Chord::from_press(input) else { return false };
-        let focused = focused_part(tx);
+        let focused = self.focused_part(tx);
         let context = self.key_context(focused.as_deref());
         let text_focused = tx.text_focused();
         let bound = |action: Action| self.settings.bindings.chord(action) == Some(chord);
@@ -117,6 +118,20 @@ impl App {
         }
         let form_button = context.form.is_some() && !text_focused;
         chord.key == Key::Enter && (form_button || context.composer || context.send_button)
+    }
+
+    /// The part of the window that has the keys: the composer, its send
+    /// button, an edited post or its name, a role's name, or else the focused
+    /// element's own key. A text field's editor sits inside the element keyed
+    /// for it.
+    fn focused_part(&self, tx: &Tx) -> Option<String> {
+        let own = tx.focused();
+        if own == Some(SEND_BUTTON) {
+            return own.map(str::to_owned);
+        }
+        let role = self.server_settings.as_ref().and_then(ServerSettings::picked_name_key);
+        let fields = [EDITOR_NAME, EDITOR, COMPOSER, ROLE_NAME].map(str::to_owned);
+        fields.into_iter().chain(role).find(|key| tx.focus_within(key)).or_else(|| own.map(str::to_owned))
     }
 
     fn key_context(&self, focused: Option<&str>) -> Context {
@@ -239,17 +254,6 @@ impl App {
         self.draft_mut(focused).insert(&text);
         true
     }
-}
-
-/// The part of the chat that has the keys: the composer, its send button,
-/// an edited post or its name, or else the focused element's own key. A
-/// text field's editor sits inside the element keyed for it.
-fn focused_part(tx: &Tx) -> Option<String> {
-    let own = tx.focused();
-    if own == Some(SEND_BUTTON) {
-        return own.map(str::to_owned);
-    }
-    [EDITOR_NAME, EDITOR, COMPOSER].into_iter().find(|key| tx.focus_within(key)).or(own).map(str::to_owned)
 }
 
 /// Takes one level of indent off the caret's line, after removing any

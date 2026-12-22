@@ -6,15 +6,16 @@
 pub struct Resampler {
     /// Input samples advanced per output sample.
     step: f64,
-    /// Position of the next output, relative to `prev` (index 0).
+    /// Position of the next output, relative to the newest of `last`. Going to
+    /// a higher rate it may lie before it, so both ends of its line are kept.
     pos: f64,
-    /// Last input sample of the previous chunk.
-    prev: f32,
+    /// The last two input samples of the chunks before.
+    last: [f32; 2],
 }
 
 impl Resampler {
     pub fn new(from_hz: u32, to_hz: u32) -> Self {
-        Self { step: f64::from(from_hz) / f64::from(to_hz), pos: 0.0, prev: 0.0 }
+        Self { step: f64::from(from_hz) / f64::from(to_hz), pos: 0.0, last: [0.0; 2] }
     }
 
     /// Converts as much of `input` as possible, appending to `out` (push style:
@@ -28,7 +29,13 @@ impl Resampler {
         if frames == 0 {
             return 0;
         }
-        (self.pos + (frames - 1) as f64 * self.step).floor() as usize + 1
+        (self.position(frames - 1).floor() + 1.0) as usize
+    }
+
+    /// Where the `n`th output from here lies. Not a running sum, which could
+    /// round differently from what [`Self::input_needed`] asked for.
+    fn position(&self, n: usize) -> f64 {
+        self.pos + n as f64 * self.step
     }
 
     /// Produces exactly `frames` outputs from `input`, which must hold
@@ -39,22 +46,22 @@ impl Resampler {
     }
 
     fn run(&mut self, input: &[f32], max_out: usize, out: &mut Vec<f32>) {
-        // Sample `i` of the virtual stream [prev, input...].
-        let at = |i: usize| if i == 0 { self.prev } else { input[i - 1] };
+        // Sample `i` of the stream: 0 is the last one before `input`.
+        let at = |i: isize| if i <= 0 { self.last[(i + 1) as usize] } else { input[i as usize - 1] };
+        let len = input.len() as isize;
         let mut produced = 0;
         while produced < max_out {
-            let i = self.pos.floor() as usize;
-            if i + 1 > input.len() {
+            let pos = self.position(produced);
+            let i = pos.floor() as isize;
+            if i + 1 > len {
                 break;
             }
-            let frac = (self.pos - i as f64) as f32;
+            let frac = (pos - i as f64) as f32;
             out.push(at(i) + (at(i + 1) - at(i)) * frac);
-            self.pos += self.step;
             produced += 1;
         }
-        let consumed = (self.pos.floor() as usize).min(input.len());
-        self.prev = at(consumed);
-        self.pos -= consumed as f64;
+        self.last = [at(len - 1), at(len)];
+        self.pos = self.position(produced) - len as f64;
     }
 }
 

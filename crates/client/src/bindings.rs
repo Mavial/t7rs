@@ -30,8 +30,9 @@ impl Scope {
             (Viewer, _) | (_, Viewer) => false,
             (Main, _)
             | (_, Main)
-            | (Dialog, Form(_))
-            | (Form(_), Dialog)
+            // The dismiss key also cancels an edited post.
+            | (Dialog, Form(_) | Composer | Chat | Code)
+            | (Form(_) | Composer | Chat | Code, Dialog)
             | (Composer, Chat | Code)
             | (Chat | Code, Composer) => true,
             _ => false,

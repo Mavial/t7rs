@@ -70,9 +70,14 @@ impl ServerSettings {
         if self.adding_role.is_some() && (focus == ROLE_NAME || focus == ADD_ROLE) {
             return Some(Action::CreateRole);
         }
+        (self.picked_name_key().as_deref() == Some(focus)).then_some(Action::RenameRole)
+    }
+
+    /// The element key of the picked role's name field.
+    pub(super) fn picked_name_key(&self) -> Option<String> {
         match self.picked {
-            Pick::Role(id) if focus == role_name_key(id) => Some(Action::RenameRole),
-            _ => None,
+            Pick::Role(id) => Some(role_name_key(id)),
+            Pick::Owner | Pick::Everyone => None,
         }
     }
 }
@@ -444,7 +449,8 @@ fn role_details(view: &ServerView, roles: &Roles, mine: Rank, s: &ServerSettings
                     if focused {
                         let saved = app.view.as_ref().and_then(|v| v.roles.as_ref()?.role(id)).map(|r| r.name.clone());
                         if let Some(settings) = settings_mut(app) {
-                            settings.name_draft = rune::TextEdit::new(saved.unwrap_or_default());
+                            // A draft without the caret would take focus away again.
+                            settings.name_draft = widgets::with_caret(rune::TextEdit::new(saved.unwrap_or_default()));
                             settings.draft_of = Some(id);
                         }
                     } else {
@@ -630,7 +636,8 @@ fn file_settings(app: &App, s: &ServerSettings, limit: u64) -> El {
             let Some(limit) = app.files.limit else { return };
             if let Some(settings) = settings_mut(app) {
                 if focused && settings.limit_known != Some(limit) {
-                    settings.limit_draft = rune::TextEdit::new(limit_in_gb(limit));
+                    // A draft without the caret would take focus away again.
+                    settings.limit_draft = widgets::with_caret(rune::TextEdit::new(limit_in_gb(limit)));
                     settings.limit_known = Some(limit);
                 } else if !focused && limit_from_gb(&settings.limit_draft.text).is_none_or(|bytes| bytes == limit) {
                     // Nothing new to save: show the server's limit again.

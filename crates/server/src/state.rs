@@ -514,6 +514,8 @@ impl Server {
                     Ok(()) => {
                         self.channels_changed();
                         self.save_channels();
+                        // It may have left the temporary channel that kept it.
+                        self.tidy_rooms();
                     }
                     Err(e) => self.error(id, &e.message()),
                 }

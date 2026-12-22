@@ -23,9 +23,9 @@ use crate::dsp::{self, Cleanup, Processor};
 use crate::resample::Resampler;
 use crate::sounds::{Effects, Sound};
 
-/// Voice activation stays open this long after the level drops, so word
-/// endings and short pauses aren't clipped.
-const VA_HOLD: Duration = Duration::from_millis(400);
+/// Voice activation stays open for this many 20 ms frames after the level
+/// drops, so word endings and short pauses aren't clipped.
+const VA_HOLD: u32 = 20;
 /// Start playing a speaker once this much audio is buffered (absorbs jitter).
 const JITTER_PRIME: usize = FRAME_SAMPLES * 3;
 /// Beyond this backlog, drop old audio to keep latency low.
@@ -467,7 +467,9 @@ fn capture_worker(rx: mpsc::Receiver<Vec<f32>>, rate: u32, shared: &Shared, sink
     // Recent cleaned-up audio, encoded only if speech starts right after it.
     let mut pre_roll: VecDeque<(u32, [f32; FRAME_SAMPLES])> = VecDeque::with_capacity(PRE_ROLL + 1);
     let mut seq = 0u32;
-    let mut hold_until = Instant::now();
+    // Counted in frames, not by the clock: a computer that falls behind
+    // doesn't cut words short.
+    let mut hold = 0;
     let (mut cleanup_time, mut cleanup_frames) = (Duration::ZERO, 0u32);
 
     while let Ok(chunk) = rx.recv() {
@@ -506,16 +508,17 @@ fn capture_worker(rx: mpsc::Receiver<Vec<f32>>, rate: u32, shared: &Shared, sink
             let level = 10.0 * (energy / FRAME_SAMPLES as f32).max(1e-10).log10();
             shared.level_db.store(level.to_bits(), Ordering::Relaxed);
 
-            let now = Instant::now();
             let wants = match mode {
                 TxMode::VoiceActivation => {
                     // Loud enough *and* speech: keyboard clicks and fans don't open the mic.
-                    if level > threshold && speech > SPEECH {
-                        hold_until = now + VA_HOLD;
-                    }
-                    now < hold_until
+                    let talking = level > threshold && speech > SPEECH;
+                    hold = if talking { VA_HOLD } else { hold.saturating_sub(1) };
+                    hold > 0
                 }
-                TxMode::PushToTalk => shared.ptt_pressed(ptt),
+                TxMode::PushToTalk => {
+                    hold = 0;
+                    shared.ptt_pressed(ptt)
+                }
             };
             let open = wants && !shared.muted.load(Ordering::Relaxed) && !shared.deafened.load(Ordering::Relaxed);
             let was_open = shared.transmitting.swap(open, Ordering::Relaxed);

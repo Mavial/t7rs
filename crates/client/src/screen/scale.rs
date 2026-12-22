@@ -158,12 +158,14 @@ impl Axis {
         for (span, weights) in spans.iter().zip(axis.weights.chunks_exact_mut(taps)) {
             let total: f64 = span.iter().map(|c| c.1).sum();
             let start = span[0].0.min(src - taps);
+            // Rounding the running total keeps the sum at one, however many there are.
+            let (mut covered, mut given) = (0.0, 0);
             for &(j, w) in span {
-                weights[j - start] += (w / total * f64::from(WEIGHT_ONE)).round() as u32;
+                covered += w;
+                let up_to_here = (covered / total * f64::from(WEIGHT_ONE)).round() as u32;
+                weights[j - start] = up_to_here - given;
+                given = up_to_here;
             }
-            let sum: u32 = weights.iter().sum();
-            let heaviest = (0..taps).max_by_key(|&k| weights[k]).unwrap_or(0);
-            weights[heaviest] = (weights[heaviest] + WEIGHT_ONE).saturating_sub(sum);
             axis.start.push(start);
         }
         axis
