@@ -1,5 +1,6 @@
 //! The server program itself, as people run it.
 
+use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
@@ -26,9 +27,11 @@ impl Drop for Running {
     }
 }
 
-/// Runs it on a free port and waits until it listens.
-async fn run(dir: &Path) -> (Running, std::net::SocketAddr) {
-    let addr = std::net::TcpListener::bind((HOME, 0)).unwrap().local_addr().unwrap();
+/// Runs it on a free port and waits until it listens. The port is below those
+/// systems hand out, so no other test's connection takes it before the program does.
+async fn run(dir: &Path) -> (Running, SocketAddr) {
+    let free = |addr: &SocketAddr| TcpListener::bind(addr).is_ok() && UdpSocket::bind(addr).is_ok();
+    let addr = std::iter::repeat_with(|| SocketAddr::from((HOME, fastrand::u16(20_000..30_000)))).find(free).unwrap();
     let running = Running(t7_server(dir, &["--bind", &addr.to_string()]).spawn().unwrap());
     let listens = async {
         while TcpStream::connect(addr).await.is_err() {
