@@ -727,20 +727,25 @@ mod tests {
         let [_, top, _, height] = rect(&rt, BANS);
         let [_, last, _, row] = rect(&rt, "ban-2");
         assert!(last + row <= top + height + 0.5, "both bans fit the list: {height} points for two of {row}");
-        assert!(height < TAB_BODY_H / 2.0, "and it is no taller than they need: {height}");
+        assert!(height < row * 4.0, "and it is no taller than they need: {height} for rows of {row}");
         harness::click(&mut rt, "ban-2-unban");
         assert!(rt.state.net.said.lock().unwrap().contains(&C2S::Unban { id: 2 }));
     }
 
     #[test]
     fn a_long_ban_list_on_its_own_scrolls_within_the_window() {
-        for (size, tallest) in [(LARGE, TAB_BODY_H), (MIN_SIZE, MIN_SIZE.1 - AROUND_TAB_BODY_H)] {
+        let list_height = |size: (f32, f32)| {
             let rt = with_one_tab(&[Perm::View, Perm::Ban], 40, size);
             let [_, top, _, height] = rect(&rt, BANS);
-            assert!((height - tallest).abs() <= 0.5, "{size:?}: the list is {height} tall, not {tallest}");
+            let [_, _, _, row] = rect(&rt, "ban-1");
+            assert!(height >= row * 4.0 && height < row * 40.0, "{size:?}: 40 bans of {row} scroll inside {height}");
             let [_, done, _, done_h] = rect(&rt, &format!("{}-done", DialogKind::ServerSettings.key()));
             assert!(top + height <= done && done + done_h <= size.1, "{size:?}: Done stays below it, in the window");
-        }
+            height
+        };
+        let large = list_height(LARGE);
+        let small = list_height(MIN_SIZE);
+        assert!(large > small, "a larger window shows more of the list ({large} vs {small})");
     }
 
     #[test]

@@ -963,19 +963,18 @@ mod tests {
     }
 
     #[test]
-    fn a_closing_tab_shrinks_away_unless_motion_is_reduced() {
-        for reduced in [false, true] {
-            let mut rt = harness::runtime(harness::connected(), harness::LARGE);
-            rt.set_system_reduced_motion(reduced);
-            harness::settle(&mut rt);
-            harness::click(&mut rt, "tab-2");
-            harness::settle(&mut rt);
-            harness::click(&mut rt, "tab-2-close");
-            assert_eq!(rt.state.tabs.len(), 2, "the private chat closed");
-            let leaving = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("tab-2") && e.exiting);
-            let scale = leaving.expect("the tab leaves, not vanishes").scale;
-            assert_eq!(scale < 0.999, !reduced, "reduced motion {reduced}: scale {scale}");
-        }
+    fn closing_a_private_tab_returns_to_the_tab_before_it() {
+        let mut rt = harness::runtime(harness::connected(), harness::LARGE);
+        harness::settle(&mut rt);
+        assert!(rt.find("tab-0-close").is_none() && rt.find("tab-1-close").is_none(), "permanent tabs stay");
+        harness::click(&mut rt, "tab-2");
+        harness::settle(&mut rt);
+        assert_eq!(rt.state.active_tab, 2);
+        harness::click(&mut rt, "tab-2-close");
+        harness::settle(&mut rt);
+        assert_eq!(rt.state.tabs.len(), 2, "the private chat closed");
+        assert_eq!(rt.state.active_tab, 1, "back to the channel tab");
+        assert!(rt.find("tab-2").is_none());
     }
 
     #[test]

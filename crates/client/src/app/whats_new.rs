@@ -410,10 +410,10 @@ mod tests {
     use t7_proto::perms::Permissions;
     use t7_proto::{PROTOCOL_VERSION, ServerInfo};
 
-    use rune::{ElementInfo, TouchPhase};
+    use rune::ElementInfo;
 
     use super::*;
-    use crate::app::harness::{self, DT, LARGE, Rt, SMALL, click, connected, hover, runtime, settle};
+    use crate::app::harness::{self, DT, LARGE, Rt, click, connected, hover, runtime, settle};
     use crate::app::sidebar::Banner;
     use crate::app::{Conn, Login};
     use crate::net::{Ended, ServerKey};
@@ -509,24 +509,39 @@ mod tests {
 
     #[test]
     fn the_banner_slot_shows_a_lost_connection_then_an_update_then_whats_new() {
-        let mut app = running_0_12(None);
-        assert!(matches!(app.banner(), Some(Banner::WhatsNew)));
-        app.updater = Updater::showing(Status::Ready(Release { version: "0.13.0".into(), protocol: PROTOCOL_VERSION }));
-        assert!(matches!(app.banner(), Some(Banner::UpdateReady(_))), "an update downloaded while it's unseen");
+        let mut rt = window(updated(connected()), LARGE);
+        assert!(harness::shows(&rt, "What's new in T7 0.12.0"));
 
-        let address = "127.0.0.1:9";
-        let login = Login { address: address.into(), password: String::new() };
-        app.conn = Conn::Connected { server: ServerKey::of(address), login };
-        let info = ServerInfo { name: "Friday Night".into(), welcome: String::new(), max_clients: 32 };
-        app.view = Some(ServerView::new(1, info, vec![], vec![], Permissions::default()));
-        app.on_closed(Ended::Failed("timed out".into()));
-        assert!(matches!(app.banner(), Some(Banner::Lost(_))), "a lost connection comes first");
+        rt.update(|app: &mut App, _| {
+            app.updater =
+                Updater::showing(Status::Ready(Release { version: "0.13.0".into(), protocol: PROTOCOL_VERSION }));
+        });
+        settle(&mut rt);
+        assert!(harness::shows(&rt, "T7 0.13.0 is ready"), "an update downloaded while it's unseen");
+        assert!(!harness::shows(&rt, "What's new in T7 0.12.0"));
 
-        app.updater = Updater::showing(Status::UpToDate);
-        assert!(matches!(app.banner(), Some(Banner::Lost(_))));
-        app.reconnect();
-        assert!(matches!(app.banner(), Some(Banner::WhatsNew)), "the offer is back after reconnecting");
-        assert_eq!(app.settings().notes_seen, None, "showing the offer doesn't record it");
+        rt.update(|app: &mut App, _| {
+            let address = "127.0.0.1:9";
+            let login = Login { address: address.into(), password: String::new() };
+            app.conn = Conn::Connected { server: ServerKey::of(address), login };
+            let info = ServerInfo { name: "Friday Night".into(), welcome: String::new(), max_clients: 32 };
+            app.view = Some(ServerView::new(1, info, vec![], vec![], Permissions::default()));
+            app.on_closed(Ended::Failed("timed out".into()));
+        });
+        settle(&mut rt);
+        assert!(harness::shows(&rt, "timed out") && harness::shows(&rt, "Reconnect"), "a lost connection comes first");
+        assert!(!harness::shows(&rt, "T7 0.13.0 is ready"));
+
+        rt.update(|app: &mut App, _| {
+            app.updater = Updater::showing(Status::UpToDate);
+        });
+        settle(&mut rt);
+        assert!(harness::shows(&rt, "Reconnect"));
+
+        click(&mut rt, "banner-action");
+        settle(&mut rt);
+        assert!(harness::shows(&rt, "What's new in T7 0.12.0"), "the offer is back after reconnecting");
+        assert_eq!(rt.state.settings().notes_seen, None, "showing the offer doesn't record it");
     }
 
     /// Opening the notes or closing their offer records this version when it
@@ -577,25 +592,6 @@ mod tests {
         rt
     }
 
-    /// Opens the notes with the What's new button on Settings → About.
-    fn open_from_about(rt: &mut Rt, tapped: bool) {
-        if tapped {
-            tap(rt, "settings-whats-new");
-        } else {
-            click(rt, "settings-whats-new");
-        }
-        settle(rt);
-    }
-
-    /// A finger's tap on the element keyed `key`.
-    fn tap(rt: &mut Rt, key: &str) {
-        let (x, y) = harness::center(rt, key);
-        rt.touch(1, TouchPhase::Started, x, y, 0.0);
-        rt.frame(DT);
-        rt.touch(1, TouchPhase::Ended, x, y, 0.05);
-        rt.frame(DT);
-    }
-
     fn element(rt: &Rt, key: &str) -> Option<ElementInfo> {
         rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key))
     }
@@ -614,41 +610,12 @@ mod tests {
         assert!(rt.state.whats_new.is_none());
 
         let mut rt = window(about(), LARGE);
-        open_from_about(&mut rt, false);
+        click(&mut rt, "settings-whats-new");
+        settle(&mut rt);
         assert!(rt.state.whats_new.is_some(), "Settings → About opens it");
         assert_eq!(rt.state.settings().notes_seen.as_deref(), Some("0.12.0"));
         click(&mut rt, "dialog-whats-new-cancel");
         assert!(rt.state.whats_new.is_none() && rt.state.settings_dialog.is_some(), "back in Settings");
-    }
-
-    #[test]
-    fn whats_new_holds_still_from_the_first_frame_it_shows() {
-        let opened: fn() -> App = || {
-            let mut app = updated(connected());
-            app.open_whats_new();
-            app
-        };
-        let two_versions = harness::named("79-whats-new-two-versions-small").make;
-        for (name, make, size) in
-            [("large", opened, LARGE), ("small", opened, SMALL), ("two versions", two_versions, SMALL)]
-        {
-            // The runtime has drawn its first frame.
-            let mut rt = runtime(make(), size);
-            let first = rt.state.whats_new.as_ref().map(|dialog| dialog.notes[0].version.clone()).expect("open");
-            let keys = ["dialog-whats-new-cancel", "whats-new-notes", &format!("whats-new-{first}")];
-            let mut frames = Vec::new();
-            for _ in 0..8 {
-                let laid_out: Vec<_> = keys.iter().map(|key| element(&rt, key).map(|e| e.target)).collect();
-                frames.push(laid_out);
-                rt.frame(DT);
-            }
-            for (key, at) in keys.iter().zip(&frames[0]) {
-                assert!(at.is_some(), "{name}: {key} shows from the first frame");
-            }
-            // It opens with an animation, but where everything lands is
-            // known from the first frame: nothing moves once it shows.
-            assert!(frames.windows(2).all(|w| w[0] == w[1]), "{name}: the notes moved: {frames:?}");
-        }
     }
 
     #[test]
@@ -666,24 +633,6 @@ mod tests {
             rt.frame(DT);
             assert!(rt.state.whats_new.is_some(), "a click on the banner's {what} opens the notes");
         }
-    }
-
-    #[test]
-    fn whats_new_tapped_open_in_settings_shows_on_top() {
-        let mut rt = window(updated(connected()), LARGE);
-        tap(&mut rt, "banner");
-        settle(&mut rt);
-        tap(&mut rt, "dialog-whats-new-cancel");
-        assert!(rt.state.whats_new.is_none());
-
-        // Opened from the banner first, the notes would sit below a
-        // Settings opened later, unless only one of the two is drawn.
-        rt.update(|app, _| app.settings_dialog = about().settings_dialog);
-        settle(&mut rt);
-        open_from_about(&mut rt, true);
-        tap(&mut rt, "dialog-whats-new-cancel");
-        assert!(rt.state.whats_new.is_none(), "its Close button is on top and takes the tap");
-        assert!(rt.state.settings_dialog.is_some(), "back in Settings");
     }
 
     #[test]

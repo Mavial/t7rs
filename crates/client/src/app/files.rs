@@ -1792,7 +1792,6 @@ fn edit_detail(editing: &Editing, ui: &mut Ui) {
 mod tests {
     use super::*;
     use crate::app::harness::{self, DT, LARGE, Rt, click, settle};
-    use rune::{Cx, Env, Runtime};
     use t7_proto::{Identity, files::Attachment};
 
     /// A file `name` posted by Marta in `channel`.
@@ -1842,14 +1841,6 @@ mod tests {
             .rect
     }
 
-    /// Only the composer's staged files, as the composer places them.
-    fn staged_view(app: &App, cx: &mut Cx<App>) -> El {
-        let mut layer = Vec::new();
-        let mut ui = Ui { cx, layer: &mut layer };
-        let body = col().w_full().h_full().padding(space::XL).children(staged(app, &mut ui));
-        rune_kit::root(body, layer)
-    }
-
     fn filled(w: usize, h: usize, rgb: [u8; 3]) -> Image {
         Image { size: [w, h], pixels: vec![[rgb[0], rgb[1], rgb[2], 255]; w * h] }
     }
@@ -1857,8 +1848,8 @@ mod tests {
     #[test]
     fn pasted_images_wait_above_the_message_until_removed() {
         let (app, _) = with_files();
-        let mut rt = Runtime::new(app, staged_view, LARGE, Env::new(true, 1.0));
-        rt.frame(0.0);
+        let mut rt = harness::runtime(app, LARGE);
+        settle(&mut rt);
         let wake = rt.state.wake.clone();
         rt.state.files.paste(&wake, filled(640, 240, [21, 215, 93]));
         rt.state.files.paste(&wake, filled(80, 240, [38, 102, 212]));
@@ -1867,6 +1858,8 @@ mod tests {
         assert!(rt.state.files.staged.iter().all(|file| file.size > 0), "both are ready to send");
 
         let (first, second) = (rect(&rt, "staged-0"), rect(&rt, "staged-1"));
+        let composer = rect(&rt, super::super::shortcuts::COMPOSER);
+        assert!(first[1] + first[3] <= composer[1] + 0.5, "staged above the message: {first:?} {composer:?}");
         assert!(second[0] >= first[0] + first[2], "the tiles sit side by side: {first:?} {second:?}");
         assert!((first[1] - second[1]).abs() < 1.0);
 

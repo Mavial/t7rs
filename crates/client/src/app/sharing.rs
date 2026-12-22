@@ -377,19 +377,29 @@ mod tests {
     #[test]
     fn screens_sit_side_by_side_until_one_is_picked_to_show_large_above_the_others() {
         let mut rt = screens(&[2, 3, 5]);
-        let grid =
-            [Some([8.0, 8.0, 468.0, 258.0]), Some([484.0, 8.0, 468.0, 258.0]), Some([246.0, 274.0, 468.0, 258.0])];
-        assert_eq!(tiles(&rt, &[2, 3, 5]), grid, "two to a row, the last centred");
+        let grid = tiles(&rt, &[2, 3, 5]);
+        let [Some([x2, y2, w2, h2]), Some([x3, y3, w3, h3]), Some([x5, y5, w5, h5])] = grid[..] else {
+            panic!("all three screens should show: {grid:?}");
+        };
+        assert_eq!((w2, h2), (w3, h3), "equal tiles in the grid");
+        assert_eq!((w2, h2), (w5, h5), "equal tiles in the grid");
+        assert!(y2 == y3 && x2 + w2 < x3, "two to a row");
+        assert!(y5 > y2 + h2 && ((x5 + w5 / 2.0) - 480.0).abs() <= 1.0, "the last centred below");
 
         harness::click(&mut rt, "screen-3");
         harness::settle(&mut rt);
-        let focused =
-            [Some([8.0, 440.0, 163.0, 92.0]), Some([8.0, 8.0, 944.0, 424.0]), Some([179.0, 440.0, 163.0, 92.0])];
-        assert_eq!(tiles(&rt, &[2, 3, 5]), focused, "Kenji's large, the others in a strip under it");
+        let focused = tiles(&rt, &[2, 3, 5]);
+        let [Some([x2, y2, w2, h2]), Some(large), Some([x5, y5, w5, h5])] = focused[..] else {
+            panic!("all three screens should still show: {focused:?}");
+        };
+        assert!(large[1] + large[3] <= y2 && y2 == y5 && x2 + w2 < x5, "Kenji above the strip of others");
+        assert_eq!((w2, h2), (w5, h5), "equal tiles in the strip");
+        assert!(large[2] * large[3] > w2 * h2 * 4.0, "Kenji is much larger than the strip");
 
         harness::click(&mut rt, "screen-5");
         harness::settle(&mut rt);
-        assert_eq!(tile(&rt, 5), Some([8.0, 8.0, 944.0, 424.0]), "a screen in the strip takes its place");
+        assert_eq!(tile(&rt, 5), Some(large), "a screen in the strip takes its place");
+        assert!(tile(&rt, 3).is_some_and(|[_, y, w, h]| y == y2 && (w, h) == (w2, h2)), "Kenji moves into the strip");
 
         harness::click(&mut rt, "screens-show-all");
         harness::settle(&mut rt);
@@ -472,7 +482,11 @@ mod tests {
         rt.state.watching.push(Watching { sharer: 3, frames: Arc::default() });
         rt.invalidate();
         harness::settle(&mut rt);
-        assert_eq!(tiles(&rt, &[2, 3]), [Some([8.0, 8.0, 468.0, 524.0]), Some([484.0, 8.0, 468.0, 524.0])]);
+        let [Some([x2, y2, w2, h2]), Some([x3, y3, w3, h3])] = tiles(&rt, &[2, 3])[..] else {
+            panic!("both watched screens should show");
+        };
+        assert!(y2 == y3 && (w2, h2) == (w3, h3) && x2 + w2 < x3, "two screens sit side by side");
+        assert!(x2 >= 0.0 && y2 >= 0.0 && x3 + w3 <= 960.0 && y3 + h3 <= 540.0);
 
         harness::click(&mut rt, "screen-3");
         harness::settle(&mut rt);

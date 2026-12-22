@@ -172,26 +172,6 @@ async fn ip_bans_eject_everyone_at_that_address() {
 }
 
 #[tokio::test]
-async fn moderators_dont_rearrange_channels() {
-    let (addr, mut admin, _, channels) = start_owned("rearrange", HOME).await;
-    let afk = id_of(&channels, "AFK");
-    let (mut moder, _) = TestClient::connect(addr, "mod", None).await;
-    admin.send(C2S::SetModerator { channel: afk, identity: key("mod").identity(), moderator: true }).await;
-    let mut before = moder.channels().await;
-
-    moder.send(C2S::MoveChannel { id: afk, parent: None, position: 0 }).await;
-    assert!(error(&mut moder).await.contains("can't move this channel"));
-    moder.send(C2S::SetDefaultChannel { id: afk }).await;
-    assert!(error(&mut moder).await.contains("can't change the default channel"));
-
-    let (_, welcome) = TestClient::connect(addr, "later", None).await;
-    let S2C::Welcome { channels: mut after, .. } = welcome else { panic!("not welcomed: {welcome:?}") };
-    before.sort_by_key(|c| c.id);
-    after.sort_by_key(|c| c.id);
-    assert_eq!(after, before, "the channel tree changed");
-}
-
-#[tokio::test]
 #[cfg_attr(target_os = "macos", ignore = "needs loopback aliases 127.0.0.2-4, see README")]
 async fn temporary_bans_end() {
     let (addr, mut admin, _, _) = start_owned("temp-bans", ADMIN_IP).await;

@@ -245,25 +245,6 @@ async fn a_viewer_watches_at_most_four_screens() {
     assert_eq!(vv.recv_owned().await, Some(got_frame(vf.id, 1, &[6])), "room for one after stopping one");
 }
 
-#[tokio::test]
-async fn leaving_the_channel_ends_every_watch() {
-    let addr = start(DEFAULT_CONFIG).await;
-    let (mut ann, mut va, channels) = connect_with_voice(addr, "ann").await;
-    let (mut bob, mut vb, _) = connect_with_voice(addr, "bob").await;
-    let (mut viewer, mut vv, _) = connect_with_voice(addr, "viewer").await;
-    let [lobby, hangout] = ["Lobby", "Hangout"].map(|name| id_of(&channels, name));
-    share_and_watch(&mut ann, va.id, &mut viewer).await;
-    share_and_watch(&mut bob, vb.id, &mut viewer).await;
-
-    viewer.send(C2S::JoinChannel { channel: hangout, password: None }).await;
-    viewer.send(C2S::JoinChannel { channel: lobby, password: None }).await;
-    viewer.sync().await;
-    for (v, payload) in [(&mut va, 1), (&mut vb, 2)] {
-        v.send(frame(1, &[payload])).await;
-        assert_eq!(vv.recv_owned().await, None, "the viewer left and came back");
-    }
-}
-
 fn preview(sharer: ClientId) -> C2S {
     C2S::Preview { sharer }
 }

@@ -1124,8 +1124,7 @@ mod tests {
     use t7_proto::{C2S, S2C};
 
     use super::super::harness::{DT, LARGE, center, connected, right_click, runtime, settle};
-    use super::{App, Outcome, Zone};
-    use crate::channel_drop;
+    use super::App;
 
     /// Presses on `from`, drags to the middle of `to` and lets go there.
     fn drag(rt: &mut super::super::harness::Rt, from: &str, to: &str) {
@@ -1191,19 +1190,17 @@ mod tests {
 
     #[test]
     fn a_channel_dropped_on_another_goes_before_into_or_after_it() {
-        // Of Games (2): its top edge, its middle and its bottom edge.
-        for (part, zone) in [(0.1, Zone::Before), (0.5, Zone::Into), (0.9, Zone::After)] {
+        // Of Games (2): its top edge (before it, at 1), its middle (inside it, after Ranked at 0), and its bottom edge (after it, at 2).
+        for (part, label, parent, position) in
+            [(0.1, "before", None, 1), (0.5, "into", Some(2), 1), (0.9, "after", None, 2)]
+        {
             let mut rt = runtime(connected(), LARGE);
             settle(&mut rt);
-            let channels = rt.state.view.as_ref().expect("connected").channels.clone();
-            let Outcome::Move(to) = channel_drop::drop_target(&channels, 6, 2, zone) else {
-                panic!("the rules let Music go {zone:?} Games");
-            };
             let row = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("channel-2")).expect("Games");
             let [x, y, w, h] = row.rect;
             drag_to(&mut rt, "channel-6", (x + w / 2.0, y + h * part));
-            let moved = C2S::MoveChannel { id: 6, parent: to.parent, position: to.position };
-            assert!(said(&rt).contains(&moved), "Music dropped {zone:?} Games; sent {:?}", said(&rt));
+            let moved = C2S::MoveChannel { id: 6, parent, position };
+            assert!(said(&rt).contains(&moved), "Music dropped {label} Games; sent {:?}", said(&rt));
         }
     }
 
