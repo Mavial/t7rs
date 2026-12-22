@@ -126,6 +126,10 @@ impl Voice {
 
     fn open_devices(&mut self, wake: &crate::Wake) {
         let closing = self.closing.take();
+        if cfg!(test) {
+            self.devices = Some(Devices::open(closing, || ()));
+            return;
+        }
         let (shared, playback, sink, wake) =
             (self.shared.clone(), self.playback.clone(), self.sink.clone(), wake.clone());
         self.devices = Some(Devices::open(closing, move || audio::Engine::start(&shared, &playback, sink, &wake)));
